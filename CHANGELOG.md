@@ -5,6 +5,25 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.3.0] - 2026-11-28
+### Agregado
+- **Módulo de Pedidos a Proveedores y Proyección Inteligente de Compras (`OrdersPage` / `orders.rs`)**:
+  - Proyección inteligente v2 en unidades netas con manejo de valores atípicos (*outliers*), productos nuevos, colchón anti-vencimiento y vida útil en días (`shelf_life_days`).
+  - Ciclo de vida completo Offline-First: creación de borradores editables/eliminables, pedidos programados con fecha objetivo (`scheduled_date`), envío por WhatsApp/ERP y recepción con verificación de cantidades e ingreso automático al Kardex (`purchase_receipt`).
+  - Gestión de relación Producto ↔ Proveedores con sincronización bidireccional protegida contra sobrescritura mientras existan cambios pendientes en cola.
+- **Control de Vencimiento y Vida Útil de Productos**: nuevas migraciones SQLite `0043` (`expiration_date`) y `0044` (`shelf_life_days`) integradas en el catálogo y proyecciones de compra.
+- **Doble Conexión SQLite WAL (`Db::read_conn`)**: conexión dedicada en modo solo lectura (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`) para lecturas concurrentes de mostrador sin bloqueos durante la sincronización en segundo plano.
+- **Cliente HTTP Unificado (`erp_client.rs`)**: pool compartido de conexiones `reqwest::Client` gestionado en Tauri y resolución determinista de configuración (`resolve_erp_config`).
+
+### Cambiado
+- **Modularización del Motor de Sincronización (`commands/sync/`)**: refactorización en módulos especializados (`daemon`, `outbox`, `catalog`, `inventory`, `reservations`, `customers`) con despacho ordenado (`product_suppliers` → `purchase_order` → `purchase_order_status`) y componente 6 en deltas de stock pendiente para recepciones de pedidos.
+- **Endurecimiento de Migraciones SQLite (`0040`–`0045`)**: `sync_queue` con restricción flexible `CHECK(length(trim(entity_type)) > 0)` y tolerancia heredada restringida estrictamente a migraciones antiguas (`<= 40`).
+
+### Seguridad
+- **Licenciamiento y Cerrojo Cloud (`permite_sync_cloud` / HTTP 402)**: `validate_license` valida `data.activo` y sincroniza `permite_sync_cloud`; el daemon de sincronización pausa automáticamente los ciclos cloud ante HTTP `402 Payment Required` sin interrumpir la operación Offline-First ni reintentar cada 10 segundos.
+
+---
+
 ## [0.2.22] - 2026-11-25
 ### Agregado
 - Auto-scroll sincronizado con las teclas `↑` / `↓` y listado completo sin recortes en Gestión de Clientes y Cartera (`CustomerModal` / `customers.rs`).
