@@ -412,27 +412,30 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     // 4. Transacción atómica ACID
     let tx = conn.transaction()?;
 
-    let active_shift_id: Option<i64> = tx
+    let active_shift_id: i64 = tx
         .query_row(
             "SELECT id FROM cash_sessions WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1",
             [],
             |r| r.get(0),
         )
-        .ok();
+        .map_err(|_| {
+            AppError::Validation(
+                "No hay un turno de caja abierto. Debe abrir turno antes de registrar ventas."
+                    .into(),
+            )
+        })?;
 
     // Resolver llaves foráneas con fallback seguro para evitar FOREIGN KEY constraint failed
     let resolved_user_id: Option<i64> = if let Some(uid) = input.user_id {
         tx.query_row("SELECT id FROM users WHERE id = ?1 LIMIT 1", params![uid], |r| r.get(0))
             .ok()
             .or_else(|| {
-                active_shift_id.and_then(|sid| {
-                    tx.query_row(
-                        "SELECT u.id FROM cash_sessions cs JOIN users u ON u.id = cs.user_id WHERE cs.id = ?1 LIMIT 1",
-                        params![sid],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                })
+                tx.query_row(
+                    "SELECT u.id FROM cash_sessions cs JOIN users u ON u.id = cs.user_id WHERE cs.id = ?1 LIMIT 1",
+                    params![active_shift_id],
+                    |r| r.get(0),
+                )
+                .ok()
             })
             .or_else(|| {
                 tx.query_row("SELECT id FROM users WHERE active = 1 ORDER BY id ASC LIMIT 1", [], |r| r.get(0)).ok()
@@ -524,7 +527,10 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         }
     }
 
-    for (it, _item_subtotal, item_discount, item_tax, item_total) in calculated_items {
+    for (it, _item_subtotal, item_discount, item_tax, item_total) in &calculated_items {
+        let item_discount = *item_discount;
+        let item_tax = *item_tax;
+        let item_total = *item_total;
         let (mut unit_cost_cents, is_bundle_item): (i64, i64) = if let Some(pid) = it.product_id {
             tx.query_row(
                 "SELECT cost_cents, is_bundle FROM products WHERE id = ?1",
@@ -832,7 +838,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     )?;
 
     // 5. Inserción en outbox (sync_queue) dentro de la misma transacción ACID
-    let payload_items: Vec<serde_json::Value> = input.items.iter().map(|it| {
+    let payload_items: Vec<serde_json::Value> = calculated_items.iter().map(|(it, _item_subtotal, item_discount, item_tax, item_total)| {
         let (erp_id, sku, barcode, cost_cents): (Option<String>, Option<String>, Option<String>, i64) = if let Some(pid) = it.product_id {
             tx.query_row(
                 "SELECT erp_id, sku, barcode, cost_cents FROM products WHERE id = ?1",
@@ -858,8 +864,9 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
             "unitPriceCents": it.unit_price_cents,
             "unitCostCents": cost_cents,
             "taxRateBp": it.tax_rate_bp.unwrap_or(0),
-            "discountCents": it.discount_cents.unwrap_or(0),
-            "totalCents": ((it.quantity * it.unit_price_cents as f64).round() as i64)
+            "discountCents": *item_discount,
+            "taxCents": *item_tax,
+            "totalCents": *item_total
         })
     }).collect();
 
@@ -928,7 +935,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
 
 #[tauri::command]
 pub fn get_last_sale(db: State<'_, Db>) -> AppResult<Option<SaleReceipt>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
 
     let last_id: Option<i64> = conn
         .query_row(
@@ -946,7 +953,7 @@ pub fn get_last_sale(db: State<'_, Db>) -> AppResult<Option<SaleReceipt>> {
 
 #[tauri::command]
 pub fn get_sale_detail(db: State<'_, Db>, sale_id: i64) -> AppResult<SaleReceipt> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     build_sale_receipt(&conn, sale_id)
 }
 
@@ -970,7 +977,7 @@ pub fn list_recent_sales(
     status_filter: Option<String>,
     limit: Option<i64>,
 ) -> AppResult<Vec<SaleSummaryItem>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let max_rows = limit.unwrap_or(80).clamp(1, 300);
     let q = query.unwrap_or_default().trim().to_lowercase();
     let status_f = status_filter.unwrap_or_else(|| "all".into()).to_lowercase();
@@ -1045,42 +1052,20 @@ pub fn list_recent_sales(
 #[tauri::command]
 pub async fn list_remote_sales(
     db: State<'_, Db>,
+    erp_client: State<'_, crate::erp_client::ErpClient>,
     query: Option<String>,
     limit: Option<i64>,
 ) -> AppResult<Vec<SaleSummaryItem>> {
-    let (erp_url, token): (String, String) = {
+    let cfg = {
         let conn = db.conn()?;
-        let url: String = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'erp_url' OR key = 'erp_api_url' LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "http://localhost:3000".into());
-        let tok: String = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'terminal_token' LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or_default();
-        (url, tok)
+        crate::erp_client::resolve_erp_config(&conn)
     };
 
-    if token.is_empty() {
+    if !cfg.has_token() {
         return Ok(Vec::new());
     }
 
-    let client = match reqwest::Client::builder()
-        .user_agent("Metahabi-POS/0.2 (Windows; Desktop)")
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Ok(Vec::new()),
-    };
-
-    let url = format!("{}/api/pos/v1/sync/ventas", erp_url.trim_end_matches('/'));
+    let url = cfg.endpoint("/api/pos/v1/sync/ventas");
     let max_rows = limit.unwrap_or(50).clamp(1, 100).to_string();
     let q_str = query.unwrap_or_default();
     let mut query_params = vec![("limit", max_rows.as_str())];
@@ -1088,9 +1073,11 @@ pub async fn list_remote_sales(
         query_params.push(("query", q_str.trim()));
     }
 
-    let resp = match client
+    let resp = match erp_client
+        .client()
         .get(&url)
-        .header("Authorization", format!("Bearer {token}"))
+        .timeout(std::time::Duration::from_secs(8))
+        .header("Authorization", format!("Bearer {}", cfg.token))
         .query(&query_params)
         .send()
         .await
@@ -1738,7 +1725,7 @@ pub fn create_sale_return_in_conn(
 
 #[tauri::command]
 pub fn get_today_summary(db: State<'_, Db>) -> AppResult<TodaySalesSummary> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     get_today_summary_in_conn(&conn)
 }
 
@@ -2497,5 +2484,84 @@ mod tests {
             .query_row("SELECT stock FROM products WHERE id = 99", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stock, 18.0, "El stock solo debe descontarse una vez");
+    }
+
+    #[test]
+    fn test_sale_requires_open_shift_and_emits_real_item_totals_in_outbox() {
+        let mut conn = setup_test_db();
+        conn.execute(
+            "INSERT INTO products (id, sku, name, unit, price_cents, cost_cents, tax_rate_bp, stock, is_service, controls_stock, active)
+             VALUES (120, 'SKU-F1', 'Producto Fase 1', 'UND', 1000000, 600000, 1900, 10.0, 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        // 1. Con turno abierto, verificar que sync_queue payload tenga item_total, item_tax y item_discount reales
+        let sale = create_sale_in_conn(
+            &mut conn,
+            CreateSaleInput {
+                user_id: Some(1),
+                customer_id: None,
+                client_tx_id: None,
+                items: vec![CartItemInput {
+                    product_id: Some(120),
+                    sku: Some("SKU-F1".into()),
+                    barcode: None,
+                    description: "Producto Fase 1".into(),
+                    quantity: 1.0,
+                    unit_price_cents: 1000000,
+                    tax_rate_bp: Some(1900),
+                    tax_fixed_cents: Some(0),
+                    discount_cents: Some(50000),
+                }],
+                payments: vec![PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 1140000,
+                    reference: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let payload_str: String = conn
+            .query_row(
+                "SELECT payload FROM sync_queue WHERE entity_type = 'sale' AND entity_id = ?1",
+                params![sale.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+        let item0 = &payload["items"][0];
+        assert_eq!(item0["discountCents"].as_i64(), Some(50000));
+        assert_eq!(item0["taxCents"].as_i64(), Some(190000));
+        assert_eq!(item0["totalCents"].as_i64(), Some(1140000));
+
+        // 2. Cerrar todos los turnos y verificar que create_sale_in_conn rechace ventas sin turno abierto
+        conn.execute("UPDATE cash_sessions SET status = 'closed'", []).unwrap();
+        let err = create_sale_in_conn(
+            &mut conn,
+            CreateSaleInput {
+                user_id: Some(1),
+                customer_id: None,
+                client_tx_id: None,
+                items: vec![CartItemInput {
+                    product_id: Some(120),
+                    sku: Some("SKU-F1".into()),
+                    barcode: None,
+                    description: "Producto Fase 1".into(),
+                    quantity: 1.0,
+                    unit_price_cents: 1000000,
+                    tax_rate_bp: Some(0),
+                    tax_fixed_cents: Some(0),
+                    discount_cents: Some(0),
+                }],
+                payments: vec![PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 1000000,
+                    reference: None,
+                }],
+            },
+        );
+        assert!(err.is_err(), "Debe rechazar venta cuando no hay turno abierto");
     }
 }

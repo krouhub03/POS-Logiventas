@@ -24,6 +24,7 @@ import type {
   PosTerminalOption,
   KardexFilter,
   CashierUser,
+  Supplier,
 } from "../types";
 
 interface ProductsPageProps {
@@ -55,8 +56,14 @@ export { toAssetUrl };
 export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }: ProductsPageProps) {
   const [activeTab, setActiveTab] = useState<"catalog" | "inventory" | "kardex">(initialTab);
   const [search, setSearch] = useState("");
+  const [selectedProductId, setSelectedProductId] = useState<number | null>(null);
+  const [selectedMovementId, setSelectedMovementId] = useState<string | null>(null);
   const inventorySearchInputRef = useRef<HTMLInputElement>(null);
   const replaceSearchOnNextKeyRef = useRef(false);
+  const rowNavActiveRef = useRef(false);
+  const catalogRowRefs = useRef<Record<number, HTMLTableRowElement | null>>({});
+  const inventoryRowRefs = useRef<Record<number, HTMLTableRowElement | null>>({});
+  const kardexRowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
   const [catalogTypeFilter, setCatalogTypeFilter] = useState<"all" | "products" | "services" | "bundles">("all");
   const [selectedTagsFilter, setSelectedTagsFilter] = useState<string[]>([]);
   const [isTagFilterOpen, setIsTagFilterOpen] = useState(false);
@@ -198,6 +205,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
   const [formMinStock, setFormMinStock] = useState<number>(5);
   const [formMaxStock, setFormMaxStock] = useState<number>(0);
   const [formTags, setFormTags] = useState("");
+  const [availableSuppliers, setAvailableSuppliers] = useState<Supplier[]>([]);
+  const [formSupplierIds, setFormSupplierIds] = useState<string[]>([]);
   const [formSubmitting, setFormSubmitting] = useState(false);
 
   // Estados de Imagen del Producto
@@ -462,6 +471,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
 
   useEffect(() => {
     loadTags();
+    api.orders.listSuppliers().then(setAvailableSuppliers).catch(() => {});
   }, [loadTags]);
 
   // Mapa de colores por nombre de etiqueta para renderizado instantáneo
@@ -1002,6 +1012,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormMinStock(asService ? 0 : 5);
     setFormMaxStock(0);
     setFormTags("");
+    setFormSupplierIds([]);
     setFormImagePreview(null);
     setFormImageBase64(null);
     setFormImageDeleted(false);
@@ -1038,6 +1049,10 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormMinStock(p.minStock);
     setFormMaxStock(p.maxStock ?? 0);
     setFormTags(parseTags(p.tags, dbTags).join(", "));
+    setFormSupplierIds([]);
+    if (!p.isService) {
+      api.orders.getProductSuppliers({ localProductId: p.id }).then(setFormSupplierIds).catch(() => {});
+    }
     const initialPreview = toAssetUrl(p.imageLocalPath) || p.imageUrl || null;
     setFormImagePreview(initialPreview);
     setFormImageBase64(null);
@@ -1240,6 +1255,17 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         );
       }
 
+      if (editingProduct && !formIsService) {
+        await api.orders
+          .setProductSuppliers({
+            localProductId: editingProduct.id,
+            supplierErpIds: formSupplierIds,
+          })
+          .catch((err) => {
+            console.warn("No se pudieron guardar proveedores del producto:", err);
+          });
+      }
+
       setIsFormOpen(false);
       replaceSearchOnNextKeyRef.current = false;
       setSearch("");
@@ -1439,9 +1465,22 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     return () => window.removeEventListener("click", handleGlobalClick);
   }, [activeTab, isFormOpen, adjustingProduct, isTagsModalOpen, isExcelModalOpen, focusInventorySearch]);
 
+  // Auto-scroll a la fila seleccionada en Catálogo, Existencias o Kardex
+  useEffect(() => {
+    if (activeTab === "catalog" && selectedProductId !== null) {
+      catalogRowRefs.current[selectedProductId]?.scrollIntoView({ block: "nearest", behavior: "auto" });
+    } else if (activeTab === "inventory" && selectedProductId !== null) {
+      inventoryRowRefs.current[selectedProductId]?.scrollIntoView({ block: "nearest", behavior: "auto" });
+    } else if (activeTab === "kardex" && selectedMovementId !== null) {
+      kardexRowRefs.current[selectedMovementId]?.scrollIntoView({ block: "nearest", behavior: "auto" });
+    }
+  }, [activeTab, selectedProductId, selectedMovementId]);
+
   // Atajos de teclado e Interceptor Global de Escáner en Inventario
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const noModalOpen = !isFormOpen && !adjustingProduct && !isTagsModalOpen && !isExcelModalOpen;
+
       if (e.key === "Escape") {
         if (isFormOpen) {
           setIsFormOpen(false);
@@ -1470,6 +1509,64 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         replaceSearchOnNextKeyRef.current = false;
         setSearch("");
         if (activeTab === "inventory") focusInventorySearch();
+      } else if (noModalOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        if (activeTab === "catalog" && paginatedCatalogProducts.length > 0) {
+          e.preventDefault();
+          rowNavActiveRef.current = true;
+          const idx = paginatedCatalogProducts.findIndex((p) => p.id === selectedProductId);
+          const nextIdx =
+            idx === -1
+              ? delta > 0
+                ? 0
+                : paginatedCatalogProducts.length - 1
+              : Math.max(0, Math.min(paginatedCatalogProducts.length - 1, idx + delta));
+          setSelectedProductId(paginatedCatalogProducts[nextIdx].id);
+          return;
+        }
+        if (activeTab === "inventory" && paginatedInventoryProducts.length > 0) {
+          e.preventDefault();
+          rowNavActiveRef.current = true;
+          const idx = paginatedInventoryProducts.findIndex((p) => p.id === selectedProductId);
+          const nextIdx =
+            idx === -1
+              ? delta > 0
+                ? 0
+                : paginatedInventoryProducts.length - 1
+              : Math.max(0, Math.min(paginatedInventoryProducts.length - 1, idx + delta));
+          setSelectedProductId(paginatedInventoryProducts[nextIdx].id);
+          return;
+        }
+        if (activeTab === "kardex" && sortedMovements.length > 0) {
+          e.preventDefault();
+          rowNavActiveRef.current = true;
+          const idx = sortedMovements.findIndex((m) => String(m.id) === selectedMovementId);
+          const nextIdx =
+            idx === -1
+              ? delta > 0
+                ? 0
+                : sortedMovements.length - 1
+              : Math.max(0, Math.min(sortedMovements.length - 1, idx + delta));
+          setSelectedMovementId(String(sortedMovements[nextIdx].id));
+          return;
+        }
+      } else if (noModalOpen && e.key === "Enter" && rowNavActiveRef.current) {
+        if (activeTab === "catalog" && selectedProductId !== null) {
+          const found = paginatedCatalogProducts.find((p) => p.id === selectedProductId);
+          if (found) {
+            e.preventDefault();
+            handleOpenEditModal(found);
+            return;
+          }
+        }
+        if (activeTab === "inventory" && selectedProductId !== null) {
+          const found = paginatedInventoryProducts.find((p) => p.id === selectedProductId);
+          if (found) {
+            e.preventDefault();
+            handleOpenAdjustModal(found, "add");
+            return;
+          }
+        }
       } else if (e.key === "F1" && onBackToSales) {
         e.preventDefault();
         onBackToSales();
@@ -1509,7 +1606,21 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isFormOpen, adjustingProduct, isTagsModalOpen, isExcelModalOpen, activeTab, search, onBackToSales, focusInventorySearch]);
+  }, [
+    isFormOpen,
+    adjustingProduct,
+    isTagsModalOpen,
+    isExcelModalOpen,
+    activeTab,
+    search,
+    onBackToSales,
+    focusInventorySearch,
+    paginatedCatalogProducts,
+    paginatedInventoryProducts,
+    sortedMovements,
+    selectedProductId,
+    selectedMovementId,
+  ]);
 
   return (
     <div className="flex flex-col h-full min-h-0 w-full bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-100 font-sans transition-colors duration-150 overflow-hidden select-none">
@@ -1665,12 +1776,19 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                 autoFocus
                 placeholder="Buscar en catálogo por nombre, SKU, código de barras o #tag… (Esc para limpiar)"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  rowNavActiveRef.current = false;
+                  setSearch(e.target.value);
+                }}
                 onClick={() => {
                   replaceSearchOnNextKeyRef.current = false;
+                  rowNavActiveRef.current = false;
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
+                    if (rowNavActiveRef.current && selectedProductId !== null) {
+                      return;
+                    }
                     e.preventDefault();
                     replaceSearchOnNextKeyRef.current = true;
                     e.currentTarget.select();
@@ -1910,11 +2028,18 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                 autoFocus
                 placeholder="Buscar existencias por SKU o nombre de producto…"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  rowNavActiveRef.current = false;
+                  setSearch(e.target.value);
+                }}
                 onClick={() => {
                   replaceSearchOnNextKeyRef.current = false;
+                  rowNavActiveRef.current = false;
                 }}
                 onKeyDown={async (e) => {
+                  if (e.key === "Enter" && rowNavActiveRef.current && selectedProductId !== null) {
+                    return;
+                  }
                   if (e.key === "Delete") {
                     e.preventDefault();
                     replaceSearchOnNextKeyRef.current = false;
@@ -2169,10 +2294,24 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
 
                     const itemTags = parseTags(p.tags, dbTags);
 
+                    const isRowSelected = selectedProductId === p.id;
+
                     return (
                       <tr
                         key={p.id}
-                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors group"
+                        ref={(el) => {
+                          catalogRowRefs.current[p.id] = el;
+                        }}
+                        onClick={() => {
+                          rowNavActiveRef.current = true;
+                          setSelectedProductId(p.id);
+                        }}
+                        onDoubleClick={() => handleOpenEditModal(p)}
+                        className={`transition-colors group cursor-pointer ${
+                          isRowSelected
+                            ? "bg-emerald-50/90 dark:bg-emerald-950/50 ring-1 ring-inset ring-emerald-400/70 dark:ring-emerald-600/70"
+                            : "hover:bg-slate-50/80 dark:hover:bg-slate-800/50"
+                        }`}
                       >
                         {/* FOTO LOCAL O PREDETERMINADA */}
                         <td className="py-2.5 px-3 text-center" onClick={(e) => e.stopPropagation()}>
@@ -2310,7 +2449,11 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           <div className="flex items-center justify-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => handleOpenEditModal(p)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedProductId(p.id);
+                                handleOpenEditModal(p);
+                              }}
                               className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-[11px] transition-colors"
                               title="Modificar ficha de producto o servicio"
                             >
@@ -2318,7 +2461,11 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeleteProduct(p)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedProductId(p.id);
+                                handleDeleteProduct(p);
+                              }}
                               className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/40 text-rose-600 dark:text-rose-300 font-bold text-[11px] transition-colors cursor-pointer"
                               title="Desactivar/Eliminar del catálogo"
                             >
@@ -2575,10 +2722,24 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       const isLowStock = !isOutStock && p.stock <= p.minStock;
                       const lineValuationCents = p.stock > 0 ? Math.round(p.stock * p.costCents) : 0;
 
+                      const isRowSelected = selectedProductId === p.id;
+
                       return (
                         <tr
                           key={p.id}
-                          className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors group"
+                          ref={(el) => {
+                            inventoryRowRefs.current[p.id] = el;
+                          }}
+                          onClick={() => {
+                            rowNavActiveRef.current = true;
+                            setSelectedProductId(p.id);
+                          }}
+                          onDoubleClick={() => handleOpenAdjustModal(p, "add")}
+                          className={`transition-colors group cursor-pointer ${
+                            isRowSelected
+                              ? "bg-emerald-50/90 dark:bg-emerald-950/50 ring-1 ring-inset ring-emerald-400/70 dark:ring-emerald-600/70"
+                              : "hover:bg-slate-50/80 dark:hover:bg-slate-800/50"
+                          }`}
                         >
                           {/* ESTADO / SEMÁFORO */}
                           <td className="py-3 px-4">
@@ -3054,8 +3215,25 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       const [dateStr = "", timeStrFull = ""] = rawDt.split(" ");
                       const timeStr = timeStrFull.substring(0, 8);
 
+                      const movKey = String(m.id);
+                      const isMovSelected = selectedMovementId === movKey;
+
                       return (
-                        <tr key={m.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors">
+                        <tr
+                          key={m.id}
+                          ref={(el) => {
+                            kardexRowRefs.current[movKey] = el;
+                          }}
+                          onClick={() => {
+                            rowNavActiveRef.current = true;
+                            setSelectedMovementId(movKey);
+                          }}
+                          className={`transition-colors cursor-pointer ${
+                            isMovSelected
+                              ? "bg-emerald-50/90 dark:bg-emerald-950/50 ring-1 ring-inset ring-emerald-400/70 dark:ring-emerald-600/70"
+                              : "hover:bg-slate-50/80 dark:hover:bg-slate-800/50"
+                          }`}
+                        >
                           <td className="py-3 px-3.5 font-mono text-slate-700 dark:text-slate-300 font-semibold whitespace-nowrap text-xs">
                             {dateStr || "—"}
                           </td>
@@ -4194,6 +4372,52 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           </span>
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {/* PROVEEDORES DEL PRODUCTO (para filtro en Pedidos Alt+P) */}
+                  {!formIsService && editingProduct && availableSuppliers.length > 0 && (
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                          🏭 Proveedores de este producto ({formSupplierIds.length})
+                        </span>
+                        <span className="text-[11px] text-slate-400">
+                          Filtra el catálogo en Pedidos (Alt+P)
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                        {availableSuppliers.map((sup) => {
+                          const selected = formSupplierIds.includes(sup.id);
+                          const isPrimary = formSupplierIds[0] === sup.id;
+                          return (
+                            <button
+                              key={sup.id}
+                              type="button"
+                              onClick={() =>
+                                setFormSupplierIds((prev) =>
+                                  prev.includes(sup.id)
+                                    ? prev.filter((id) => id !== sup.id)
+                                    : [...prev, sup.id]
+                                )
+                              }
+                              className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 ${
+                                selected
+                                  ? "bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 text-indigo-700 dark:text-indigo-300"
+                                  : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-indigo-300"
+                              }`}
+                            >
+                              <span>{selected ? "✓" : "+"}</span>
+                              <span>{sup.name}</span>
+                              {isPrimary && (
+                                <span className="text-[10px] px-1 rounded bg-indigo-600 text-white">
+                                  Principal
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
                 </div>

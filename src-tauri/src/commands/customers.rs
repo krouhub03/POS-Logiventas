@@ -2,6 +2,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use crate::db::Db;
+use crate::erp_client::get_setting;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -212,7 +213,7 @@ fn map_customer(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustomerDto> {
 
 #[tauri::command]
 pub async fn get_customers(db: State<'_, Db>) -> Result<Vec<CustomerDto>, String> {
-    let conn = db.conn().map_err(|e| e.to_string())?;
+    let conn = db.read_conn().map_err(|e| e.to_string())?;
     let sql = format!(
         "SELECT {CUSTOMER_COLUMNS} FROM customers WHERE active = 1 ORDER BY name ASC"
     );
@@ -231,7 +232,7 @@ pub async fn search_customers(
     db: State<'_, Db>,
     query: String,
 ) -> Result<Vec<CustomerDto>, String> {
-    let conn = db.conn().map_err(|e| e.to_string())?;
+    let conn = db.read_conn().map_err(|e| e.to_string())?;
     let search_term = format!("%{}%", query.trim());
     let sql = format!(
         "SELECT {CUSTOMER_COLUMNS} FROM customers \
@@ -251,7 +252,7 @@ pub async fn search_customers(
 
 #[tauri::command]
 pub async fn get_customer(db: State<'_, Db>, id: i64) -> Result<CustomerDto, String> {
-    let conn = db.conn().map_err(|e| e.to_string())?;
+    let conn = db.read_conn().map_err(|e| e.to_string())?;
     let sql = format!("SELECT {CUSTOMER_COLUMNS} FROM customers WHERE id = ?1");
     conn.query_row(&sql, params![id], map_customer)
         .map_err(|e| format!("Cliente con ID {} no encontrado: {}", id, e))
@@ -601,7 +602,7 @@ pub async fn get_customer_payments(
     db: State<'_, Db>,
     customer_id: i64,
 ) -> Result<Vec<CustomerPaymentDto>, String> {
-    let conn = db.conn().map_err(|e| e.to_string())?;
+    let conn = db.read_conn().map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
             "SELECT cp.id, cp.folio, cp.customer_id, c.name, cp.session_id, cp.user_id, \
@@ -688,7 +689,7 @@ pub async fn get_customer_credit_sales(
     customer_id: i64,
     limit: Option<i64>,
 ) -> Result<Vec<CustomerCreditSaleDto>, String> {
-    let conn = db.conn().map_err(|e| e.to_string())?;
+    let conn = db.read_conn().map_err(|e| e.to_string())?;
     get_customer_credit_sales_in_conn(&conn, customer_id, limit)
 }
 
@@ -957,18 +958,10 @@ pub async fn update_customer(
     Ok(updated)
 }
 
-fn get_setting(conn: &rusqlite::Connection, key: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = ?1",
-        params![key],
-        |r| r.get(0),
-    )
-    .ok()
-}
-
 #[tauri::command]
 pub async fn get_customer_remote_movements(
     db: State<'_, Db>,
+    erp_client: State<'_, crate::erp_client::ErpClient>,
     erp_id: String,
 ) -> Result<CustomerRemoteMovementsDto, String> {
     let mut resolved_erp_id = erp_id.trim().to_string();
@@ -1029,7 +1022,7 @@ pub async fn get_customer_remote_movements(
         let lid = local_id_opt?;
         let conn = db.conn().ok()?;
         let cache_key = format!("customer_remote_movements_{}", lid);
-        let cached_str = get_setting(&conn, &cache_key)?;
+        let cached_str = crate::erp_client::get_setting(&conn, &cache_key)?;
         let cached_val: serde_json::Value = serde_json::from_str(&cached_str).ok()?;
         let credit_sales = cached_val["creditSales"]
             .as_array()
@@ -1063,36 +1056,24 @@ pub async fn get_customer_remote_movements(
         return Err("Cliente sin erpId".to_string());
     }
 
-    let (erp_url, token) = {
+    let cfg = {
         let conn = db.conn().map_err(|e| e.to_string())?;
-        let erp_url = get_setting(&conn, "erp_url")
-            .or_else(|| get_setting(&conn, "erp_api_url"))
-            .unwrap_or_else(|| "http://localhost:3000".into());
-        let token = get_setting(&conn, "terminal_token").unwrap_or_default();
-        (erp_url, token)
+        crate::erp_client::resolve_erp_config(&conn)
     };
 
-    if token.is_empty() {
+    if !cfg.has_token() {
         if let Some(cached) = fallback_from_cache(resolved_local_id) {
             return Ok(cached);
         }
         return Err("Terminal no vinculada".to_string());
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent("Metahabi-POS/0.2 (Windows; Desktop)")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let url = format!(
-        "{}/api/pos/v1/sync/clientes/{}/movimientos",
-        erp_url.trim_end_matches('/'),
-        trimmed
-    );
-    let resp = match client
+    let url = cfg.endpoint(&format!("/api/pos/v1/sync/clientes/{}/movimientos", trimmed));
+    let resp = match erp_client
+        .client()
         .get(&url)
-        .header("Authorization", format!("Bearer {token}"))
+        .timeout(std::time::Duration::from_secs(10))
+        .header("Authorization", format!("Bearer {}", cfg.token))
         .send()
         .await
     {

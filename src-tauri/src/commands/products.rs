@@ -161,7 +161,7 @@ fn map_product(r: &Row<'_>) -> rusqlite::Result<Product> {
 /// Lista los nombres de categorías registradas (orden alfabético).
 #[tauri::command]
 pub fn list_categories(db: State<'_, Db>) -> AppResult<Vec<String>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let mut stmt = conn.prepare("SELECT name FROM categories WHERE active = 1 ORDER BY name ASC")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     let mut list = Vec::new();
@@ -176,7 +176,7 @@ pub fn list_categories(db: State<'_, Db>) -> AppResult<Vec<String>> {
 /// Lista el maestro completo de categorías con su estado y total de productos asignados.
 #[tauri::command]
 pub fn list_categories_detailed(db: State<'_, Db>) -> AppResult<Vec<CategoryDetailedDto>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let mut stmt = conn.prepare(
         "SELECT c.id, c.name, c.active, \
                 (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.active = 1) AS p_count \
@@ -327,7 +327,7 @@ pub fn delete_category(db: State<'_, Db>, id: i64, reassign_to_id: Option<i64>) 
 /// Soporta búsqueda insensible a mayúsculas, minúsculas y tildes (ej: "doña", "dOÑA", "dona" o "DOÑA").
 #[tauri::command]
 pub fn list_products(db: State<'_, Db>, search: Option<String>) -> AppResult<Vec<Product>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let query_raw = search.unwrap_or_default().trim().to_string();
     let norm_pattern = format!("%{}%", crate::db::normalize_search_text(&query_raw));
     let raw_pattern = format!("%{}%", query_raw);
@@ -356,7 +356,7 @@ pub fn search_products_paged(
     db: State<'_, Db>,
     input: ProductSearchPagedInput,
 ) -> AppResult<ProductSearchPagedResult> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
 
     let limit = input.limit.unwrap_or(30).clamp(1, 200) as i64;
     let offset = input.offset.unwrap_or(0) as i64;
@@ -489,7 +489,7 @@ pub fn search_products_paged(
 /// Busca un producto por código de barras o SKU exacto (flujo de escáner o tipeo de código rápido).
 #[tauri::command]
 pub fn find_product_by_barcode(db: State<'_, Db>, barcode: String) -> AppResult<Option<Product>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let code = barcode.trim();
     let norm_code = crate::db::normalize_search_text(code);
     let sql = format!(
@@ -513,7 +513,7 @@ pub fn find_product_by_barcode(db: State<'_, Db>, barcode: String) -> AppResult<
 /// Obtiene un producto por ID.
 #[tauri::command]
 pub fn get_product(db: State<'_, Db>, id: i64) -> AppResult<Product> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let sql = format!("SELECT {PRODUCT_COLUMNS} FROM {PRODUCT_FROM} WHERE p.id = ?1");
     let mut product = conn.query_row(&sql, params![id], map_product)
         .map_err(|e| match e {
@@ -985,7 +985,7 @@ pub fn adjust_stock_in_conn(
 /// Lista las bodegas activas sincronizadas del ERP o registradas localmente.
 #[tauri::command]
 pub fn list_warehouses(db: State<'_, Db>) -> AppResult<Vec<crate::models::product::WarehouseDto>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let mut stmt = conn.prepare(
         "SELECT id, code, name, is_default, active, updated_at \
          FROM warehouses \
@@ -1010,7 +1010,7 @@ pub fn list_warehouses(db: State<'_, Db>) -> AppResult<Vec<crate::models::produc
 /// Lista las terminales POS (Cajas) sincronizadas del ERP o registradas localmente.
 #[tauri::command]
 pub fn list_pos_terminals(db: State<'_, Db>) -> AppResult<Vec<crate::models::product::PosTerminalDto>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let mut stmt = conn.prepare(
         "SELECT id, code, name, warehouse_id, is_current, active, updated_at \
          FROM pos_terminals \
@@ -1077,7 +1077,7 @@ pub fn list_inventory_movements(
     product_id: Option<i64>,
     limit: Option<i64>,
 ) -> AppResult<Vec<InventoryMovementDto>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let f = filter.unwrap_or_default();
 
     let target_product_id = f.product_id.or(product_id);
@@ -1245,7 +1245,7 @@ pub fn list_inventory_movements(
 /// Lista todas las etiquetas maestras activas.
 #[tauri::command]
 pub fn list_product_tags(db: State<'_, Db>) -> AppResult<Vec<ProductTag>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     let mut stmt = conn.prepare(
         "SELECT id, name, color_hex, active FROM product_tags WHERE active = 1 ORDER BY name ASC"
     )?;
@@ -1334,7 +1334,7 @@ pub fn delete_product_tag(db: State<'_, Db>, id: i64) -> AppResult<()> {
 /// Obtiene la lista de componentes de un producto compuesto (combo/kit).
 #[tauri::command]
 pub fn get_product_components(db: State<'_, Db>, parent_id: i64) -> AppResult<Vec<ProductComponentDto>> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     Ok(query_product_components(&conn, parent_id)?)
 }
 

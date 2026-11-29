@@ -4,33 +4,16 @@ use std::time::Duration;
 use tauri::State;
 
 use crate::db::Db;
+use crate::erp_client::{get_setting, resolve_erp_config, set_setting, ErpClient, DEFAULT_ERP_URL};
 use crate::error::{AppError, AppResult};
 use crate::models::auth::{
     CashierUser, ErpCajaOption, PairCodeInput, PairLoginInput, PairLoginResult, ReconnectTerminalInput, TerminalStatus,
 };
 
-fn get_setting(conn: &rusqlite::Connection, key: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = ?1",
-        params![key],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .filter(|s| !s.is_empty())
-}
-
-fn set_setting(conn: &rusqlite::Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
-        params![key, value],
-    )?;
-    Ok(())
-}
-
 fn fetch_status_sync(conn: &rusqlite::Connection) -> TerminalStatus {
     let pairing_status = get_setting(conn, "pairing_status").unwrap_or_else(|| "unpaired".into());
     let is_paired = pairing_status == "linked";
-    let erp_url = get_setting(conn, "erp_url").unwrap_or_else(|| "http://localhost:3000".into());
+    let erp_url = resolve_erp_config(conn).base_url;
     let is_disconnected = get_setting(conn, "is_disconnected").as_deref() == Some("1");
     let plan_codigo = get_setting(conn, "plan_codigo").unwrap_or_else(|| "POS_FREE".into());
 
@@ -65,29 +48,29 @@ fn fetch_status_sync(conn: &rusqlite::Connection) -> TerminalStatus {
 // HTTP Helpers & Factory Purge (SQLite & Settings)
 // ─────────────────────────────────────────────────────────────
 
-/// 🗑️ Purga transaccionalmente todas las tablas de negocio en SQLite para aislamiento multi-empresa limpio.
+/// 🗑️ Purga dinámicamente todas las tablas de negocio en SQLite (excepto `settings`) para aislamiento multi-empresa limpio.
 pub fn purge_all_local_business_data(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "DELETE FROM sale_return_items;
-         DELETE FROM sale_returns;
-         DELETE FROM customer_payments;
-         DELETE FROM payments;
-         DELETE FROM sale_items;
-         DELETE FROM sales;
-         DELETE FROM inventory_movements;
-         DELETE FROM product_components;
-         DELETE FROM product_tags;
-         DELETE FROM products;
-         DELETE FROM categories;
-         DELETE FROM customers;
-         DELETE FROM sync_queue;
-         DELETE FROM user_permission_audit;
-         DELETE FROM cash_sessions;
-         DELETE FROM users;
-         DELETE FROM payment_methods;
-         DELETE FROM pos_profiles;"
-    )?;
-    Ok(())
+    let tables: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table'
+               AND name NOT LIKE 'sqlite_%'
+               AND name NOT IN ('settings', '_migrations')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let purge_result = (|| -> rusqlite::Result<()> {
+        for table in tables {
+            let escaped = table.replace('"', "\"\"");
+            conn.execute(&format!("DELETE FROM \"{}\"", escaped), [])?;
+        }
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    purge_result
 }
 
 /// 🔄 Restablece las configuraciones de identidad de la terminal a valores limpios de fábrica.
@@ -117,6 +100,12 @@ pub fn reset_terminal_settings(conn: &rusqlite::Connection) -> rusqlite::Result<
     set_setting(conn, "erp_api_url", "https://metahabi.com")?;
     set_setting(conn, "is_disconnected", "0")?;
     set_setting(conn, "last_sync_at", "")?;
+    set_setting(conn, "last_sync_timestamp", "")?;
+    set_setting(conn, "last_customers_sync_at", "")?;
+    conn.execute(
+        "DELETE FROM settings WHERE key LIKE 'shift_sync_%' OR key LIKE 'customer_remote_movements_%'",
+        [],
+    )?;
     Ok(())
 }
 
@@ -160,13 +149,10 @@ fn internal_unpair(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 }
 
 async fn http_verify_user(erp_url: &str, token: &str, erp_user_id: &str) -> AppResult<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(2500))
-        .build()?;
-
     let url = format!("{}/api/pos/v1/terminal/usuarios/verificar", erp_url.trim_end_matches('/'));
-    let res = client
+    let res = ErpClient::shared()
         .post(&url)
+        .timeout(Duration::from_millis(2500))
         .header("Authorization", format!("Bearer {token}"))
         .json(&serde_json::json!({ "erpUserId": erp_user_id }))
         .send()
@@ -181,13 +167,10 @@ async fn http_verify_user(erp_url: &str, token: &str, erp_user_id: &str) -> AppR
 }
 
 async fn http_fetch_users(erp_url: &str, token: &str) -> AppResult<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-
     let url = format!("{}/api/pos/v1/terminal/usuarios", erp_url.trim_end_matches('/'));
-    let res = client
+    let res = ErpClient::shared()
         .get(&url)
+        .timeout(Duration::from_secs(10))
         .header("Authorization", format!("Bearer {token}"))
         .send()
         .await?;
@@ -370,18 +353,17 @@ pub fn get_terminal_status(db: State<'_, Db>) -> AppResult<TerminalStatus> {
 #[tauri::command]
 pub async fn pair_terminal_code(
     db: State<'_, Db>,
+    erp_client: State<'_, ErpClient>,
     input: PairCodeInput,
 ) -> AppResult<TerminalStatus> {
     let clean_url = sanitize_erp_url(&input.erp_url);
     let url = format!("{}/api/pos/v1/terminal/vincular", clean_url);
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-
     let sanitized_code = input.code.replace(' ', "").trim().to_uppercase();
-    let res = client
+    let res = erp_client
+        .client()
         .post(&url)
+        .timeout(Duration::from_secs(10))
         .json(&serde_json::json!({
             "codigoVinculacion": sanitized_code
         }))
@@ -455,14 +437,11 @@ pub async fn pair_terminal_code(
 #[tauri::command]
 pub async fn pair_terminal_login(
     db: State<'_, Db>,
+    erp_client: State<'_, ErpClient>,
     input: PairLoginInput,
 ) -> AppResult<PairLoginResult> {
     let clean_url = sanitize_erp_url(&input.erp_url);
     let url = format!("{}/api/pos/v1/terminal/login-setup", clean_url);
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
 
     let mut payload = serde_json::json!({
         "email": input.email.trim(),
@@ -479,7 +458,13 @@ pub async fn pair_terminal_login(
         payload["nuevoCodigoCaja"] = serde_json::json!(cod);
     }
 
-    let res = client.post(&url).json(&payload).send().await?;
+    let res = erp_client
+        .client()
+        .post(&url)
+        .timeout(Duration::from_secs(10))
+        .json(&payload)
+        .send()
+        .await?;
 
     if !res.status().is_success() {
         let err_json: Value = res.json().await.unwrap_or_default();
@@ -895,26 +880,20 @@ pub async fn unpair_terminal(db: State<'_, Db>) -> AppResult<TerminalStatus> {
         }
     }
 
-    let (erp_url, token) = {
+    let cfg = {
         let conn = db.conn()?;
-        let erp_url = get_setting(&conn, "erp_url").unwrap_or_default();
-        let token = get_setting(&conn, "terminal_token").unwrap_or_default();
-        (erp_url, token)
+        resolve_erp_config(&conn)
     };
 
-    if !erp_url.is_empty() && !token.is_empty() {
-        if let Ok(client) = reqwest::Client::builder()
+    if cfg.has_token() {
+        let url = cfg.endpoint("/api/pos/v1/terminal/estado");
+        let _ = ErpClient::shared()
+            .post(&url)
             .timeout(Duration::from_secs(3))
-            .build()
-        {
-            let url = format!("{}/api/pos/v1/terminal/estado", erp_url.trim_end_matches('/'));
-            let _ = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {token}"))
-                .json(&serde_json::json!({ "accion": "DESVINCULAR" }))
-                .send()
-                .await;
-        }
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .json(&serde_json::json!({ "accion": "DESVINCULAR" }))
+            .send()
+            .await;
     }
 
     let conn = db.conn()?;
@@ -959,7 +938,8 @@ pub async fn reconnect_terminal(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| get_setting(&conn, "last_erp_url"))
             .or_else(|| get_setting(&conn, "erp_url"))
-            .unwrap_or_else(|| "https://metahabi.com".to_string());
+            .or_else(|| get_setting(&conn, "erp_api_url"))
+            .unwrap_or_else(|| DEFAULT_ERP_URL.to_string());
         let url = sanitize_erp_url(&raw_url);
 
         let cid = input
@@ -983,10 +963,6 @@ pub async fn reconnect_terminal(
         return Err(AppError::Auth("No se encontró información de la caja anterior para reconectar. Por favor realiza una vinculación normal.".into()));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-
     let url = format!("{}/api/pos/v1/terminal/reconectar", clean_url);
 
     let mut payload = serde_json::json!({});
@@ -1009,7 +985,12 @@ pub async fn reconnect_terminal(
         payload["password"] = serde_json::json!(pw);
     }
 
-    let res = client.post(&url).json(&payload).send().await?;
+    let res = ErpClient::shared()
+        .post(&url)
+        .timeout(Duration::from_secs(10))
+        .json(&payload)
+        .send()
+        .await?;
 
     if !res.status().is_success() {
         let err_json: Value = res.json().await.unwrap_or_default();
@@ -1091,23 +1072,20 @@ pub async fn disconnect_terminal_temporarily(db: State<'_, Db>) -> AppResult<Ter
         }
     }
 
-    let (erp_url, token) = {
+    let cfg = {
         let conn = db.conn()?;
-        let erp_url = get_setting(&conn, "erp_url").unwrap_or_default();
-        let token = get_setting(&conn, "terminal_token").unwrap_or_default();
-        (erp_url, token)
+        resolve_erp_config(&conn)
     };
 
-    if !erp_url.is_empty() && !token.is_empty() {
-        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(1500)).build() {
-            let url = format!("{}/api/pos/v1/terminal/estado", erp_url.trim_end_matches('/'));
-            let _ = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {token}"))
-                .json(&serde_json::json!({ "accion": "DESCONECTAR_SESION" }))
-                .send()
-                .await;
-        }
+    if cfg.has_token() {
+        let url = cfg.endpoint("/api/pos/v1/terminal/estado");
+        let _ = ErpClient::shared()
+            .post(&url)
+            .timeout(Duration::from_millis(1500))
+            .header("Authorization", format!("Bearer {}", cfg.token))
+            .json(&serde_json::json!({ "accion": "DESCONECTAR_SESION" }))
+            .send()
+            .await;
     }
 
     let conn = db.conn()?;
@@ -1148,13 +1126,6 @@ pub async fn try_silent_reconnect(db: &Db) -> bool {
         return false;
     }
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    else {
-        return false;
-    };
-
     let url = format!("{}/api/pos/v1/terminal/reconectar", clean_url);
     let mut payload = serde_json::json!({});
     if let Some(ref cid) = caja_id {
@@ -1167,7 +1138,13 @@ pub async fn try_silent_reconnect(db: &Db) -> bool {
         payload["empresaId"] = serde_json::json!(eid);
     }
 
-    let Ok(res) = client.post(&url).json(&payload).send().await else {
+    let Ok(res) = ErpClient::shared()
+        .post(&url)
+        .timeout(Duration::from_secs(5))
+        .json(&payload)
+        .send()
+        .await
+    else {
         return false;
     };
 
@@ -1252,13 +1229,10 @@ pub async fn validate_terminal_session(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-
     let url = format!("{}/api/pos/v1/terminal/estado", erp_url.trim_end_matches('/'));
-    let res_opt = client
+    let res_opt = ErpClient::shared()
         .get(&url)
+        .timeout(Duration::from_secs(5))
         .header("Authorization", format!("Bearer {token}"))
         .send()
         .await;
@@ -1412,31 +1386,35 @@ pub async fn change_cashier_pin(
     }
 
     // 5. Intentar despacho HTTP inmediato al ERP si hay red
-    if let (Some(ref erp_uid), Some(ref erp_url), Some(ref token)) = (erp_user_id.as_ref(), erp_url_opt.as_ref(), token_opt.as_ref()) {
-        if !erp_url.is_empty() && !token.is_empty() {
-            if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(3000)).build() {
-                let url = format!("{}/api/pos/v1/terminal/usuarios/cambiar-pin", erp_url.trim_end_matches('/'));
-                if let Ok(res) = client
-                    .post(&url)
-                    .header("Authorization", format!("Bearer {token}"))
-                    .json(&serde_json::json!({
-                        "erpUserId": erp_uid,
-                        "pin": clean_new,
-                    }))
-                    .send()
-                    .await
-                {
-                    if res.status().is_success() {
-                        let conn = db.conn()?;
-                        let _ = conn.execute(
-                            "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now') WHERE entity_type = 'user_pin' AND entity_id = ?1 AND status = 'pending'",
-                            params![user_id],
-                        );
-                    }
+    if let Some(ref erp_uid) = erp_user_id {
+        let cfg = {
+            let conn = db.conn()?;
+            resolve_erp_config(&conn)
+        };
+        if cfg.has_token() {
+            let url = cfg.endpoint("/api/pos/v1/terminal/usuarios/cambiar-pin");
+            if let Ok(res) = ErpClient::shared()
+                .post(&url)
+                .timeout(Duration::from_millis(3000))
+                .header("Authorization", format!("Bearer {}", cfg.token))
+                .json(&serde_json::json!({
+                    "erpUserId": erp_uid,
+                    "pin": clean_new,
+                }))
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    let conn = db.conn()?;
+                    let _ = conn.execute(
+                        "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now') WHERE entity_type = 'user_pin' AND entity_id = ?1 AND status = 'pending'",
+                        params![user_id],
+                    );
                 }
             }
         }
     }
+    let _ = (erp_url_opt, token_opt);
 
     Ok(true)
 }
@@ -1457,7 +1435,15 @@ mod tests {
         set_setting(&conn, "caja_id", "caja_99").unwrap();
         set_setting(&conn, "erp_url", "https://cmegalider.com").unwrap();
         set_setting(&conn, "terminal_token", "secret_token_123").unwrap();
+        set_setting(&conn, "last_sync_timestamp", "2026-11-26T10:00:00Z").unwrap();
+        set_setting(&conn, "last_customers_sync_at", "2026-11-26T10:00:00Z").unwrap();
+        set_setting(&conn, "shift_sync_T-01", "1").unwrap();
+        set_setting(&conn, "customer_remote_movements_50", "{}").unwrap();
 
+        conn.execute(
+            "INSERT INTO warehouses (id, code, name, is_default, active) VALUES ('wh-1', 'BOD-1', 'Bodega 1', 1, 1)",
+            [],
+        ).unwrap();
         conn.execute(
             "INSERT INTO categories (id, name, active) VALUES (1, 'Bebidas', 1)",
             [],
@@ -1476,21 +1462,27 @@ mod tests {
         purge_all_local_business_data(&conn).unwrap();
         reset_terminal_settings(&conn).unwrap();
 
-        // 3. Validar que las tablas de negocio estén vacías
+        // 3. Validar que las tablas de negocio estén vacías (incluyendo tablas dinámicas como warehouses)
         let count_products: i64 = conn.query_row("SELECT COUNT(*) FROM products", [], |r| r.get(0)).unwrap();
         let count_categories: i64 = conn.query_row("SELECT COUNT(*) FROM categories", [], |r| r.get(0)).unwrap();
         let count_customers: i64 = conn.query_row("SELECT COUNT(*) FROM customers", [], |r| r.get(0)).unwrap();
         let count_sales: i64 = conn.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0)).unwrap();
+        let count_warehouses: i64 = conn.query_row("SELECT COUNT(*) FROM warehouses", [], |r| r.get(0)).unwrap();
 
         assert_eq!(count_products, 0);
         assert_eq!(count_categories, 0);
         assert_eq!(count_customers, 0);
         assert_eq!(count_sales, 0);
+        assert_eq!(count_warehouses, 0);
 
         // 4. Validar que la configuración esté en blanco (None al filtrar vacíos) / URL por defecto metahabi.com
         assert_eq!(get_setting(&conn, "empresa_id"), None);
         assert_eq!(get_setting(&conn, "caja_id"), None);
         assert_eq!(get_setting(&conn, "terminal_token"), None);
+        assert_eq!(get_setting(&conn, "last_sync_timestamp"), None);
+        assert_eq!(get_setting(&conn, "last_customers_sync_at"), None);
+        assert_eq!(get_setting(&conn, "shift_sync_T-01"), None);
+        assert_eq!(get_setting(&conn, "customer_remote_movements_50"), None);
         assert_eq!(get_setting(&conn, "erp_url").as_deref(), Some("https://metahabi.com"));
         assert_eq!(get_setting(&conn, "pairing_status").as_deref(), Some("unpaired"));
     }

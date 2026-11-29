@@ -112,6 +112,7 @@ interface SalesStationPageProps {
   onNavigateToInventory?: () => void;
   onNavigateToSettings?: () => void;
   onNavigateToReports?: () => void;
+  onNavigateToOrders?: () => void;
 }
 
 const STORAGE_KEY_TICKETS = "pos_active_tickets";
@@ -181,6 +182,7 @@ export function SalesStationPage({
   onNavigateToInventory,
   onNavigateToSettings,
   onNavigateToReports,
+  onNavigateToOrders,
 }: SalesStationPageProps) {
   const { theme, toggleTheme } = useTheme();
   const { confirm, alert: modalAlert, isAnyModalOpen } = useModals();
@@ -1585,9 +1587,12 @@ export function SalesStationPage({
         } else {
           setIsCustomerModalOpen(true);
         }
-      } else if (e.key === "F6") {
+      } else if ((e.key === "F6" && e.shiftKey) || (e.ctrlKey && (e.key === "e" || e.key === "E"))) {
         e.preventDefault();
         handleHoldTicket();
+      } else if (e.key === "F6" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        onNavigateToReports?.();
       } else if (e.key === "F7") {
         e.preventDefault();
         onNavigateToSettings?.();
@@ -1596,7 +1601,7 @@ export function SalesStationPage({
         handleManualOpenDrawer();
       } else if (e.key === "F8" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
-        onNavigateToReports?.();
+        onNavigateToOrders?.();
       } else if (e.key === "F9" || ((e.altKey || e.ctrlKey) && (e.key === "m" || e.key === "M"))) {
         e.preventDefault();
         handleToggleWholesale();
@@ -1912,7 +1917,7 @@ export function SalesStationPage({
         </div>
       </header>
 
-      {/* 2. FILA DE NAVEGACIÓN DE MÓDULOS (F1 - F7) */}
+      {/* 2. FILA DE NAVEGACIÓN DE MÓDULOS (F1 - F8) */}
       <nav className="shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 px-3 sm:px-4 py-1.5 sm:py-2 flex items-center justify-between gap-2 shadow-xs transition-colors duration-150 overflow-x-auto custom-scrollbar">
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* F1 Ventas (Activo) */}
@@ -1927,19 +1932,6 @@ export function SalesStationPage({
             <span className="bg-emerald-900/60 px-1.5 py-0.5 rounded text-[10px] font-mono text-white">F1</span>
             <BagIcon />
             <span className="overflow-hidden whitespace-nowrap text-xs max-w-[110px] opacity-100 font-bold">Ventas</span>
-          </button>
-
-          {/* F3 Productos */}
-          <button
-            onClick={onNavigateToProducts}
-            className="group flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200/60 dark:border-transparent transition-all duration-200 cursor-pointer shadow-2xs"
-            title="Catálogo comercial de productos y servicios (F3)"
-          >
-            <span className="text-slate-400 font-mono text-[10px] group-hover:text-slate-600 dark:group-hover:text-slate-200">F3</span>
-            <PackageIcon />
-            <span className="overflow-hidden whitespace-nowrap transition-all duration-200 max-w-0 opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 text-xs">
-              Productos
-            </span>
           </button>
 
           {/* F2 Clientes */}
@@ -1983,6 +1975,19 @@ export function SalesStationPage({
             )}
           </div>
 
+          {/* F3 Productos */}
+          <button
+            onClick={onNavigateToProducts}
+            className="group flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200/60 dark:border-transparent transition-all duration-200 cursor-pointer shadow-2xs"
+            title="Catálogo comercial de productos y servicios (F3)"
+          >
+            <span className="text-slate-400 font-mono text-[10px] group-hover:text-slate-600 dark:group-hover:text-slate-200">F3</span>
+            <PackageIcon />
+            <span className="overflow-hidden whitespace-nowrap transition-all duration-200 max-w-0 opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 text-xs">
+              Productos
+            </span>
+          </button>
+
           {/* F4 Inventario */}
           {(hasPermission(cashier, "inventario:ajustar") || hasPermission(cashier, "inventario:ver")) && (
             <button
@@ -2012,7 +2017,7 @@ export function SalesStationPage({
             </span>
           </button>
 
-          {/* F8 Inteligencia y Reportes de Ventas */}
+          {/* F6 Inteligencia y Reportes de Ventas */}
           {(hasPermission(cashier, "reportes:ver") ||
             hasPermission(cashier, "pos:reportes") ||
             hasPermission(cashier, "inventario:costos")) && (
@@ -2020,9 +2025,9 @@ export function SalesStationPage({
               type="button"
               onClick={onNavigateToReports}
               className="group flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200/60 dark:border-transparent transition-all duration-200 cursor-pointer shadow-2xs"
-              title="Inteligencia y Reportes de Ventas (F8)"
+              title="Inteligencia y Reportes de Ventas (F6)"
             >
-              <span className="text-slate-400 font-mono text-[10px] group-hover:text-slate-600 dark:group-hover:text-slate-200">F8</span>
+              <span className="text-slate-400 font-mono text-[10px] group-hover:text-slate-600 dark:group-hover:text-slate-200">F6</span>
               <span>📊</span>
               <span className="overflow-hidden whitespace-nowrap transition-all duration-200 max-w-0 opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 text-xs">
                 Reportes
@@ -2041,6 +2046,24 @@ export function SalesStationPage({
               <SettingsIcon />
               <span className="overflow-hidden whitespace-nowrap transition-all duration-200 max-w-0 opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 text-xs">
                 Configuración
+              </span>
+            </button>
+          )}
+
+          {/* F8 Pedidos a Proveedores y Proyección */}
+          {(hasPermission(cashier, "compras:ver") ||
+            hasPermission(cashier, "inventario:ver") ||
+            hasPermission(cashier, "inventario:ajustar")) && (
+            <button
+              type="button"
+              onClick={onNavigateToOrders}
+              className="group flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200/60 dark:border-transparent transition-all duration-200 cursor-pointer shadow-2xs"
+              title="Pedidos a Proveedores y Proyección de Compras (F8)"
+            >
+              <span className="text-slate-400 font-mono text-[10px] group-hover:text-slate-600 dark:group-hover:text-slate-200">F8</span>
+              <span>📦</span>
+              <span className="overflow-hidden whitespace-nowrap transition-all duration-200 max-w-0 opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 text-xs">
+                Pedidos
               </span>
             </button>
           )}
@@ -2768,11 +2791,11 @@ export function SalesStationPage({
             <button
               onClick={handleHoldTicket}
               className="h-9 px-3 rounded-xl bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/40 dark:hover:bg-sky-900/60 text-sky-800 dark:text-sky-300 font-semibold text-xs border border-sky-200 dark:border-sky-800/60 flex items-center gap-1.5 transition-all shadow-2xs cursor-pointer"
-              title="Poner ticket en espera y abrir uno nuevo (F6)"
+              title="Poner ticket en espera y abrir uno nuevo (Shift+F6 o Ctrl+E)"
             >
               <span className="text-sky-600 dark:text-sky-400 font-bold">⏸</span>
               <span>Pendiente</span>
-              <span className="text-[9px] bg-sky-200/70 dark:bg-sky-800 text-sky-900 dark:text-sky-200 font-mono font-black px-1.5 py-0.5 rounded">F6</span>
+              <span className="text-[9px] bg-sky-200/70 dark:bg-sky-800 text-sky-900 dark:text-sky-200 font-mono font-black px-1.5 py-0.5 rounded">Shift+F6</span>
             </button>
 
             {/* Botón Cancelar */}

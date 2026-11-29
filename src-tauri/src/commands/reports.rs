@@ -965,7 +965,7 @@ pub fn get_sales_analytics(
     db: State<'_, Db>,
     filter: SalesReportFilterInput,
 ) -> AppResult<SalesAnalyticsReport> {
-    let conn = db.conn()?;
+    let conn = db.read_conn()?;
     build_sales_analytics(&conn, &filter)
 }
 

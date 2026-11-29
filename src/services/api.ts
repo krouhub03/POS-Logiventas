@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  Supplier,
+  PurchaseProjectionResponse,
+  ProjectionFilterInput,
+  ProductSalesHistoryInput,
+  ProductSalesHistoryResponse,
+  CreatePurchaseOrderInput,
+  PurchaseOrder,
+  ReceivePurchaseOrderInput,
+} from "../types";
+import type {
   AppInfo,
   CashierUser,
   CashShift,
@@ -273,5 +283,73 @@ export const api = {
       invoke<CustomerRemoteMovements>("get_customer_remote_movements", { erpId }),
     printStatement: (customerId: number) =>
       invoke<string>("print_customer_statement", { customerId }),
+  },
+
+  orders: {
+    syncSuppliers: () => invoke<number>("sync_suppliers"),
+    listSuppliers: () => invoke<Supplier[]>("list_suppliers"),
+    getProjection: (filter: ProjectionFilterInput) =>
+      invoke<PurchaseProjectionResponse>("get_purchase_projection", { filter }),
+    getProductHistory: (input: ProductSalesHistoryInput) =>
+      invoke<ProductSalesHistoryResponse>("get_product_sales_history", { input }),
+    setProductExpirationDate: (params: {
+      localProductId?: number | null;
+      erpProductId?: string | null;
+      sku?: string | null;
+      expirationDate: string | null;
+    }) =>
+      invoke<string | null>("set_product_expiration_date", {
+        localProductId: params.localProductId ?? null,
+        erpProductId: params.erpProductId ?? null,
+        sku: params.sku ?? null,
+        expirationDate: params.expirationDate,
+      }),
+    setProductShelfLifeDays: (params: {
+      localProductId?: number | null;
+      erpProductId?: string | null;
+      sku?: string | null;
+      shelfLifeDays: number | null;
+    }) =>
+      invoke<number | null>("set_product_shelf_life_days", {
+        localProductId: params.localProductId ?? null,
+        erpProductId: params.erpProductId ?? null,
+        sku: params.sku ?? null,
+        shelfLifeDays: params.shelfLifeDays,
+      }),
+    create: (input: CreatePurchaseOrderInput) =>
+      invoke<PurchaseOrder>("create_purchase_order", { input }),
+    updateDraft: (orderId: number, input: CreatePurchaseOrderInput) =>
+      invoke<PurchaseOrder>("update_draft_purchase_order", { orderId, input }),
+    deleteDraft: (orderId: number) =>
+      invoke<void>("delete_draft_purchase_order", { orderId }),
+    schedule: (orderId: number, scheduledOrderDate: string | null) =>
+      invoke<PurchaseOrder>("schedule_purchase_order", {
+        orderId,
+        scheduledOrderDate,
+      }),
+    list: () => invoke<PurchaseOrder[]>("list_purchase_orders"),
+    updateStatus: (orderId: number, status: string, receiveIntoStock: boolean) =>
+      invoke<PurchaseOrder>("update_purchase_order_status", {
+        orderId,
+        status,
+        receiveIntoStock,
+      }),
+    receive: (input: ReceivePurchaseOrderInput) =>
+      invoke<PurchaseOrder>("receive_purchase_order", { input }),
+    getProductSuppliers: (params: { productErpId?: string | null; localProductId?: number | null }) =>
+      invoke<string[]>("get_product_suppliers", {
+        productErpId: params.productErpId ?? null,
+        localProductId: params.localProductId ?? null,
+      }),
+    setProductSuppliers: (params: {
+      productErpId?: string | null;
+      localProductId?: number | null;
+      supplierErpIds: string[];
+    }) =>
+      invoke<string[]>("set_product_suppliers", {
+        productErpId: params.productErpId ?? null,
+        localProductId: params.localProductId ?? null,
+        supplierErpIds: params.supplierErpIds,
+      }),
   },
 };

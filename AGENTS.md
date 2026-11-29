@@ -33,9 +33,10 @@ El sistema está dividido estrictamente en dos capas locales comunicadas por IPC
 ```
 
 1. **Backend Rust (`src-tauri/`)**:
-   - Posee el **100% de la lógica de negocio local**: cálculo de impuestos (porcentuales en puntos base y nominales fijos), totales, descuentos, control de stock, apertura/cierre de turnos de caja (`cash_sessions`), hashing/verificación de credenciales PIN, control de acceso RBAC y persistencia transaccional ACID.
-   - Gestiona la base de datos local SQLite mediante `rusqlite` embebido en `%APPDATA%\com.briankrou.pos-logiventa\logiventa.db`.
-   - Administra el demonio de sincronización en segundo plano (Sync Outbox, deltas de inventario y reservas temporales) y la comunicación con periféricos (impresoras térmicas ESC/POS, lectores de código de barras, cajón de dinero).
+   - Posee el **100% de la lógica de negocio local**: cálculo de impuestos (porcentuales en puntos base y nominales fijos), totales, descuentos, control de stock, apertura/cierre de turnos de caja (`cash_sessions`), pedidos a proveedores (`orders.rs`), hashing/verificación de credenciales PIN, control de acceso RBAC y persistencia transaccional ACID.
+   - Gestiona la base de datos local SQLite mediante `rusqlite` embebido en `%APPDATA%\com.briankrou.pos-logiventa\logiventa.db`, con **doble conexión WAL** (`Db::conn()` para escrituras y `Db::read_conn()` en modo `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` para lecturas de mostrador concurrentes sin contención con el daemon de sync).
+   - Centraliza la comunicación HTTP hacia el ERP en `src-tauri/src/erp_client.rs` (`ErpClient` con pool de conexiones persistente y `resolve_erp_config`).
+   - Administra el demonio de sincronización en segundo plano modularizado en `src-tauri/src/commands/sync/{mod,daemon,outbox,catalog,inventory,reservations,customers}.rs` (Sync Outbox, deltas de inventario, reservas temporales, catálogo, clientes y pausa automática ante HTTP 402) y la comunicación con periféricos (impresoras térmicas ESC/POS, lectores de código de barras, cajón de dinero).
 
 2. **Frontend React 19 (`src/`)**:
    - Capa de **presentación y ergonomía de caja**. Cero lógica de negocio pesada en React.
@@ -88,12 +89,14 @@ El POS está diseñado para operar en sucursales con conectividad inestable o si
 ### 3.2. Mecanismo Outbox Local (`sync_queue`)
 - Cada evento transaccional local genera un registro en la tabla `sync_queue` con:
   - `id`: Autoincremental local.
-  - `entity_type`: `'customer' | 'sale' | 'customer_payment' | 'sale_return' | 'user_pin' | 'inventory_movement' | 'cash_session'`.
+  - `entity_type`: `'customer' | 'sale' | 'customer_payment' | 'sale_return' | 'user_pin' | 'inventory_movement' | 'cash_session' | 'product_suppliers' | 'purchase_order' | 'purchase_order_status'`.
   - `entity_id`: ID local de la entidad.
   - `payload`: JSON serializado con los datos de la operación.
   - `status`: `'pending' | 'in_flight' | 'synced' | 'failed'`.
   - `attempts`: Contador de reintentos y `last_error`.
-- Un demonio asíncrono en Rust (`start_sync_daemon` en `src-tauri/src/commands/sync.rs`) se ejecuta cada **10 segundos** (tras una pausa inicial de 3 segundos) para despachar la cola pendiente, subir productos creados en caja (`needs_erp_upload = 1`), descargar actualizaciones de catálogo, deltas de stock, bodegas, clientes, imágenes y medios de pago.
+- Un demonio asíncrono en Rust (`start_sync_daemon` en `src-tauri/src/commands/sync/daemon.rs`) se ejecuta cada **10 segundos** (tras una pausa inicial de 3 segundos) para despachar la cola pendiente (`outbox.rs`), subir productos creados en caja (`needs_erp_upload = 1`), descargar actualizaciones de catálogo (`catalog.rs`), deltas de stock (`inventory.rs`), bodegas, clientes con paginación incremental por cursor (`customers.rs`), proveedores, imágenes y medios de pago.
+- **Cerrojo Cloud (`permite_sync_cloud`)**: Si el plan del tenant no habilita sincronización en la nube o el ERP responde HTTP `402 Payment Required`, el POS pausa automáticamente el ciclo cloud (`permite_sync_cloud = '0'`) sin interrumpir la operación local Offline-First.
+- **Backoff de Conflictos de Turno**: Si al sincronizar un turno abierto el ERP reporta otro folio activo, el despachador aplica backoff exponencial (1 min → 5 min → 15 min) evitando bucles de conflicto.
 
 ### 3.3. Control de Turnos Locales (`cash_sessions`) y Medios de Pago (`payment_methods`)
 - Ningún cajero puede facturar sin haber abierto un turno de caja activo (`status = 'open'`) con su base inicial (`opening_cents`).
@@ -113,14 +116,15 @@ El POS está diseñado para operar en sucursales con conectividad inestable o si
    - `%APPDATA%\com.briankrou.pos-logiventa\logiventa.db` (en Windows).
    - En pruebas unitarias (`cargo test`), se utilizan bases de datos en memoria (`:memory:`).
 
-2. **Inmutabilidad de Migraciones**:
-   - Los scripts SQL residen en `src-tauri/migrations/000N_nombre.sql` (actualmente de `0001_initial.sql` a `0038_sync_warehouse_code_conflict_fix.sql`).
-   - **PROHIBIDO MODIFICAR** un archivo de migración existente que ya haya sido commiteado o ejecutado.
+2. **Inmutabilidad y Endurecimiento de Migraciones**:
+   - Los scripts SQL residen en `src-tauri/migrations/000N_nombre.sql` (actualmente de `0001_initial.sql` a `0042_sync_queue_orders_and_license.sql`, con bloque histórico congelado `0001..0041` y salto histórico documentado `0023 -> 0025`).
+   - **PROHIBIDO MODIFICAR** un archivo de migración existente que ya haya sido commiteado o ejecutado, y prohibido rellenar el hueco histórico `0024`.
    - Cualquier cambio de esquema requiere crear un nuevo archivo `00(N+1)_descripcion.sql` y registrarlo al final del arreglo `MIGRATIONS` en `src-tauri/src/db/migrations.rs`.
+   - La tolerancia heredada de `"duplicate column name"` está restringida estrictamente a `version <= 40` (`0001..0041`). A partir de `0042+` la ejecución es estricta y cualquier error SQL aborta la transacción. Los errores en `ensure_critical_schema` se registran por `eprintln!` en lugar de silenciarse.
 
-3. **Pragmas y Seguridad Transaccional**:
+3. **Pragmas, Lecturas Concurrentes WAL y Seguridad Transaccional**:
    - `PRAGMA foreign_keys = ON;` obligatorio en cada apertura de conexión.
-   - Modo WAL activado (`PRAGMA journal_mode = WAL;`) para permitir lecturas concurrentes sin bloquear escrituras de caja.
+   - Modo WAL activado (`PRAGMA journal_mode = WAL;`) con conexión dedicada de lectura `Db::read_conn()` (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, `register_custom_functions`, `busy_timeout` 5s; compartida únicamente en `:memory:`) para lecturas de mostrador (`products.rs`, `sales.rs`, `reports.rs`, `customers.rs`) sin bloquearse con escrituras de caja ni sincronización.
    - Toda operación multi-tabla debe envolverse en un bloque `conn.transaction()?`.
 
 ---

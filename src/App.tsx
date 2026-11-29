@@ -4,6 +4,7 @@ import { ProductsPage } from "./pages/ProductsPage";
 import { SalesStationPage } from "./pages/SalesStationPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SalesReportsPage } from "./pages/SalesReportsPage";
+import { OrdersPage } from "./pages/OrdersPage";
 import { PairingScreen } from "./components/PairingScreen";
 import { CashierLockScreen } from "./components/CashierLockScreen";
 import { OpenShiftModal } from "./components/OpenShiftModal";
@@ -31,7 +32,7 @@ function App() {
   const [loadingShift, setLoadingShift] = useState(false);
   const [showCloseShiftModal, setShowCloseShiftModal] = useState(false);
   const [exitActionPending, setExitActionPending] = useState(false);
-  const [currentView, setCurrentView] = useState<"sales" | "products" | "inventory" | "settings" | "reports">("sales");
+  const [currentView, setCurrentView] = useState<"sales" | "products" | "inventory" | "settings" | "reports" | "orders">("sales");
   const [loading, setLoading] = useState(true);
 
   const handleSetCashier = (cashier: CashierUser | null) => {
@@ -185,7 +186,23 @@ function App() {
     setCurrentView("reports");
   }, [activeCashier, alert]);
 
-  // Atajos globales para cambiar de vista (F1 = Ventas, F3 = Productos, F4 = Inventario, F7 = Configuración, F8 = Reportes)
+  const handleNavigateToOrders = useCallback(() => {
+    if (
+      !hasPermission(activeCashier, "compras:ver") &&
+      !hasPermission(activeCashier, "inventario:ver") &&
+      !hasPermission(activeCashier, "inventario:ajustar")
+    ) {
+      alert({
+        title: "Acceso Denegado",
+        message: "Tu perfil de usuario en el ERP no cuenta con permisos para acceder al módulo de Pedidos a Proveedores ('compras:ver' o 'inventario:ver').",
+        variant: "warning",
+      });
+      return;
+    }
+    setCurrentView("orders");
+  }, [activeCashier, alert]);
+
+  // Atajos globales para cambiar de vista (F1 = Ventas, F3 = Productos, F4 = Inventario, F6 = Reportes, F7 = Configuración, F8 = Pedidos)
   useEffect(() => {
     const handleGlobalKey = (e: KeyboardEvent) => {
       if (!activeCashier) return;
@@ -198,12 +215,15 @@ function App() {
       } else if (e.key === "F4") {
         e.preventDefault();
         handleNavigateToInventory();
+      } else if (e.key === "F6" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        handleNavigateToReports();
       } else if (e.key === "F7") {
         e.preventDefault();
         handleNavigateToSettings();
       } else if (e.key === "F8" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
-        handleNavigateToReports();
+        handleNavigateToOrders();
       } else if (e.key === "F11") {
         e.preventDefault();
         api.system.toggleFullscreen().catch(console.error);
@@ -211,7 +231,7 @@ function App() {
     };
     window.addEventListener("keydown", handleGlobalKey);
     return () => window.removeEventListener("keydown", handleGlobalKey);
-  }, [activeCashier, handleNavigateToProducts, handleNavigateToInventory, handleNavigateToSettings, handleNavigateToReports]);
+  }, [activeCashier, handleNavigateToProducts, handleNavigateToInventory, handleNavigateToSettings, handleNavigateToReports, handleNavigateToOrders]);
 
   const handleRequestCloseApp = useCallback(async () => {
     try {
@@ -342,8 +362,19 @@ function App() {
             onNavigateToInventory={handleNavigateToInventory}
             onNavigateToSettings={handleNavigateToSettings}
             onNavigateToReports={handleNavigateToReports}
+            onNavigateToOrders={handleNavigateToOrders}
           />
         </div>
+
+        {/* VISTA DE PEDIDOS A PROVEEDORES Y PROYECCIÓN */}
+        {currentView === "orders" && (
+          <div className="absolute inset-0 z-40 bg-slate-100 dark:bg-slate-950 overflow-hidden">
+            <OrdersPage
+              cashier={activeCashier}
+              onBackToSales={() => setCurrentView("sales")}
+            />
+          </div>
+        )}
 
         {/* VISTA DE INTELIGENCIA Y REPORTES DE VENTAS (F8) */}
         {currentView === "reports" && (

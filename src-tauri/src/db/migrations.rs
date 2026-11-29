@@ -2,10 +2,25 @@ use rusqlite::Connection;
 
 use crate::error::AppResult;
 
+/// Versión máxima de esquema (`PRAGMA user_version`) para la cual se tolera
+/// `"duplicate column name"` por compatibilidad con instalaciones heredadas
+/// donde `ensure_critical_schema` pudo haber agregado columnas antes de la migración.
+/// Corresponde a las migraciones congeladas `0001..0041` (versiones 1..=40 debido al
+/// salto histórico de numeración `0023 -> 0025`). A partir de `0042+` (version > 40)
+/// la ejecución es estricta y cualquier error SQL aborta la transacción.
+const LEGACY_DUPLICATE_COLUMN_MAX_VERSION: usize = 40;
+
 /// Migraciones en orden. El índice + 1 es la versión del esquema (`PRAGMA user_version`).
 /// Para agregar una nueva: crear `migrations/000N_nombre.sql` y añadirla al final.
-/// NUNCA modificar una migración ya publicada.
+///
+/// POLÍTICA DE INMUTABILIDAD:
+/// - Las migraciones `0001..0041` están CONGELADAS; NUNCA modificar ni reordenar entradas existentes.
+/// - Salto histórico `0023 -> 0025`: nunca existió `0024_*.sql`, por lo que a partir de
+///   `0025_add_plan_settings.sql` el `user_version` almacenado en SQLite es `N - 1`
+///   (p. ej. `0041` = `user_version 40`, `0042` = `user_version 41`). No rellenar el hueco
+///   `0024` bajo ninguna circunstancia para no desfasar bases de datos en producción.
 const MIGRATIONS: &[&str] = &[
+    // --- BLOQUE CONGELADO 0001..0041 (user_version 1..=40) ---
     include_str!("../../migrations/0001_initial.sql"),
     include_str!("../../migrations/0002_terminal_settings.sql"),
     include_str!("../../migrations/0003_hardware_settings.sql"),
@@ -29,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0021_product_images.sql"),
     include_str!("../../migrations/0022_strict_no_negative_stock.sql"),
     include_str!("../../migrations/0023_sale_returns_and_reprints.sql"),
+    // Salto histórico 0023 -> 0025: 0024 nunca se publicó; mantener índice intacto.
     include_str!("../../migrations/0025_add_plan_settings.sql"),
     include_str!("../../migrations/0026_user_permission_audit.sql"),
     include_str!("../../migrations/0027_eleventa_fields.sql"),
@@ -44,6 +60,13 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0037_kardex_pos_terminals_filter.sql"),
     include_str!("../../migrations/0038_sync_warehouse_code_conflict_fix.sql"),
     include_str!("../../migrations/0039_payment_methods_color_and_image.sql"),
+    include_str!("../../migrations/0040_suppliers_and_purchase_orders.sql"),
+    include_str!("../../migrations/0041_product_suppliers.sql"),
+    // --- MIGRACIONES ESTRICTAS 0042+ (user_version >= 41) ---
+    include_str!("../../migrations/0042_sync_queue_orders_and_license.sql"),
+    include_str!("../../migrations/0043_product_expiration_date.sql"),
+    include_str!("../../migrations/0044_product_shelf_life_days.sql"),
+    include_str!("../../migrations/0045_purchase_order_scheduled_date.sql"),
 ];
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
@@ -62,11 +85,18 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
     false
 }
 
+fn exec_schema_guard(conn: &Connection, label: &str, sql: &str) {
+    if let Err(err) = conn.execute(sql, []) {
+        eprintln!("[db::migrations::ensure_critical_schema] {label}: {err}");
+    }
+}
+
 fn ensure_critical_schema(conn: &Connection) -> AppResult<()> {
     if !column_exists(conn, "users", "last_modified_by") {
-        let _ = conn.execute(
+        exec_schema_guard(
+            conn,
+            "users.last_modified_by",
             "ALTER TABLE users ADD COLUMN last_modified_by TEXT DEFAULT 'system'",
-            [],
         );
     }
 
@@ -97,66 +127,82 @@ fn ensure_critical_schema(conn: &Connection) -> AppResult<()> {
     )?;
 
     if !column_exists(conn, "products", "wholesale_price_cents") {
-        let _ = conn.execute(
+        exec_schema_guard(
+            conn,
+            "products.wholesale_price_cents",
             "ALTER TABLE products ADD COLUMN wholesale_price_cents INTEGER NOT NULL DEFAULT 0",
-            [],
         );
     }
     if !column_exists(conn, "products", "max_stock") {
-        let _ = conn.execute(
+        exec_schema_guard(
+            conn,
+            "products.max_stock",
             "ALTER TABLE products ADD COLUMN max_stock REAL NOT NULL DEFAULT 0",
-            [],
         );
     }
     if !column_exists(conn, "sales", "paid_cents") {
-        let _ = conn.execute(
+        exec_schema_guard(
+            conn,
+            "sales.paid_cents",
             "ALTER TABLE sales ADD COLUMN paid_cents INTEGER NOT NULL DEFAULT 0",
-            [],
         );
     }
     if !column_exists(conn, "sales", "change_cents") {
-        let _ = conn.execute(
+        exec_schema_guard(
+            conn,
+            "sales.change_cents",
             "ALTER TABLE sales ADD COLUMN change_cents INTEGER NOT NULL DEFAULT 0",
-            [],
         );
     }
 
     if !column_exists(conn, "sales", "client_tx_id") {
-        let _ = conn.execute("ALTER TABLE sales ADD COLUMN client_tx_id TEXT", []);
-        let _ = conn.execute(
+        exec_schema_guard(
+            conn,
+            "sales.client_tx_id",
+            "ALTER TABLE sales ADD COLUMN client_tx_id TEXT",
+        );
+        exec_schema_guard(
+            conn,
+            "idx_sales_client_tx_id",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_client_tx_id ON sales(client_tx_id) WHERE client_tx_id IS NOT NULL",
-            [],
         );
     }
 
     // Saneamiento automático de registros en sync_queue estancados (>= 10 intentos)
-    let _ = conn.execute(
+    exec_schema_guard(
+        conn,
+        "sync_queue.fail_stalled",
         "UPDATE sync_queue SET status = 'failed' WHERE status = 'pending' AND attempts >= 10",
-        [],
     );
 
     // Saneamiento y coherencia de configuración de apertura automática de cajón monedero
-    let _ = conn.execute(
+    exec_schema_guard(
+        conn,
+        "settings.drawer_open_on_print",
         "INSERT OR IGNORE INTO settings (key, value) VALUES ('drawer_open_on_print', 'true')",
-        [],
     );
-    let _ = conn.execute(
+    exec_schema_guard(
+        conn,
+        "settings.drawer_open_on_sale",
         "INSERT OR IGNORE INTO settings (key, value) VALUES ('drawer_open_on_sale', 'true')",
-        [],
     );
 
     // Alinear política de stock crítico con arquitectura Offline-First para no bloquear venta de última unidad
-    let _ = conn.execute(
+    exec_schema_guard(
+        conn,
+        "settings.offline_stock_policy.update",
         "UPDATE settings SET value = 'permissive' WHERE key = 'offline_stock_policy' AND value = 'strict'",
-        [],
     );
-    let _ = conn.execute(
+    exec_schema_guard(
+        conn,
+        "settings.offline_stock_policy.insert",
         "INSERT OR IGNORE INTO settings (key, value) VALUES ('offline_stock_policy', 'permissive')",
-        [],
     );
 
     // Asegurar tabla warehouses y columnas de kardex enriquecidas
-    let _ = conn.execute(
+    exec_schema_guard(
+        conn,
+        "warehouses.create",
         "CREATE TABLE IF NOT EXISTS warehouses (
             id          TEXT PRIMARY KEY,
             code        TEXT NOT NULL UNIQUE,
@@ -165,30 +211,56 @@ fn ensure_critical_schema(conn: &Connection) -> AppResult<()> {
             active      INTEGER NOT NULL DEFAULT 1,
             updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
         )",
-        [],
     );
-    let _ = conn.execute(
+    exec_schema_guard(
+        conn,
+        "warehouses.default_seed",
         "INSERT OR IGNORE INTO warehouses (id, code, name, is_default, active)
          VALUES ('bod-default', 'BOD-01', 'Bodega Principal', 1, 1)",
-        [],
     );
     if !column_exists(conn, "inventory_movements", "warehouse_id") {
-        let _ = conn.execute("ALTER TABLE inventory_movements ADD COLUMN warehouse_id TEXT REFERENCES warehouses(id)", []);
-        let _ = conn.execute("UPDATE inventory_movements SET warehouse_id = 'bod-default' WHERE warehouse_id IS NULL", []);
+        exec_schema_guard(
+            conn,
+            "inventory_movements.warehouse_id",
+            "ALTER TABLE inventory_movements ADD COLUMN warehouse_id TEXT REFERENCES warehouses(id)",
+        );
+        exec_schema_guard(
+            conn,
+            "inventory_movements.warehouse_id.backfill",
+            "UPDATE inventory_movements SET warehouse_id = 'bod-default' WHERE warehouse_id IS NULL",
+        );
     }
     if !column_exists(conn, "inventory_movements", "balance_before") {
-        let _ = conn.execute("ALTER TABLE inventory_movements ADD COLUMN balance_before REAL DEFAULT 0", []);
+        exec_schema_guard(
+            conn,
+            "inventory_movements.balance_before",
+            "ALTER TABLE inventory_movements ADD COLUMN balance_before REAL DEFAULT 0",
+        );
     }
     if !column_exists(conn, "inventory_movements", "balance_after") {
-        let _ = conn.execute("ALTER TABLE inventory_movements ADD COLUMN balance_after REAL DEFAULT 0", []);
+        exec_schema_guard(
+            conn,
+            "inventory_movements.balance_after",
+            "ALTER TABLE inventory_movements ADD COLUMN balance_after REAL DEFAULT 0",
+        );
     }
     if !column_exists(conn, "inventory_movements", "unit_cost_cents") {
-        let _ = conn.execute("ALTER TABLE inventory_movements ADD COLUMN unit_cost_cents INTEGER DEFAULT 0", []);
+        exec_schema_guard(
+            conn,
+            "inventory_movements.unit_cost_cents",
+            "ALTER TABLE inventory_movements ADD COLUMN unit_cost_cents INTEGER DEFAULT 0",
+        );
     }
     if !column_exists(conn, "inventory_movements", "erp_movement_id") {
-        let _ = conn.execute("ALTER TABLE inventory_movements ADD COLUMN erp_movement_id TEXT", []);
+        exec_schema_guard(
+            conn,
+            "inventory_movements.erp_movement_id",
+            "ALTER TABLE inventory_movements ADD COLUMN erp_movement_id TEXT",
+        );
     }
-    let _ = conn.execute(
+    exec_schema_guard(
+        conn,
+        "pos_terminals.create",
         "CREATE TABLE IF NOT EXISTS pos_terminals (
             id            TEXT PRIMARY KEY,
             code          TEXT NOT NULL,
@@ -198,18 +270,43 @@ fn ensure_critical_schema(conn: &Connection) -> AppResult<()> {
             active        INTEGER NOT NULL DEFAULT 1,
             updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
         )",
-        [],
     );
     if !column_exists(conn, "inventory_movements", "caja_id") {
-        let _ = conn.execute("ALTER TABLE inventory_movements ADD COLUMN caja_id TEXT", []);
+        exec_schema_guard(
+            conn,
+            "inventory_movements.caja_id",
+            "ALTER TABLE inventory_movements ADD COLUMN caja_id TEXT",
+        );
     }
     if !column_exists(conn, "inventory_movements", "caja_code") {
-        let _ = conn.execute("ALTER TABLE inventory_movements ADD COLUMN caja_code TEXT", []);
+        exec_schema_guard(
+            conn,
+            "inventory_movements.caja_code",
+            "ALTER TABLE inventory_movements ADD COLUMN caja_code TEXT",
+        );
     }
     if !column_exists(conn, "inventory_movements", "caja_name") {
-        let _ = conn.execute("ALTER TABLE inventory_movements ADD COLUMN caja_name TEXT", []);
+        exec_schema_guard(
+            conn,
+            "inventory_movements.caja_name",
+            "ALTER TABLE inventory_movements ADD COLUMN caja_name TEXT",
+        );
     }
 
+    Ok(())
+}
+
+fn apply_migration_batch(tx: &rusqlite::Transaction<'_>, version: usize, sql: &str) -> AppResult<()> {
+    if let Err(err) = tx.execute_batch(sql) {
+        let msg = err.to_string().to_lowercase();
+        if version <= LEGACY_DUPLICATE_COLUMN_MAX_VERSION && msg.contains("duplicate column name") {
+            eprintln!(
+                "[db::migrations] Tolerando columna duplicada en migración heredada v{version}: {err}"
+            );
+        } else {
+            return Err(err.into());
+        }
+    }
     Ok(())
 }
 
@@ -219,12 +316,7 @@ pub fn run(conn: &mut Connection) -> AppResult<()> {
     for (idx, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let version = idx + 1;
         let tx = conn.transaction()?;
-        if let Err(err) = tx.execute_batch(sql) {
-            let msg = err.to_string().to_lowercase();
-            if !msg.contains("duplicate column name") {
-                return Err(err.into());
-            }
-        }
+        apply_migration_batch(&tx, version, sql)?;
         tx.pragma_update(None, "user_version", version as i64)?;
         tx.commit()?;
     }
@@ -371,5 +463,133 @@ mod tests {
             )
             .unwrap();
         assert_eq!(moved_wh2, "bod_real_2");
+    }
+
+    #[test]
+    fn migration_0042_supports_new_sync_queue_entities_and_license_setting() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run(&mut conn).unwrap();
+
+        let permite_sync: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'permite_sync_cloud'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(permite_sync, "1");
+
+        for etype in [
+            "purchase_order",
+            "purchase_order_status",
+            "product_suppliers",
+            "user_pin",
+        ] {
+            conn.execute(
+                "INSERT INTO sync_queue (entity_type, entity_id, payload, status) VALUES (?1, 1, '{}', 'pending')",
+                rusqlite::params![etype],
+            )
+            .unwrap();
+        }
+
+        // Debe rechazar entity_type vacío o solo espacios
+        let blank_res = conn.execute(
+            "INSERT INTO sync_queue (entity_type, entity_id, payload, status) VALUES ('   ', 1, '{}', 'pending')",
+            [],
+        );
+        assert!(blank_res.is_err());
+
+        // Debe permitir kind = 'purchase_receipt' en inventory_movements
+        conn.execute(
+            "INSERT INTO products (id, sku, name, price_cents, cost_cents, stock, active)
+             VALUES (1, 'SKU-042', 'Prod 042', 1000, 500, 10.0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inventory_movements (product_id, kind, quantity, reference, warehouse_id)
+             VALUES (1, 'purchase_receipt', 5.0, 'Pedido #PED-00001', 'bod-default')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn setup_db_at_version(conn: &mut Connection, target_version: usize) {
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for (idx, sql) in MIGRATIONS.iter().take(target_version).enumerate() {
+            let version = idx + 1;
+            let tx = conn.transaction().unwrap();
+            apply_migration_batch(&tx, version, sql).unwrap();
+            tx.pragma_update(None, "user_version", version as i64).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+
+    #[test]
+    fn migrations_upgrade_cleanly_from_v0_v36_and_v40() {
+        for start_version in [0usize, 36usize, 40usize] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            if start_version > 0 {
+                setup_db_at_version(&mut conn, start_version);
+                let v_before: i64 = conn
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .unwrap();
+                assert_eq!(v_before as usize, start_version);
+            }
+
+            run(&mut conn).unwrap();
+            let v_after: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                v_after as usize,
+                MIGRATIONS.len(),
+                "Fallo actualizando desde v{start_version}"
+            );
+
+            // Verificar elementos críticos de 0040..0042 y de ensure_critical_schema
+            assert!(column_exists(&conn, "products", "wholesale_price_cents"));
+            assert!(column_exists(&conn, "sales", "client_tx_id"));
+            assert!(column_exists(&conn, "inventory_movements", "caja_id"));
+            let permite_sync: String = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'permite_sync_cloud'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(permite_sync, "1");
+
+            // Idempotente tras llegar a HEAD
+            run(&mut conn).unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicate_column_tolerance_is_restricted_to_legacy_versions_only() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE t_dup (id INTEGER PRIMARY KEY, col_a TEXT)", [])
+            .unwrap();
+
+        let dup_sql = "ALTER TABLE t_dup ADD COLUMN col_a TEXT;";
+
+        // v40 (<= LEGACY_DUPLICATE_COLUMN_MAX_VERSION): tolera duplicate column name
+        {
+            let tx = conn.transaction().unwrap();
+            apply_migration_batch(&tx, 40, dup_sql).expect("v40 debe tolerar duplicate column");
+            tx.commit().unwrap();
+        }
+
+        // v41 (0042+): estricto, debe fallar ante duplicate column name
+        {
+            let tx = conn.transaction().unwrap();
+            let res = apply_migration_batch(&tx, 41, dup_sql);
+            assert!(
+                res.is_err(),
+                "0042+ (version > 40) no debe tolerar duplicate column name"
+            );
+        }
     }
 }

@@ -1,24 +1,14 @@
-use reqwest::Client;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use std::time::Duration;
 use tauri::State;
 
 use crate::db::Db;
+use crate::erp_client::{get_setting, resolve_erp_config, ErpClient};
 use crate::error::{AppError, AppResult};
 use crate::models::shift::{
     CashShift, CloseShiftInput, OpenShiftInput, ShiftPaymentBreakdown, ShiftSummary, ShiftZReport,
 };
-
-fn get_setting(conn: &rusqlite::Connection, key: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = ?1",
-        params![key],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .filter(|s| !s.is_empty())
-}
 
 pub fn internal_get_active_shift(conn: &rusqlite::Connection) -> AppResult<Option<CashShift>> {
     let mut stmt = conn.prepare(
@@ -144,14 +134,14 @@ pub fn open_shift_in_conn(
 #[tauri::command]
 pub async fn open_shift(
     db: State<'_, Db>,
+    erp_client: State<'_, ErpClient>,
     user_id: i64,
     input: OpenShiftInput,
 ) -> AppResult<CashShift> {
-    let (mut shift, erp_url, terminal_token, erp_user_id) = {
+    let (mut shift, cfg, erp_user_id) = {
         let conn = db.conn()?;
         let created = open_shift_in_conn(&conn, user_id, &input)?;
-        let erp_u = get_setting(&conn, "erp_url");
-        let token = get_setting(&conn, "terminal_token");
+        let cfg = resolve_erp_config(&conn);
         let erp_uid: Option<String> = conn
             .query_row(
                 "SELECT erp_user_id FROM users WHERE id = ?1",
@@ -160,41 +150,50 @@ pub async fn open_shift(
             )
             .ok()
             .flatten();
-        (created, erp_u, token, erp_uid)
+        (created, cfg, erp_uid)
     };
 
     // Intentar sincronizar con el ERP (M2M) si hay red y token
-    if let (Some(url), Some(token), Some(ref uid)) = (erp_url, terminal_token, erp_user_id.as_ref()) {
-        let clean_url = url.trim_end_matches('/');
-        let api_url = format!("{}/api/pos/v1/sync/turno", clean_url);
-        let client = Client::builder()
-            .user_agent("Metahabi-POS/0.2 (Windows; Desktop)")
-            .timeout(Duration::from_secs(5))
-            .build()?;
+    if cfg.has_token() {
+        if let Some(ref uid) = erp_user_id {
+            let api_url = cfg.endpoint("/api/pos/v1/sync/turno");
+            let body = json!({
+                "folioTurno": shift.folio,
+                "baseInicial": (input.opening_cents as f64) / 100.0,
+                "erpUserId": uid,
+                "fechaApertura": shift.opened_at,
+            });
 
-        let body = json!({
-            "folioTurno": shift.folio,
-            "baseInicial": (input.opening_cents as f64) / 100.0,
-            "erpUserId": uid,
-            "fechaApertura": shift.opened_at,
-        });
-
-        if let Ok(res) = client
-            .post(&api_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .json(&body)
-            .send()
-            .await
-        {
-            if res.status().is_success() {
-                if let Ok(json_res) = res.json::<serde_json::Value>().await {
-                    if let Some(tid) = json_res["data"]["turno"]["id"].as_str() {
-                        shift.erp_turno_id = Some(tid.to_string());
-                        let conn = db.conn()?;
-                        let _ = conn.execute(
-                            "UPDATE cash_sessions SET erp_turno_id = ?1 WHERE id = ?2",
-                            params![tid, shift.id],
-                        );
+            if let Ok(res) = erp_client
+                .client()
+                .post(&api_url)
+                .timeout(Duration::from_secs(5))
+                .header("Authorization", format!("Bearer {}", cfg.token))
+                .json(&body)
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    if let Ok(json_res) = res.json::<serde_json::Value>().await {
+                        match crate::commands::sync::extract_matching_erp_turno_id(&shift.folio, &json_res) {
+                            Ok(Some(tid)) => {
+                                shift.erp_turno_id = Some(tid.clone());
+                                let conn = db.conn()?;
+                                let _ = conn.execute(
+                                    "UPDATE cash_sessions SET erp_turno_id = ?1 WHERE id = ?2",
+                                    params![tid, shift.id],
+                                );
+                                crate::commands::sync::clear_shift_folio_conflict(&shift.folio);
+                            }
+                            Err(erp_folio) => {
+                                let wait_secs = crate::commands::sync::record_shift_folio_conflict(&shift.folio);
+                                eprintln!(
+                                    "[shifts] Conflicto de folio al abrir turno: local='{}', erp='{}'. No se guarda erp_turno_id (backoff {}s).",
+                                    shift.folio, erp_folio, wait_secs
+                                );
+                            }
+                            Ok(None) => {}
+                        }
                     }
                 }
             }
@@ -537,8 +536,10 @@ pub fn close_shift_in_conn(
         "totalVentas": (summary.total_sales_cents as f64) / 100.0,
         "cantidadVentas": summary.sales_count,
         "totalEfectivo": ((summary.cash_sales_cents + summary.customer_payments_cash_cents) as f64) / 100.0,
+        "totalBanco": (summary.transfer_sales_cents as f64) / 100.0,
         "totalTarjeta": (summary.card_sales_cents as f64) / 100.0,
-        "totalDigital": ((summary.transfer_sales_cents + summary.other_sales_cents + summary.customer_payments_other_cents) as f64) / 100.0,
+        "totalDigital": ((summary.other_sales_cents + summary.customer_payments_other_cents) as f64) / 100.0,
+        "totalDevolucionesEfectivo": (cash_returns_cents as f64) / 100.0,
         "totalIva": (summary.total_tax_cents as f64) / 100.0
     });
 
@@ -569,13 +570,13 @@ pub fn close_shift_in_conn(
 #[tauri::command]
 pub async fn close_shift(
     db: State<'_, Db>,
+    erp_client: State<'_, ErpClient>,
     input: CloseShiftInput,
 ) -> AppResult<CashShift> {
-    let (closed_shift, erp_url, terminal_token, erp_user_id, pending_sales_or_payments, queued_payload_str) = {
+    let (closed_shift, cfg, erp_user_id, pending_sales_or_payments, queued_payload_str) = {
         let conn = db.conn()?;
         let closed = close_shift_in_conn(&conn, &input)?;
-        let erp_u = get_setting(&conn, "erp_url");
-        let token = get_setting(&conn, "terminal_token");
+        let cfg = resolve_erp_config(&conn);
         let erp_uid: Option<String> = conn
             .query_row(
                 "SELECT erp_user_id FROM users WHERE id = ?1",
@@ -598,51 +599,50 @@ pub async fn close_shift(
                 |r| r.get(0),
             )
             .ok();
-        (closed, erp_u, token, erp_uid, pending_count, payload_str)
+        (closed, cfg, erp_uid, pending_count, payload_str)
     };
 
     // Si hay ventas o abonos pendientes en cola, despachar primero el outbox completo en orden
     // para que las ventas lleguen al ERP antes que el cierre Z-Report.
     if pending_sales_or_payments > 0 {
         let _ = crate::commands::sync::dispatch_outbox_internal(&db).await;
-    } else if let (Some(url), Some(token), Some(ref uid)) = (erp_url, terminal_token, erp_user_id.as_ref()) {
-        let clean_url = url.trim_end_matches('/');
-        let api_url = format!("{}/api/pos/v1/sync/cierre-turno", clean_url);
-        let client = Client::builder()
-            .user_agent("Metahabi-POS/0.2 (Windows; Desktop)")
-            .timeout(Duration::from_secs(8))
-            .build()?;
+    } else if cfg.has_token() {
+        if let Some(ref uid) = erp_user_id {
+            let api_url = cfg.endpoint("/api/pos/v1/sync/cierre-turno");
 
-        let mut body = queued_payload_str
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .unwrap_or_else(|| {
-                json!({
-                    "folioTurno": closed_shift.folio,
-                    "erpUserId": uid,
-                    "efectivoDeclarado": (input.declared_cents as f64) / 100.0,
-                    "baseInicial": (closed_shift.opening_cents as f64) / 100.0,
-                    "fechaApertura": closed_shift.opened_at,
-                    "fechaCierre": closed_shift.closed_at.clone().unwrap_or_default(),
-                    "observaciones": input.notes.clone().unwrap_or_default()
-                })
-            });
-        body["erpUserId"] = json!(uid);
+            let mut body = queued_payload_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .unwrap_or_else(|| {
+                    json!({
+                        "folioTurno": closed_shift.folio,
+                        "erpUserId": uid,
+                        "efectivoDeclarado": (input.declared_cents as f64) / 100.0,
+                        "baseInicial": (closed_shift.opening_cents as f64) / 100.0,
+                        "fechaApertura": closed_shift.opened_at,
+                        "fechaCierre": closed_shift.closed_at.clone().unwrap_or_default(),
+                        "observaciones": input.notes.clone().unwrap_or_default()
+                    })
+                });
+            body["erpUserId"] = json!(uid);
 
-        if let Ok(res) = client
-            .post(&api_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .json(&body)
-            .send()
-            .await
-        {
-            if res.status().is_success() {
-                let conn = db.conn()?;
-                let _ = conn.execute(
-                    "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now')
-                     WHERE entity_type = 'cash_session' AND entity_id = ?1",
-                    params![closed_shift.id],
-                );
+            if let Ok(res) = erp_client
+                .client()
+                .post(&api_url)
+                .timeout(Duration::from_secs(8))
+                .header("Authorization", format!("Bearer {}", cfg.token))
+                .json(&body)
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    let conn = db.conn()?;
+                    let _ = conn.execute(
+                        "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now')
+                         WHERE entity_type = 'cash_session' AND entity_id = ?1",
+                        params![closed_shift.id],
+                    );
+                }
             }
         }
     }
@@ -853,5 +853,17 @@ mod tests {
         assert_eq!(closed.declared_cents, Some(8500000));
         assert_eq!(closed.difference_cents, Some(0));
         assert_eq!(closed.status, "closed");
+
+        // Verificar que sync_payload envíe totalBanco y totalDevolucionesEfectivo por separado
+        let payload_str: String = conn
+            .query_row(
+                "SELECT payload FROM sync_queue WHERE entity_type = 'cash_session' AND entity_id = ?1",
+                params![closed.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+        assert_eq!(payload["totalDevolucionesEfectivo"].as_f64(), Some(10000.0));
+        assert_eq!(payload["totalBanco"].as_f64(), Some(0.0));
     }
 }

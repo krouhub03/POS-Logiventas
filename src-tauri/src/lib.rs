@@ -1,11 +1,13 @@
 mod commands;
 mod db;
+mod erp_client;
 mod error;
 mod models;
 
 use tauri::{Emitter, Manager};
 
 use crate::db::Db;
+use crate::erp_client::ErpClient;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -34,6 +36,7 @@ pub fn run() {
             let db_path = app.path().app_data_dir()?.join("logiventa.db");
             let db = Db::open(&db_path)?;
             app.manage(db.clone());
+            app.manage(ErpClient::new());
             // 🚀 Iniciar Daemon de Sincronización Automática Continua en segundo plano
             commands::sync::start_sync_daemon(app.handle().clone(), db);
             Ok(())
@@ -161,8 +164,23 @@ pub fn run() {
             commands::images::save_product_image_local,
             commands::images::delete_product_image_local,
             commands::images::get_product_image_base64,
-        commands::license::get_plan_info,
-        commands::license::validate_license,
+            commands::license::get_plan_info,
+            commands::license::validate_license,
+            commands::orders::sync_suppliers,
+            commands::orders::list_suppliers,
+            commands::orders::get_purchase_projection,
+            commands::orders::get_product_sales_history,
+            commands::orders::set_product_expiration_date,
+            commands::orders::set_product_shelf_life_days,
+            commands::orders::create_purchase_order,
+            commands::orders::update_draft_purchase_order,
+            commands::orders::delete_draft_purchase_order,
+            commands::orders::schedule_purchase_order,
+            commands::orders::receive_purchase_order,
+            commands::orders::list_purchase_orders,
+            commands::orders::update_purchase_order_status,
+            commands::orders::get_product_suppliers,
+            commands::orders::set_product_suppliers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

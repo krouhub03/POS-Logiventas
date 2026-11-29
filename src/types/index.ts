@@ -900,3 +900,177 @@ export interface SalesAnalyticsReport {
   cashierBreakdown: CashierSalesStat[];
 }
 
+/* ==============================================================
+   Módulo de Pedidos a Proveedores y Proyección en Unidades Netas
+   ============================================================== */
+
+export interface Supplier {
+  id: string;
+  nit: string;
+  name: string;
+  phone: string | null;
+  cellphone: string | null;
+  whatsapp: string | null;
+  email: string | null;
+  contact: string | null;
+  active: boolean;
+}
+
+export interface ProjectionItem {
+  localProductId: number | null;
+  erpProductId: string | null;
+  sku: string;
+  barcode: string | null;
+  name: string;
+  unit: string;
+  costCents: number;
+  currentStock: number;
+  inTransitUnits: number;
+  soldInPeriod: number;
+  dailySales: number;
+  projectedBaseUnits: number;
+  bufferUnits: number;
+  suggestedUnits: number;
+  daysOfStock: number;
+  trendPct?: number;
+  confidence?: "alta" | "media" | "baja" | string;
+  expirationDate?: string | null;
+  shelfLifeDays?: number | null;
+  supplierIds: string[];
+}
+
+export interface DailySalesPointOrder {
+  date: string;
+  weekday: number;
+  unitsSold: number;
+}
+
+export interface ProductSalesHistoryInput {
+  localProductId?: number | null;
+  erpProductId?: string | null;
+  sku: string;
+  warehouseId?: string;
+  coverageDays?: number;
+  bufferPct?: number;
+}
+
+export interface ProductSalesHistoryResponse {
+  source: "cloud_all_registers" | "local_offline" | string;
+  erpProductId: string | null;
+  sku: string;
+  name: string;
+  unit: string;
+  currentStock: number;
+  inTransitUnits: number;
+  totalSold7d: number;
+  totalSold14d: number;
+  totalSold30d: number;
+  totalSold60d: number;
+  peakDate: string | null;
+  peakUnits: number;
+  activeDays: number;
+  dailySales: number;
+  trendPct: number;
+  confidence: "alta" | "media" | "baja" | string;
+  projectedBaseUnits: number;
+  bufferUnits: number;
+  suggestedUnits: number;
+  daysOfStock: number;
+  weekdayFactors: number[];
+  dailyPoints: DailySalesPointOrder[];
+}
+
+export interface PurchaseProjectionResponse {
+  source: "cloud_all_registers" | "local_offline" | string;
+  historyDays: number;
+  coverageDays: number;
+  bufferPct: number;
+  warehouseId: string;
+  items: ProjectionItem[];
+}
+
+export interface ProjectionFilterInput {
+  warehouseId?: string;
+  historyDays?: number;
+  coverageDays?: number;
+  bufferPct?: number;
+}
+
+export interface PurchaseOrderItemInput {
+  productId?: number | null;
+  erpProductId?: string | null;
+  sku: string;
+  name: string;
+  stockAtOrder: number;
+  dailySales: number;
+  suggestedUnits: number;
+  orderedUnits: number;
+  unitCostCents: number;
+}
+
+export interface CreatePurchaseOrderInput {
+  supplierId?: string | null;
+  supplierName: string;
+  warehouseId?: string | null;
+  warehouseName?: string | null;
+  status?: "BORRADOR" | "PROGRAMADO" | "ENVIADO" | "RECIBIDO" | "CANCELADO";
+  historyDays: number;
+  coverageDays: number;
+  bufferPct: number;
+  notes?: string | null;
+  items: PurchaseOrderItemInput[];
+}
+
+export interface PurchaseOrderItem {
+  id: number;
+  productId: number | null;
+  erpProductId: string | null;
+  sku: string;
+  name: string;
+  stockAtOrder: number;
+  dailySales: number;
+  suggestedUnits: number;
+  orderedUnits: number;
+  receivedUnits: number;
+  unitCostCents: number;
+  subtotalCents: number;
+}
+
+export interface PurchaseOrder {
+  id: number;
+  erpId: string | null;
+  folio: string;
+  supplierId: string | null;
+  supplierName: string;
+  warehouseId: string | null;
+  warehouseName: string | null;
+  status: string;
+  historyDays: number;
+  coverageDays: number;
+  bufferPct: number;
+  totalUnits: number;
+  totalEstimatedCents: number;
+  notes: string | null;
+  scheduledOrderDate: string | null;
+  createdAt: string;
+  receivedAt: string | null;
+  synced: boolean;
+  items: PurchaseOrderItem[];
+}
+
+export interface ReceiveOrderItemInput {
+  orderItemId?: number | null;
+  productId?: number | null;
+  erpProductId?: string | null;
+  sku: string;
+  name: string;
+  receivedUnits: number;
+  unitCostCents: number;
+}
+
+export interface ReceivePurchaseOrderInput {
+  orderId: number;
+  items: ReceiveOrderItemInput[];
+  closeOrder: boolean;
+}
+

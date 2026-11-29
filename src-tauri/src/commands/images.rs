@@ -58,6 +58,7 @@ pub async fn download_pending_images_internal(app: &AppHandle, db: &Db) -> AppRe
         let mut stmt = conn.prepare(
             "SELECT id, sku, image_url, image_hash FROM products \
              WHERE image_sync_status IN ('pending_download', 'failed') AND image_url IS NOT NULL AND active = 1 \
+             ORDER BY CASE WHEN image_sync_status = 'pending_download' THEN 0 ELSE 1 END, id ASC \
              LIMIT 15",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -97,8 +98,12 @@ pub async fn download_pending_images_internal(app: &AppHandle, db: &Db) -> AppRe
             format!("{}/{}", erp_url.trim_end_matches('/'), image_url.trim_start_matches('/'))
         };
 
+        let is_erp_host = !erp_url.is_empty()
+            && full_url
+                .trim_end_matches('/')
+                .starts_with(erp_url.trim_end_matches('/'));
         let mut req = client.get(&full_url);
-        if !token.is_empty() {
+        if is_erp_host && !token.is_empty() {
             req = req.header("Authorization", format!("Bearer {token}"));
         }
         let res = req.send().await;
