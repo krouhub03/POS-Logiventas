@@ -257,19 +257,29 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
     let (customer_payments_cash_cents, customer_payments_other_cents): (i64, i64) = conn.query_row(
         "SELECT 
             COALESCE(SUM(CASE 
-                WHEN pm.type = 'EFECTIVO' 
-                     OR LOWER(COALESCE(pm.code, '')) LIKE '%cash%' 
-                     OR LOWER(COALESCE(cp.payment_method_id, '')) IN ('cash', 'efectivo', 'pm_cash') 
-                     OR cp.payment_method_id IS NULL 
+                WHEN UPPER(COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), ''), '')) = 'EFECTIVO'
+                     OR (
+                         COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), '')) IS NULL
+                         AND (
+                             LOWER(COALESCE(pm.code, cp.method_name, cp.payment_method_id, '')) LIKE '%cash%'
+                             OR LOWER(COALESCE(pm.code, cp.method_name, cp.payment_method_id, '')) LIKE '%efectivo%'
+                             OR (cp.payment_method_id IS NULL AND cp.method_name IS NULL)
+                         )
+                     )
                 THEN cp.amount_cents 
                 ELSE 0 
             END), 0) as cp_cash_cents,
             COALESCE(SUM(CASE 
                 WHEN NOT (
-                     pm.type = 'EFECTIVO' 
-                     OR LOWER(COALESCE(pm.code, '')) LIKE '%cash%' 
-                     OR LOWER(COALESCE(cp.payment_method_id, '')) IN ('cash', 'efectivo', 'pm_cash') 
-                     OR cp.payment_method_id IS NULL
+                    UPPER(COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), ''), '')) = 'EFECTIVO'
+                    OR (
+                        COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), '')) IS NULL
+                        AND (
+                            LOWER(COALESCE(pm.code, cp.method_name, cp.payment_method_id, '')) LIKE '%cash%'
+                            OR LOWER(COALESCE(pm.code, cp.method_name, cp.payment_method_id, '')) LIKE '%efectivo%'
+                            OR (cp.payment_method_id IS NULL AND cp.method_name IS NULL)
+                        )
+                    )
                 )
                 THEN cp.amount_cents 
                 ELSE 0 
@@ -465,24 +475,62 @@ pub fn close_shift_in_conn(
         |r| r.get(0),
     )?;
 
-    let customer_payments_cash_cents: i64 = conn
+    let (
+        customer_payments_cash_cents,
+        customer_payments_tarjeta_cents,
+        customer_payments_banco_cents,
+        customer_payments_digital_cents,
+    ): (i64, i64, i64, i64) = conn
         .query_row(
             "SELECT 
                 COALESCE(SUM(CASE 
-                    WHEN pm.type = 'EFECTIVO' 
-                         OR LOWER(COALESCE(pm.code, '')) LIKE '%cash%' 
-                         OR LOWER(COALESCE(cp.payment_method_id, '')) IN ('cash', 'efectivo', 'pm_cash') 
-                         OR cp.payment_method_id IS NULL 
-                    THEN cp.amount_cents 
-                    ELSE 0 
+                    WHEN UPPER(COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), ''), '')) = 'EFECTIVO'
+                         OR (
+                             COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), '')) IS NULL
+                             AND (
+                                 LOWER(COALESCE(pm.code, cp.method_name, cp.payment_method_id, '')) LIKE '%cash%'
+                                 OR LOWER(COALESCE(pm.code, cp.method_name, cp.payment_method_id, '')) LIKE '%efectivo%'
+                                 OR (cp.payment_method_id IS NULL AND cp.method_name IS NULL)
+                             )
+                         )
+                    THEN cp.amount_cents ELSE 0 
+                END), 0),
+                COALESCE(SUM(CASE 
+                    WHEN UPPER(COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), ''), '')) = 'TARJETA'
+                         OR (
+                             COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), '')) IS NULL
+                             AND (
+                                 LOWER(COALESCE(pm.code, cp.method_name, '')) LIKE '%card%'
+                                 OR LOWER(COALESCE(pm.code, cp.method_name, '')) LIKE '%tarjeta%'
+                             )
+                         )
+                    THEN cp.amount_cents ELSE 0 
+                END), 0),
+                COALESCE(SUM(CASE 
+                    WHEN UPPER(COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), ''), '')) IN ('BANCO', 'TRANSFERENCIA')
+                    THEN cp.amount_cents ELSE 0 
+                END), 0),
+                COALESCE(SUM(CASE 
+                    WHEN UPPER(COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), ''), '')) IN ('DIGITAL', 'OTRO')
+                         OR (
+                             COALESCE(NULLIF(TRIM(pm.type), ''), NULLIF(TRIM(cp.method_type), '')) IS NULL
+                             AND NOT (
+                                 LOWER(COALESCE(pm.code, cp.method_name, cp.payment_method_id, '')) LIKE '%cash%'
+                                 OR LOWER(COALESCE(pm.code, cp.method_name, cp.payment_method_id, '')) LIKE '%efectivo%'
+                                 OR LOWER(COALESCE(pm.code, cp.method_name, '')) LIKE '%card%'
+                                 OR LOWER(COALESCE(pm.code, cp.method_name, '')) LIKE '%tarjeta%'
+                                 OR (cp.payment_method_id IS NULL AND cp.method_name IS NULL)
+                             )
+                         )
+                    THEN cp.amount_cents ELSE 0 
                 END), 0)
              FROM customer_payments cp
              LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
              WHERE cp.session_id = ?1",
             params![shift_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .unwrap_or(0);
+        .unwrap_or((0, 0, 0, 0));
 
     let cash_returns_cents: i64 = conn
         .query_row(
@@ -535,10 +583,10 @@ pub fn close_shift_in_conn(
         "observaciones": input.notes.clone().unwrap_or_default(),
         "totalVentas": (summary.total_sales_cents as f64) / 100.0,
         "cantidadVentas": summary.sales_count,
-        "totalEfectivo": ((summary.cash_sales_cents + summary.customer_payments_cash_cents) as f64) / 100.0,
-        "totalBanco": (summary.transfer_sales_cents as f64) / 100.0,
-        "totalTarjeta": (summary.card_sales_cents as f64) / 100.0,
-        "totalDigital": ((summary.other_sales_cents + summary.customer_payments_other_cents) as f64) / 100.0,
+        "totalEfectivo": ((summary.cash_sales_cents + customer_payments_cash_cents) as f64) / 100.0,
+        "totalBanco": ((summary.transfer_sales_cents + customer_payments_banco_cents) as f64) / 100.0,
+        "totalTarjeta": ((summary.card_sales_cents + customer_payments_tarjeta_cents) as f64) / 100.0,
+        "totalDigital": ((summary.other_sales_cents + customer_payments_digital_cents) as f64) / 100.0,
         "totalDevolucionesEfectivo": (cash_returns_cents as f64) / 100.0,
         "totalIva": (summary.total_tax_cents as f64) / 100.0
     });
@@ -865,5 +913,89 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
         assert_eq!(payload["totalDevolucionesEfectivo"].as_f64(), Some(10000.0));
         assert_eq!(payload["totalBanco"].as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn test_shift_non_cash_abonos_do_not_inflate_expected_cash_and_route_totals() {
+        let mut conn = setup_shift_test_db();
+        conn.execute(
+            "INSERT INTO customers (id, name, tax_id, credit_limit_cents, current_balance_cents, is_credit_blocked, active)
+             VALUES (1, 'Cliente Transferencia', '900777888', 10000000, 5000000, 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO payment_methods (id, code, erp_code, name, type, active, terminal_enabled)
+             VALUES ('pm-card', 'TARJETA_DATAFONO', 'TARJETA', 'Datáfono', 'TARJETA', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        open_shift_in_conn(
+            &conn,
+            1,
+            &OpenShiftInput {
+                opening_cents: 5000000, // $50.000 base
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        // Abono por transferencia SIN payment_method_id resuelto (payment_method_id IS NULL, method = 'transfer')
+        record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 1,
+                user_id: 1,
+                payment_method_id: None,
+                method: "transfer".into(),
+                amount_cents: 1200000, // $12.000
+                reference: Some("TRF-001".into()),
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        // Abono con tarjeta vinculado a payment_method_id 'pm-card'
+        record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 1,
+                user_id: 1,
+                payment_method_id: Some("pm-card".into()),
+                method: "TARJETA_DATAFONO".into(),
+                amount_cents: 800000, // $8.000
+                reference: Some("AUTH-44".into()),
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        let summary = get_shift_summary_in_conn(&conn).unwrap();
+        // Ninguno de los abonos no-efectivo debe sumarse al cajón ni a customer_payments_cash_cents
+        assert_eq!(summary.customer_payments_cash_cents, 0);
+        assert_eq!(summary.expected_cash_cents, 5000000);
+
+        let closed = close_shift_in_conn(
+            &conn,
+            &CloseShiftInput {
+                declared_cents: 5000000,
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        let payload_str: String = conn
+            .query_row(
+                "SELECT payload FROM sync_queue WHERE entity_type = 'cash_session' AND entity_id = ?1",
+                params![closed.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+        assert_eq!(payload["totalEfectivo"].as_f64(), Some(0.0));
+        assert_eq!(payload["totalBanco"].as_f64(), Some(12000.0));
+        assert_eq!(payload["totalTarjeta"].as_f64(), Some(8000.0));
+        assert_eq!(payload["totalDigital"].as_f64(), Some(0.0));
     }
 }

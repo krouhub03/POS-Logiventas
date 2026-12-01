@@ -67,6 +67,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0043_product_expiration_date.sql"),
     include_str!("../../migrations/0044_product_shelf_life_days.sql"),
     include_str!("../../migrations/0045_purchase_order_scheduled_date.sql"),
+    include_str!("../../migrations/0046_fix_customer_payments_utc_and_method.sql"),
 ];
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
@@ -591,5 +592,60 @@ mod tests {
                 "0042+ (version > 40) no debe tolerar duplicate column name"
             );
         }
+    }
+
+    #[test]
+    fn migration_0046_adds_method_columns_and_normalizes_customer_payments_to_utc() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v_before_0046 = MIGRATIONS.len() - 1;
+        setup_db_at_version(&mut conn, v_before_0046);
+
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active)
+             VALUES (1, 'cajero1', 'Cajero', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO customers (id, name, tax_id, credit_limit_cents, current_balance_cents, active)
+             VALUES (1, 'Cliente 0046', '900111222', 1000000, 500000, 1)",
+            [],
+        )
+        .unwrap();
+
+        let raw_local = "2026-11-30 10:30:00";
+        conn.execute(
+            "INSERT INTO customer_payments (folio, customer_id, user_id, payment_method_id, amount_cents, previous_balance_cents, new_balance_cents, created_at)
+             VALUES ('REC-TEST-0001', 1, 1, 'pm_cash', 100000, 500000, 400000, ?1)",
+            [raw_local],
+        )
+        .unwrap();
+
+        let expected_utc: String = conn
+            .query_row("SELECT datetime(?1, 'utc')", [raw_local], |r| r.get(0))
+            .unwrap();
+
+        run(&mut conn).unwrap();
+
+        assert!(column_exists(&conn, "customer_payments", "method_name"));
+        assert!(column_exists(&conn, "customer_payments", "method_type"));
+
+        let (migrated_created_at, method_id, method_name, method_type): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT created_at, payment_method_id, method_name, method_type FROM customer_payments WHERE folio = 'REC-TEST-0001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+
+        assert_eq!(migrated_created_at, expected_utc);
+        assert_eq!(method_id.as_deref(), Some("pm_cash"));
+        assert!(method_name.is_none());
+        assert!(method_type.is_none());
     }
 }

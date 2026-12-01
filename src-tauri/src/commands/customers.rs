@@ -425,6 +425,31 @@ pub async fn record_customer_payment(
     record_customer_payment_in_conn(&mut conn, input)
 }
 
+fn infer_payment_method_type(code_or_id: Option<&str>, name: &str) -> String {
+    let combined = format!(
+        "{} {}",
+        code_or_id.unwrap_or_default().to_lowercase(),
+        name.to_lowercase()
+    );
+    if combined.contains("cash") || combined.contains("efectivo") {
+        "EFECTIVO".to_string()
+    } else if combined.contains("card")
+        || combined.contains("tarjeta")
+        || combined.contains("datafono")
+        || combined.contains("datáfono")
+    {
+        "TARJETA".to_string()
+    } else if combined.contains("nequi")
+        || combined.contains("daviplata")
+        || combined.contains("digital")
+        || combined.contains("qr")
+    {
+        "DIGITAL".to_string()
+    } else {
+        "BANCO".to_string()
+    }
+}
+
 pub fn record_customer_payment_in_conn(
     conn: &mut rusqlite::Connection,
     input: RecordCustomerPaymentInput,
@@ -472,20 +497,45 @@ pub fn record_customer_payment_in_conn(
         )
         .ok();
 
-    // 3. Generar folio único para el recibo de caja
-    let caja_codigo: String = tx
-        .query_row(
-            "SELECT value FROM settings WHERE key = 'caja_codigo'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| "CAJA-01".into());
+    // 3. Generar folio único e irrepetible incluso tras reinstalación o desvinculación de caja
+    let raw_caja_codigo = get_setting(&tx, "caja_codigo")
+        .or_else(|| get_setting(&tx, "terminal_code"))
+        .unwrap_or_else(|| "CAJA-01".into());
+    let clean_caja: String = raw_caja_codigo
+        .trim()
+        .to_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(14)
+        .collect();
+    let caja_prefix = if clean_caja.is_empty() {
+        "CAJA-01".to_string()
+    } else {
+        clean_caja
+    };
 
-    let count: i64 = tx
-        .query_row("SELECT COUNT(*) FROM customer_payments", [], |r| r.get(0))
-        .unwrap_or(0);
+    let stamp: String = tx
+        .query_row("SELECT strftime('%Y%m%d%H%M', 'now', 'localtime')", [], |r| r.get(0))
+        .unwrap_or_else(|_| "000000000000".into());
 
-    let folio = format!("REC-{}-{:05}", caja_codigo, count + 1);
+    let mut seq: i64 = tx
+        .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM customer_payments", [], |r| r.get(0))
+        .unwrap_or(1);
+
+    let folio = loop {
+        let candidate = format!("REC-{}-{}-{:04}", caja_prefix, stamp, seq);
+        let exists: i64 = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM customer_payments WHERE folio = ?1)",
+                params![&candidate],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            break candidate;
+        }
+        seq += 1;
+    };
 
     // 4. Actualizar el saldo deudor del cliente
     tx.execute(
@@ -494,31 +544,72 @@ pub fn record_customer_payment_in_conn(
     )
     .map_err(|e| format!("Error actualizando balance de cliente: {}", e))?;
 
-    // Resolver ID real en payment_methods (acepta id, code o erp_code; si no existe en catálogo, usa NULL para no romper FK)
+    // Resolver ID, código, nombre y tipo real en payment_methods
     let candidate_pm = input
         .payment_method_id
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&input.method);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(input.method.trim());
 
-    let resolved_pm_id: Option<String> = tx
+    let pm_row: Option<(String, String, String, String)> = tx
         .query_row(
-            "SELECT id FROM payment_methods WHERE id = ?1 OR LOWER(code) = LOWER(?1) OR LOWER(erp_code) = LOWER(?1) LIMIT 1",
+            "SELECT id, code, name, type FROM payment_methods
+             WHERE id = ?1 OR LOWER(code) = LOWER(?1) OR LOWER(erp_code) = LOWER(?1) OR LOWER(name) = LOWER(?1)
+             LIMIT 1",
             params![candidate_pm],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok();
 
-    // 5. Registrar en customer_payments
+    let (resolved_pm_id, resolved_pm_code, resolved_pm_name, resolved_pm_type) = match pm_row {
+        Some((id, code, name, ptype)) => {
+            let clean_name = if name.trim().is_empty() {
+                input.method.trim().to_string()
+            } else {
+                name
+            };
+            let clean_type = if ptype.trim().is_empty() {
+                infer_payment_method_type(Some(&code), &clean_name)
+            } else {
+                ptype.trim().to_uppercase()
+            };
+            (Some(id), Some(code), clean_name, clean_type)
+        }
+        None => {
+            let fallback_name = if input.method.trim().is_empty() {
+                "Efectivo".to_string()
+            } else {
+                input.method.trim().to_string()
+            };
+            let inferred_type = infer_payment_method_type(
+                input.payment_method_id.as_deref(),
+                &fallback_name,
+            );
+            (
+                None,
+                input.payment_method_id.clone(),
+                fallback_name,
+                inferred_type,
+            )
+        }
+    };
+
+    // 5. Registrar en customer_payments con marca temporal UTC estándar (`datetime('now')`)
     tx.execute(
-        "INSERT INTO customer_payments (folio, customer_id, session_id, user_id, payment_method_id, amount_cents, previous_balance_cents, new_balance_cents, reference, notes) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO customer_payments (
+            folio, customer_id, session_id, user_id, payment_method_id,
+            method_name, method_type, amount_cents, previous_balance_cents,
+            new_balance_cents, reference, notes, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))",
         params![
             folio,
             input.customer_id,
             active_shift_id,
             input.user_id,
             resolved_pm_id,
+            &resolved_pm_name,
+            &resolved_pm_type,
             input.amount_cents,
             previous_balance_cents,
             new_balance_cents,
@@ -530,13 +621,15 @@ pub fn record_customer_payment_in_conn(
 
     let payment_id = tx.last_insert_rowid();
 
-    let created_at: String = tx
+    let (created_at_local, created_at_utc_iso): (String, String) = tx
         .query_row(
-            "SELECT created_at FROM customer_payments WHERE id = ?1",
+            "SELECT COALESCE(datetime(created_at, 'localtime'), created_at),
+                    strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+             FROM customer_payments WHERE id = ?1",
             params![payment_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .unwrap_or_else(|_| "now".into());
+        .unwrap_or_else(|_| ("now".into(), "".into()));
 
     // Resolver erp_user_id del cajero si existe
     let erp_user_id: Option<String> = tx
@@ -559,23 +652,24 @@ pub fn record_customer_payment_in_conn(
         "sessionId": active_shift_id,
         "userId": input.user_id,
         "erpUserId": erp_user_id,
-        "paymentMethodId": input.payment_method_id,
-        "method": input.method,
+        "paymentMethodId": resolved_pm_id.as_deref().or(input.payment_method_id.as_deref()),
+        "paymentMethodCode": resolved_pm_code,
+        "paymentMethodType": resolved_pm_type,
+        "method": resolved_pm_name,
         "amountCents": input.amount_cents,
         "previousBalanceCents": previous_balance_cents,
         "newBalanceCents": new_balance_cents,
         "reference": input.reference,
         "notes": input.notes,
-        "createdAt": created_at
+        "createdAt": created_at_utc_iso
     });
 
-    if let Err(e) = tx.execute(
+    tx.execute(
         "INSERT INTO sync_queue (entity_type, entity_id, payload, status) \
          VALUES ('customer_payment', ?1, ?2, 'pending')",
         params![payment_id, sync_payload.to_string()],
-    ) {
-        eprintln!("[cxc-sync] Error encolando customer_payment en sync_queue: {}", e);
-    }
+    )
+    .map_err(|e| format!("Error encolando abono para sincronización: {}", e))?;
 
     tx.commit().map_err(|e| format!("Error consolidando transacción de abono: {}", e))?;
 
@@ -586,14 +680,14 @@ pub fn record_customer_payment_in_conn(
         customer_name,
         session_id: active_shift_id,
         user_id: input.user_id,
-        payment_method_id: input.payment_method_id,
-        method: Some(input.method),
+        payment_method_id: resolved_pm_id.or(input.payment_method_id),
+        method: Some(resolved_pm_name),
         amount_cents: input.amount_cents,
         previous_balance_cents,
         new_balance_cents,
         reference: input.reference,
         notes: input.notes,
-        created_at,
+        created_at: created_at_local,
     })
 }
 
@@ -606,13 +700,13 @@ pub async fn get_customer_payments(
     let mut stmt = conn
         .prepare(
             "SELECT cp.id, cp.folio, cp.customer_id, c.name, cp.session_id, cp.user_id, \
-                    cp.payment_method_id, pm.name, cp.amount_cents, cp.previous_balance_cents, \
+                    cp.payment_method_id, COALESCE(pm.name, cp.method_name, 'Efectivo'), cp.amount_cents, cp.previous_balance_cents, \
                     cp.new_balance_cents, cp.reference, cp.notes, COALESCE(datetime(cp.created_at, 'localtime'), cp.created_at) \
              FROM customer_payments cp \
              JOIN customers c ON c.id = cp.customer_id \
              LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id \
              WHERE cp.customer_id = ?1 \
-             ORDER BY cp.created_at DESC LIMIT 50",
+             ORDER BY cp.created_at DESC, cp.id DESC LIMIT 50",
         )
         .map_err(|e| e.to_string())?;
 
@@ -1280,6 +1374,118 @@ mod tests {
         assert_eq!(sale.items[0].description, "Leche Deslactosada 1.1L");
         assert_eq!(sale.items[0].quantity, 2.0);
         assert_eq!(sale.items[0].total_cents, 1100000);
+    }
+
+    #[test]
+    fn test_record_payment_uses_utc_queue_timestamp_unique_folio_and_method_metadata() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Uno', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO customers (id, erp_id, name, tax_id, credit_limit_cents, current_balance_cents, active)
+             VALUES (30, 'erp-cust-30', 'Cliente Prueba Abono', '1020304050', 5000000, 3000000, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO payment_methods (id, code, erp_code, name, type, active, terminal_enabled)
+             VALUES ('pm-bold', 'BOLD_DATAFONO', 'TARJETA', 'Datáfono Bold', 'TARJETA', 1, 1)",
+            [],
+        )
+        .unwrap();
+        // caja_codigo vacío debe caer en fallback CAJA
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('caja_codigo', '   ')",
+            [],
+        )
+        .unwrap();
+
+        let p1 = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 30,
+                user_id: 1,
+                payment_method_id: Some("pm-bold".into()),
+                method: "BOLD_DATAFONO".into(),
+                amount_cents: 1000000,
+                reference: Some("AUTH-99".into()),
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        assert!(p1.folio.starts_with("REC-CAJA-"));
+        assert_eq!(p1.method.as_deref(), Some("Datáfono Bold"));
+
+        // Verificar que created_at en BD es UTC y el payload outbox tiene formato ISO UTC con Z
+        let (db_created_at, expected_local_display, method_name, method_type): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT created_at, COALESCE(datetime(created_at, 'localtime'), created_at), method_name, method_type
+                 FROM customer_payments WHERE id = ?1",
+                [p1.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(p1.created_at, expected_local_display);
+        assert_eq!(method_name.as_deref(), Some("Datáfono Bold"));
+        assert_eq!(method_type.as_deref(), Some("TARJETA"));
+
+        let payload_str: String = conn
+            .query_row(
+                "SELECT payload FROM sync_queue WHERE entity_type = 'customer_payment' AND entity_id = ?1",
+                [p1.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+        let expected_iso = format!("{}Z", db_created_at.replace(' ', "T"));
+        assert_eq!(payload["createdAt"].as_str(), Some(expected_iso.as_str()));
+        assert_eq!(payload["paymentMethodCode"].as_str(), Some("BOLD_DATAFONO"));
+        assert_eq!(payload["paymentMethodType"].as_str(), Some("TARJETA"));
+
+        // Simular eliminación de fila intermedia y validar que el siguiente folio no colisione
+        let p2 = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 30,
+                user_id: 1,
+                payment_method_id: None,
+                method: "transfer".into(),
+                amount_cents: 500000,
+                reference: None,
+                notes: None,
+            },
+        )
+        .unwrap();
+        assert_ne!(p1.folio, p2.folio);
+
+        conn.execute("DELETE FROM customer_payments WHERE id = ?1", [p1.id])
+            .unwrap();
+
+        let p3 = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 30,
+                user_id: 1,
+                payment_method_id: None,
+                method: "cash".into(),
+                amount_cents: 250000,
+                reference: None,
+                notes: None,
+            },
+        )
+        .unwrap();
+        assert_ne!(p3.folio, p2.folio);
     }
 }
 

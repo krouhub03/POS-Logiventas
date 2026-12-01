@@ -439,18 +439,37 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
             [],
         );
         let mut stmt = conn.prepare(
-            "SELECT id, payload FROM sync_queue WHERE entity_type = 'customer_payment' AND status = 'pending' ORDER BY id ASC LIMIT 30"
+            "SELECT sq.id, sq.entity_id, sq.payload,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', cp.created_at),
+                    cp.payment_method_id,
+                    COALESCE(pm.code, ''),
+                    COALESCE(pm.type, cp.method_type, ''),
+                    COALESCE(pm.name, cp.method_name, '')
+             FROM sync_queue sq
+             LEFT JOIN customer_payments cp ON cp.id = sq.entity_id
+             LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
+             WHERE sq.entity_type = 'customer_payment' AND sq.status = 'pending'
+             ORDER BY sq.id ASC LIMIT 30"
         )?;
 
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
         })?;
 
         let mut pending = Vec::new();
         let mut json_list = Vec::new();
 
         for r in rows {
-            let (id, payload_str) = r?;
+            let (id, _entity_id, payload_str, cp_utc_iso, cp_pm_id, pm_code, pm_type, pm_name) = r?;
             if let Ok(mut parsed) = serde_json::from_str::<Value>(&payload_str) {
                 let folio = parsed["folio"].as_str().unwrap_or_default().to_string();
                 if let Some(cid) = parsed["customerId"].as_i64().filter(|&c| c > 0) {
@@ -465,16 +484,38 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                             ))
                         },
                     ) {
-                        if parsed["customerErpId"].is_null() {
+                        let missing_erp = parsed["customerErpId"]
+                            .as_str()
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true);
+                        if missing_erp {
                             parsed["customerErpId"] = serde_json::json!(cerp);
                         }
-                        if parsed["customerName"].is_null() {
+                        if parsed["customerName"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
                             parsed["customerName"] = serde_json::json!(cname);
                         }
-                        if parsed["customerTaxId"].is_null() {
+                        if parsed["customerTaxId"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
                             parsed["customerTaxId"] = serde_json::json!(ctax);
                         }
                     }
+                }
+                if let Some(ref utc_iso) = cp_utc_iso {
+                    let raw_ts = parsed["createdAt"].as_str().unwrap_or_default();
+                    if !raw_ts.contains('T') || !raw_ts.ends_with('Z') {
+                        parsed["createdAt"] = serde_json::json!(utc_iso);
+                    }
+                }
+                if parsed["paymentMethodId"].is_null() && cp_pm_id.is_some() {
+                    parsed["paymentMethodId"] = serde_json::json!(cp_pm_id);
+                }
+                if parsed["paymentMethodCode"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) && !pm_code.is_empty() {
+                    parsed["paymentMethodCode"] = serde_json::json!(pm_code);
+                }
+                if parsed["paymentMethodType"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) && !pm_type.is_empty() {
+                    parsed["paymentMethodType"] = serde_json::json!(pm_type);
+                }
+                if parsed["method"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) && !pm_name.is_empty() {
+                    parsed["method"] = serde_json::json!(pm_name);
                 }
                 pending.push((id, folio));
                 json_list.push(parsed);
@@ -531,7 +572,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                                 total_synced += 1;
                             } else {
                                 let _ = conn.execute(
-                                    "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
+                                    "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
                                     params![err.clone().unwrap_or_else(|| "Fallo al procesar abono en ERP".to_string()), id],
                                 );
                                 total_failed += 1;

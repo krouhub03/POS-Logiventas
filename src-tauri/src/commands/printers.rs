@@ -1117,7 +1117,10 @@ pub fn print_customer_statement(db: State<'_, Db>, customer_id: i64) -> AppResul
 
     // Abonos recientes
     let mut pay_stmt = conn.prepare(
-        "SELECT folio, amount_cents, created_at FROM customer_payments WHERE customer_id = ?1 ORDER BY id DESC LIMIT 5"
+        "SELECT folio, amount_cents, COALESCE(datetime(created_at, 'localtime'), created_at)
+         FROM customer_payments
+         WHERE customer_id = ?1
+         ORDER BY created_at DESC, id DESC LIMIT 5"
     )?;
     let pay_rows = pay_stmt.query_map(params![customer_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))

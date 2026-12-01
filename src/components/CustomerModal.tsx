@@ -20,6 +20,15 @@ interface CustomerModalProps {
   onConfirmCharge?: (customer: Customer) => void;
 }
 
+function parsePosDateMs(raw?: string | null): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const normalized = trimmed.includes("T") ? trimmed : trimmed.replace(" ", "T");
+  const ms = new Date(normalized).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export function CustomerModal({
   isOpen,
   currentCustomer,
@@ -84,6 +93,14 @@ export function CustomerModal({
   const paymentAmountInputRef = useRef<HTMLInputElement>(null);
   const customerRowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const isKeyboardNavRef = useRef(false);
+  const paymentReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPaymentReturnTimer = () => {
+    if (paymentReturnTimerRef.current) {
+      clearTimeout(paymentReturnTimerRef.current);
+      paymentReturnTimerRef.current = null;
+    }
+  };
 
   const reloadCustomers = () => {
     setLoading(true);
@@ -144,7 +161,7 @@ export function CustomerModal({
               });
             }
           }
-          mergedSales.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          mergedSales.sort((a, b) => parsePosDateMs(b.createdAt) - parsePosDateMs(a.createdAt));
         }
         setCreditSales(mergedSales);
         if (mergedSales.length > 0) {
@@ -174,20 +191,31 @@ export function CustomerModal({
               });
             }
           }
-          mergedPayments.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          mergedPayments.sort((a, b) => parsePosDateMs(b.createdAt) - parsePosDateMs(a.createdAt));
         }
         setCustomerPayments(mergedPayments);
 
         // Si el servidor remoto o la suma consolidada cronológica reporta saldo actualizado, sincronizar la vista
         if (remote) {
+          const remoteSalesFolios = new Set((remote.creditSales || []).map((s) => s.folio));
+          const remotePaymentFolios = new Set((remote.payments || []).map((p) => p.folio));
+
+          const pendingLocalCreditSalesCents = localSales
+            .filter((s) => !remoteSalesFolios.has(s.folio))
+            .reduce((acc, s) => acc + Math.max(0, s.creditAmountCents - (s.returnedCents || 0)), 0);
+
+          const pendingLocalPaymentsCents = localPayments
+            .filter((p) => !remotePaymentFolios.has(p.folio))
+            .reduce((acc, p) => acc + Math.max(0, p.amountCents || 0), 0);
+
           const timeline: Array<{ dateMs: number; kind: "sale" | "payment"; amountCents: number }> = [
             ...mergedSales.map((s) => ({
-              dateMs: new Date(s.createdAt).getTime() || 0,
+              dateMs: parsePosDateMs(s.createdAt),
               kind: "sale" as const,
               amountCents: Math.max(0, s.creditAmountCents - (s.returnedCents || 0)),
             })),
             ...mergedPayments.map((p) => ({
-              dateMs: new Date(p.createdAt).getTime() || 0,
+              dateMs: parsePosDateMs(p.createdAt),
               kind: "payment" as const,
               amountCents: p.amountCents,
             })),
@@ -202,8 +230,14 @@ export function CustomerModal({
             }
           }
 
-          const effectiveBalance =
-            timeline.length > 0
+          const remoteAdjustedBalance = Math.max(
+            0,
+            (remote.currentBalanceCents || 0) + pendingLocalCreditSalesCents - pendingLocalPaymentsCents
+          );
+          const hasPendingLocalDeltas = pendingLocalPaymentsCents > 0 || pendingLocalCreditSalesCents > 0;
+          const effectiveBalance = hasPendingLocalDeltas
+            ? remoteAdjustedBalance
+            : timeline.length > 0
               ? Math.max(remote.currentBalanceCents || 0, chronologicalDebt)
               : remote.currentBalanceCents ?? customer.currentBalanceCents ?? 0;
           const effectiveLimit =
@@ -258,6 +292,10 @@ export function CustomerModal({
   };
 
   useEffect(() => {
+    if (!isOpen) {
+      clearPaymentReturnTimer();
+      return;
+    }
     if (isOpen) {
       setMode("search");
       setDetailCustomer(null);
@@ -495,6 +533,7 @@ export function CustomerModal({
 
   const handleOpenPayment = (customer: Customer, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
+    clearPaymentReturnTimer();
     setPaymentCustomer(customer);
     setPaymentAmountStr("");
     setPaymentRef("");
@@ -509,10 +548,24 @@ export function CustomerModal({
   const handleSubmitPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!paymentCustomer) return;
+    clearPaymentReturnTimer();
+
+    if ((paymentCustomer.currentBalanceCents || 0) <= 0) {
+      setError(`El cliente '${paymentCustomer.name}' no tiene saldo pendiente por cobrar.`);
+      return;
+    }
 
     const amountCents = toCents(paymentAmountStr);
     if (amountCents <= 0) {
       setError("El importe del abono debe ser mayor a cero.");
+      paymentAmountInputRef.current?.focus();
+      return;
+    }
+
+    if (amountCents > paymentCustomer.currentBalanceCents) {
+      setError(
+        `El abono (${formatCents(amountCents)}) no puede superar la deuda actual (${formatCents(paymentCustomer.currentBalanceCents)}).`
+      );
       paymentAmountInputRef.current?.focus();
       return;
     }
@@ -534,13 +587,30 @@ export function CustomerModal({
       };
 
       const receipt = await api.customers.recordPayment(input);
+      // Empujar abono al ERP de inmediato en segundo plano sin bloquear la caja
+      api.sync.dispatchOutbox().catch(() => {});
+
+      const updatedCustomer: Customer = {
+        ...paymentCustomer,
+        currentBalanceCents: receipt.newBalanceCents,
+      };
+      setPaymentCustomer(updatedCustomer);
+      setCustomers((prev) => prev.map((c) => (c.id === updatedCustomer.id ? updatedCustomer : c)));
+      if (detailCustomer?.id === updatedCustomer.id) {
+        setDetailCustomer(updatedCustomer);
+      }
+      if (currentCustomer?.id === updatedCustomer.id) {
+        onSelect(updatedCustomer);
+      }
+
       setSuccessMsg(
         `✓ Abono por ${formatCents(receipt.amountCents)} registrado exitosamente (Recibo #${receipt.folio}). Nuevo saldo: ${formatCents(receipt.newBalanceCents)}.`
       );
 
       // Recargar lista y volver a búsqueda tras breve retardo
       reloadCustomers();
-      setTimeout(() => {
+      paymentReturnTimerRef.current = setTimeout(() => {
+        paymentReturnTimerRef.current = null;
         setMode("search");
         setPaymentCustomer(null);
         setTimeout(() => searchInputRef.current?.focus(), 50);
@@ -1376,15 +1446,21 @@ export function CustomerModal({
                     <input
                       ref={paymentAmountInputRef}
                       type="number"
-                      step="100"
-                      min="100"
+                      step="any"
+                      min="0.01"
                       required
+                      disabled={(paymentCustomer.currentBalanceCents || 0) <= 0}
                       value={paymentAmountStr}
                       onChange={(e) => setPaymentAmountStr(e.target.value)}
                       placeholder="0"
-                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl pl-8 pr-4 py-2 text-base font-mono font-bold text-slate-900 dark:text-white focus:outline-none"
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl pl-8 pr-4 py-2 text-base font-mono font-bold text-slate-900 dark:text-white focus:outline-none disabled:opacity-50"
                     />
                   </div>
+                  {(paymentCustomer.currentBalanceCents || 0) <= 0 && (
+                    <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400 font-semibold">
+                      Este cliente no tiene deuda pendiente por cobrar ($0.00).
+                    </p>
+                  )}
                 </div>
 
                 {/* BOTONES RÁPIDOS DE PAGO */}
@@ -1493,14 +1569,21 @@ export function CustomerModal({
             <div className="shrink-0 px-6 py-3.5 bg-slate-50 dark:bg-slate-950/80 border-t border-slate-200 dark:border-slate-800 flex gap-3">
               <button
                 type="button"
-                onClick={() => setMode("search")}
+                onClick={() => {
+                  clearPaymentReturnTimer();
+                  setMode("search");
+                }}
                 className="flex-1 py-2.5 px-4 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-xs transition-colors cursor-pointer"
               >
                 Volver a la lista (Esc)
               </button>
               <button
                 type="submit"
-                disabled={paymentSubmitting || !paymentAmountStr}
+                disabled={
+                  paymentSubmitting ||
+                  (paymentCustomer.currentBalanceCents || 0) <= 0 ||
+                  toCents(paymentAmountStr) <= 0
+                }
                 className="flex-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs uppercase tracking-wide transition-colors cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2 shadow-sm"
               >
                 <span>{paymentSubmitting ? "Registrando Abono…" : "✓ Confirmar Abono (Enter)"}</span>
