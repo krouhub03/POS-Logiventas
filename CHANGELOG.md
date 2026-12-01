@@ -5,6 +5,18 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.3.1] - 2026-12-01
+### Corregido
+- **Abonos de Cartera (CxC) en Zona Horaria UTC (`0046` / `customers.rs` / `outbox.rs`)**:
+  - Se normalizaron las fechas históricas de `customer_payments` a UTC (`0046_fix_customer_payments_utc_and_method.sql`) y se corrigió el envío ISO-8601 UTC (`Z`) hacia el ERP, evitando el desfase de `-5h` que provocaba la anulación de abonos recientes al reconciliar el saldo del cliente.
+- **Medios de Pago y Cierre de Turno (`shifts.rs` / `customers.rs`)**:
+  - Se preserva el nombre y tipo real del medio de pago (`EFECTIVO`, `TARJETA`, `DIGITAL`, `BANCO`) en cada recibo de abono, evitando que abonos por datáfono, transferencia o digitales se sumen al efectivo esperado del cajón de dinero.
+- **Experiencia de Cobro y Conciliación Local (`CustomerModal.tsx`)**:
+  - Se eliminó la restricción de múltiplos de `$100` en el campo de abono (permitiendo abonar saldos exactos desde `$0.01`), se actualizó el saldo local de forma inmediata sin sobrescribir abonos pendientes en cola y se disparó la sincronización inmediata tras registrar el pago.
+- **Unicidad de Folios e Impresión (`customers.rs` / `printers.rs`)**:
+  - Folios de recibo irrepetibles (`REC-{CAJA}-{YYYYMMDDHHMM}-{seq}`) con fallback seguro y formato horario local consistente en tirillas de extracto de cliente.
+
+---
 ## [0.3.0] - 2026-11-28
 ### Agregado
 - **Módulo de Pedidos a Proveedores y Proyección Inteligente de Compras (`OrdersPage` / `orders.rs`)**:
