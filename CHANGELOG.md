@@ -5,6 +5,20 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.0] - 2026-12-06
+### Agregado
+- **Confirmación Heroica de Abonos (`AbonoSuccessOverlay.tsx`)**: nueva ventana central `¡Abono Registrado!` con animación fluida de 3 segundos, cierre instantáneo con cualquier tecla sin propagarse al modal subyacente, monto abonado, saldo anterior, saldo restante y cambio/vuelto.
+- **Formulario de Abono Homologado con Logos ERP (`CustomerModal.tsx`)**: selección de medios de pago sincronizados desde Metahabi ERP con logos y colores oficiales, navegación 2D por flechas (`← ↑ → ↓`), cálculo de billete entregado y cambio en efectivo, apertura de cajón monedero y ticket térmico opcional (`[Ctrl+P] Ticket: NO` por defecto).
+- **Impresión y Reimpresión de Comprobante de Abono (`printers.rs` / `CustomerModal.tsx`)**: nuevo comando ESC/POS `print_customer_payment_ticket` y botón de reimpresión directa en el `Historial de Abonos`.
+- **Movimientos de Caja en Turno (`CashMovementModal.tsx` / `0047_cash_movements.sql`)**: registro de ingresos y egresos de efectivo durante el turno con sincronización automática al ERP y consolidación en el cierre de caja (`CloseShiftModal`).
+
+### Cambiado
+- **Sincronización Multi-Caja más Rápida (`daemon.rs`)**: sincronización incremental de clientes y cartera cada 10 segundos para reflejar saldos actualizados en todas las terminales de la sucursal.
+
+### Corregido
+- **Fuente Única de Cartera y Protección Anti-Doble-Cobro (`customers.rs`)**: verificación previa contra el ERP y despacho inmediato de la cola local antes de confirmar un abono, impidiendo cobrar dos veces una misma deuda entre distintas cajas y corrigiendo el desajuste que bloqueaba abonos cuando el saldo local en SQLite estaba desactualizado o existían excedentes históricos.
+
+---
 ## [0.3.1] - 2026-12-01
 ### Corregido
 - **Abonos de Cartera (CxC) en Zona Horaria UTC (`0046` / `customers.rs` / `outbox.rs`)**:
