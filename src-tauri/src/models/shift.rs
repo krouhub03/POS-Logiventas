@@ -35,6 +35,53 @@ pub struct CloseShiftInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CashMovementDto {
+    pub id: i64,
+    pub client_tx_id: String,
+    pub folio: String,
+    pub cash_session_id: i64,
+    pub folio_turno: String,
+    pub user_id: i64,
+    pub erp_user_id: Option<String>,
+    pub cashier_name: String,
+    pub kind: String,     // "IN" | "OUT"
+    pub category: String, // "REFUERZO_BASE" | "OTRO_INGRESO" | "SANGRIA" | "GASTO_MENOR" | "PAGO_PROVEEDOR"
+    pub amount_cents: i64,
+    pub reason: String,
+    pub third_party: Option<String>,
+    pub reference: Option<String>,
+    pub status: String, // "ACTIVE" | "VOIDED"
+    pub voided_by_user_id: Option<i64>,
+    pub voided_by_name: Option<String>,
+    pub voided_reason: Option<String>,
+    pub voided_at: Option<String>,
+    pub created_at: String,
+    pub synced: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCashMovementInput {
+    pub user_id: i64,
+    pub kind: String,
+    pub category: String,
+    pub amount_cents: i64,
+    pub reason: String,
+    pub third_party: Option<String>,
+    pub reference: Option<String>,
+    pub allow_overdraw: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoidCashMovementInput {
+    pub movement_id: i64,
+    pub user_id: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShiftPaymentBreakdown {
     pub code: String,
     pub name: String,
@@ -63,6 +110,16 @@ pub struct ShiftSummary {
     pub cash_returns_cents: i64,
     #[serde(default)]
     pub returns_count: i64,
+    #[serde(default)]
+    pub cash_in_cents: i64,
+    #[serde(default)]
+    pub cash_out_cents: i64,
+    #[serde(default)]
+    pub cash_in_count: i64,
+    #[serde(default)]
+    pub cash_out_count: i64,
+    #[serde(default)]
+    pub voided_movements_count: i64,
     pub total_tax_cents: i64,
     pub expected_cash_cents: i64,
     #[serde(default)]
@@ -74,5 +131,6 @@ pub struct ShiftSummary {
 pub struct ShiftZReport {
     pub shift: CashShift,
     pub summary: ShiftSummary,
+    #[serde(default)]
+    pub movements: Vec<CashMovementDto>,
 }
-

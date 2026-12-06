@@ -924,6 +924,134 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
         }
     }
 
+    // ── 4c. Despacho de Movimientos Manuales de Efectivo en Caja ('cash_movement') ────
+    let pending_cash_movements: Vec<(i64, i64, String)> = {
+        let conn = db.conn()?;
+        let _ = conn.execute(
+            "UPDATE sync_queue SET status = 'pending' WHERE entity_type = 'cash_movement' AND status = 'failed' AND attempts < 10",
+            [],
+        );
+        let mut stmt = conn.prepare(
+            "SELECT id, entity_id, payload FROM sync_queue WHERE entity_type = 'cash_movement' AND status = 'pending' ORDER BY id ASC LIMIT 30"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        list
+    };
+
+    if !pending_cash_movements.is_empty() {
+        let mut items = Vec::new();
+        for (_, _, p_str) in &pending_cash_movements {
+            if let Ok(val) = serde_json::from_str::<Value>(p_str) {
+                items.push(val);
+            }
+        }
+
+        if !items.is_empty() {
+            total_dispatched += pending_cash_movements.len();
+            let url = format!("{}/api/pos/v1/sync/movimientos-caja", erp_url.trim_end_matches('/'));
+            let resp = client
+                .post(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&serde_json::json!({ "movimientos": items }))
+                .send()
+                .await;
+
+            match resp {
+                Ok(res) => {
+                    if res.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
+                        pause_cloud_sync_on_402(db);
+                        return Ok(OutboxBatchResult {
+                            dispatched: total_dispatched,
+                            synced: total_synced,
+                            failed: total_failed,
+                        });
+                    }
+                    let is_success = res.status().is_success();
+                    let res_text = res.text().await.unwrap_or_default();
+                    let conn = db.conn()?;
+                    if is_success {
+                        let json: Value = serde_json::from_str(&res_text).unwrap_or_default();
+                        let resultados_map: std::collections::HashMap<String, (String, Option<String>)> =
+                            json["data"]["resultados"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|item| {
+                                            let tx_id = item["clientTxId"].as_str()?.to_string();
+                                            let status = item["status"]
+                                                .as_str()
+                                                .unwrap_or("failed")
+                                                .to_string();
+                                            let err = item["error"].as_str().map(|s| s.to_string());
+                                            Some((tx_id, (status, err)))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                        for (queue_id, entity_id, p_str) in &pending_cash_movements {
+                            let client_tx_id = serde_json::from_str::<Value>(p_str)
+                                .ok()
+                                .and_then(|v| v["clientTxId"].as_str().map(|s| s.to_string()))
+                                .unwrap_or_default();
+
+                            let (status, err) = resultados_map
+                                .get(&client_tx_id)
+                                .cloned()
+                                .unwrap_or_else(|| ("synced".to_string(), None));
+
+                            if status == "synced" || status == "updated" || status == "skipped" {
+                                let _ = conn.execute(
+                                    "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now'), last_error = NULL WHERE id = ?1",
+                                    params![queue_id],
+                                );
+                                let _ = conn.execute(
+                                    "UPDATE cash_movements SET synced = 1 WHERE id = ?1",
+                                    params![entity_id],
+                                );
+                                total_synced += 1;
+                            } else {
+                                let err_msg = err.unwrap_or_else(|| {
+                                    "Error al procesar movimiento de caja en ERP".to_string()
+                                });
+                                let _ = conn.execute(
+                                    "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
+                                    params![err_msg, queue_id],
+                                );
+                                total_failed += 1;
+                            }
+                        }
+                    } else {
+                        for (queue_id, _, _) in &pending_cash_movements {
+                            let _ = conn.execute(
+                                "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
+                                params![res_text, queue_id],
+                            );
+                        }
+                        total_failed += pending_cash_movements.len();
+                    }
+                }
+                Err(e) => {
+                    let conn = db.conn()?;
+                    let err_str = e.to_string();
+                    for (queue_id, _, _) in &pending_cash_movements {
+                        let _ = conn.execute(
+                            "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
+                            params![err_str, queue_id],
+                        );
+                    }
+                    total_failed += pending_cash_movements.len();
+                }
+            }
+        }
+    }
+
     // ── 5. Despacho de Cierres de Turno ('cash_session') ────
     let pending_sessions = {
         let conn = db.conn()?;
@@ -1430,7 +1558,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
     // ── 7. Saneamiento Dead-Letter para registros no críticos estancados (>= 15 intentos) ──
     if let Ok(conn) = db.conn() {
         let _ = conn.execute(
-            "UPDATE sync_queue SET status = 'failed' WHERE status = 'pending' AND attempts >= 15 AND entity_type NOT IN ('customer', 'sale', 'customer_payment')",
+            "UPDATE sync_queue SET status = 'failed' WHERE status = 'pending' AND attempts >= 15 AND entity_type NOT IN ('customer', 'sale', 'customer_payment', 'cash_movement')",
             [],
         );
     }

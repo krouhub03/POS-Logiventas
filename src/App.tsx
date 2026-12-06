@@ -218,7 +218,7 @@ function App() {
       } else if (e.key === "F6" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         handleNavigateToReports();
-      } else if (e.key === "F7") {
+      } else if (e.key === "F7" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         handleNavigateToSettings();
       } else if (e.key === "F8" && !e.shiftKey && !e.ctrlKey && !e.altKey) {

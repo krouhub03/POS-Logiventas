@@ -68,6 +68,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0044_product_shelf_life_days.sql"),
     include_str!("../../migrations/0045_purchase_order_scheduled_date.sql"),
     include_str!("../../migrations/0046_fix_customer_payments_utc_and_method.sql"),
+    include_str!("../../migrations/0047_cash_movements.sql"),
 ];
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
@@ -597,7 +598,7 @@ mod tests {
     #[test]
     fn migration_0046_adds_method_columns_and_normalizes_customer_payments_to_utc() {
         let mut conn = Connection::open_in_memory().unwrap();
-        let v_before_0046 = MIGRATIONS.len() - 1;
+        let v_before_0046 = 44usize;
         setup_db_at_version(&mut conn, v_before_0046);
 
         conn.execute(
@@ -647,5 +648,17 @@ mod tests {
         assert_eq!(method_id.as_deref(), Some("pm_cash"));
         assert!(method_name.is_none());
         assert!(method_type.is_none());
+    }
+
+    #[test]
+    fn migration_0047_creates_cash_movements_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run(&mut conn).unwrap();
+
+        assert!(column_exists(&conn, "cash_movements", "client_tx_id"));
+        assert!(column_exists(&conn, "cash_movements", "cashier_name"));
+        assert!(column_exists(&conn, "cash_movements", "status"));
+        assert!(column_exists(&conn, "cash_movements", "voided_by_name"));
     }
 }

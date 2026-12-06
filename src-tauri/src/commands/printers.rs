@@ -833,8 +833,30 @@ pub fn build_shift_escpos_payload(
         payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("(+) Abonos Efectivo:", &format_money(summary.customer_payments_cash_cents), col_width))));
     }
 
+    if summary.cash_in_cents > 0 {
+        payload.extend_from_slice(&encode_escpos_text(&format!(
+            "{}\n",
+            pad_cols(
+                &format!("(+) Entradas Caja ({}):", summary.cash_in_count),
+                &format_money(summary.cash_in_cents),
+                col_width
+            )
+        )));
+    }
+
     if summary.cash_returns_cents > 0 {
         payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("(-) Devol. Efectivo:", &format!("-{}", format_money(summary.cash_returns_cents)), col_width))));
+    }
+
+    if summary.cash_out_cents > 0 {
+        payload.extend_from_slice(&encode_escpos_text(&format!(
+            "{}\n",
+            pad_cols(
+                &format!("(-) Salidas Caja ({}):", summary.cash_out_count),
+                &format!("-{}", format_money(summary.cash_out_cents)),
+                col_width
+            )
+        )));
     }
 
     payload.extend_from_slice(separator.as_bytes());
@@ -897,6 +919,43 @@ pub fn build_shift_escpos_payload(
     payload.extend_from_slice(b"\x1B\x21\x00"); // Normal
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
+
+    // 5b. Detalle de Entradas y Salidas Manuales de Caja (si hubo en el turno)
+    if !z.movements.is_empty() {
+        payload.extend_from_slice(b"\x1B\x45\x01");
+        payload.extend_from_slice(&encode_escpos_text("MOVIMIENTOS MANUALES DE CAJA\n"));
+        payload.extend_from_slice(b"\x1B\x45\x00");
+
+        for mov in z.movements.iter().rev() {
+            let prefix = if mov.status == "VOIDED" {
+                "[ANULADO]"
+            } else if mov.kind == "IN" {
+                "(+)"
+            } else {
+                "(-)"
+            };
+            let amt_txt = if mov.status == "VOIDED" {
+                format!("({})", format_money(mov.amount_cents))
+            } else if mov.kind == "IN" {
+                format_money(mov.amount_cents)
+            } else {
+                format!("-{}", format_money(mov.amount_cents))
+            };
+            let head_left = format!("{} {}", prefix, mov.reason);
+            let trimmed_left: String = head_left.chars().take(col_width.saturating_sub(14)).collect();
+            payload.extend_from_slice(&encode_escpos_text(&format!(
+                "{}\n",
+                pad_cols(&trimmed_left, &amt_txt, col_width)
+            )));
+            payload.extend_from_slice(&encode_escpos_text(&format!(
+                "  Op: {} | {}\n",
+                mov.cashier_name, mov.folio
+            )));
+        }
+
+        payload.extend_from_slice(separator.as_bytes());
+        payload.push(b'\n');
+    }
 
     // 6. Observaciones y Firmas de Entrega
     if let Some(ref notes) = shift.notes {
@@ -972,6 +1031,180 @@ pub fn print_shift_ticket(db: State<'_, Db>, shift_id: i64) -> AppResult<String>
     }
 
     Ok(format!("Comprobante Z ({}) enviado con éxito a '{}'", folio, printer_target))
+}
+
+fn friendly_cash_category_label(category: &str) -> &'static str {
+    match category {
+        "REFUERZO_BASE" => "Refuerzo de base / Sencillo",
+        "OTRO_INGRESO" => "Otro ingreso a caja",
+        "SANGRIA" => "Retiro / Sangria a caja fuerte",
+        "GASTO_MENOR" => "Gasto menor operativo",
+        "PAGO_PROVEEDOR" => "Pago a proveedor en efectivo",
+        _ => "Movimiento de efectivo",
+    }
+}
+
+pub fn build_cash_movement_escpos_payload(
+    conn: &rusqlite::Connection,
+    movement_id: i64,
+    col_width: usize,
+    auto_cut: bool,
+    open_drawer: bool,
+) -> AppResult<(String, Vec<u8>)> {
+    let mov = crate::commands::shifts::load_cash_movement_by_id(conn, movement_id)?;
+
+    let empresa_nombre: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'empresa_nombre'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "MI NEGOCIO POS".into());
+
+    let caja_codigo: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'caja_codigo'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "CAJA-01".into());
+
+    let separator = "-".repeat(col_width);
+    let double_sep = "=".repeat(col_width);
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
+
+    if open_drawer {
+        payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
+        payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
+    }
+
+    let title = if mov.status == "VOIDED" {
+        "VALE DE CAJA (ANULADO)"
+    } else if mov.kind == "IN" {
+        "VALE ENTRADA DE CAJA"
+    } else {
+        "VALE SALIDA DE CAJA"
+    };
+
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_nombre.trim())));
+    payload.extend_from_slice(b"\x1B\x45\x00");
+    payload.extend_from_slice(double_sep.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x21\x18");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", title)));
+    payload.extend_from_slice(b"\x1B\x21\x00");
+    payload.extend_from_slice(double_sep.as_bytes());
+    payload.push(b'\n');
+
+    payload.extend_from_slice(b"\x1B\x61\x00");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Folio Vale:", &mov.folio, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &caja_codigo, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Turno:", &mov.folio_turno, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Fecha/Hora:", &mov.created_at, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Registrado por:", &mov.cashier_name, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!(
+        "{}\n",
+        pad_cols("Categoria:", friendly_cash_category_label(&mov.category), col_width)
+    )));
+
+    if let Some(ref third) = mov.third_party {
+        let label = if mov.kind == "IN" { "Entregado por:" } else { "Recibido por:" };
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols(label, third, col_width))));
+    }
+    if let Some(ref rf) = mov.reference {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Referencia:", rf, col_width))));
+    }
+
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    payload.extend_from_slice(&encode_escpos_text("Concepto / Motivo:\n"));
+    payload.extend_from_slice(b"\x1B\x45\x00");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", mov.reason)));
+
+    if mov.status == "VOIDED" {
+        payload.extend_from_slice(separator.as_bytes());
+        payload.push(b'\n');
+        payload.extend_from_slice(&encode_escpos_text(&format!(
+            "ANULADO POR: {}\nMotivo: {}\n",
+            mov.voided_by_name.as_deref().unwrap_or("Operador"),
+            mov.voided_reason.as_deref().unwrap_or("-")
+        )));
+    }
+
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x21\x18");
+    payload.extend_from_slice(&encode_escpos_text(&format!(
+        "{}\n",
+        pad_cols("MONTO:", &format_money(mov.amount_cents), col_width)
+    )));
+    payload.extend_from_slice(b"\x1B\x21\x00");
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(b"\n\n");
+    payload.extend_from_slice(&encode_escpos_text("________________________\n"));
+    payload.extend_from_slice(&encode_escpos_text(&format!("Cajero: {}\n\n\n", mov.cashier_name)));
+    payload.extend_from_slice(&encode_escpos_text("________________________\n"));
+    payload.extend_from_slice(&encode_escpos_text("Firma Tercero / Supervisor\n"));
+    payload.extend_from_slice(b"\x1B\x61\x00");
+
+    payload.extend_from_slice(b"\n\n\n\n\n");
+    if auto_cut {
+        payload.extend_from_slice(b"\x1D\x56\x41\x00");
+    }
+
+    Ok((mov.folio, payload))
+}
+
+#[tauri::command]
+pub fn print_cash_movement_ticket(
+    db: State<'_, Db>,
+    movement_id: i64,
+    open_drawer: Option<bool>,
+) -> AppResult<String> {
+    let conn = db.conn()?;
+
+    let printer_enabled = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_enabled'", [], |r| r.get::<_, String>(0))
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
+    if !printer_enabled {
+        return Err(crate::error::AppError::Validation(
+            "La impresión de tickets está deshabilitada en la configuración del POS.".into(),
+        ));
+    }
+
+    let printer_target: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "POS-58".into());
+
+    let paper_width: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_paper_width'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "58mm".into());
+
+    let auto_cut = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
+    let drawer_setting = conn
+        .query_row("SELECT value FROM settings WHERE key = 'drawer_enabled'", [], |r| r.get::<_, String>(0))
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
+    let should_open_drawer = open_drawer.unwrap_or(false) && drawer_setting;
+    let col_width = if paper_width.contains("80") { 48 } else { 32 };
+
+    let (folio, payload) =
+        build_cash_movement_escpos_payload(&conn, movement_id, col_width, auto_cut, should_open_drawer)?;
+
+    #[cfg(windows)]
+    {
+        send_raw_to_printer_spooler(&printer_target, &payload, &format!("Vale Caja {}", folio))
+            .map_err(|e| crate::error::AppError::Validation(e))?;
+    }
+
+    Ok(format!("Vale de caja ({}) enviado con éxito a '{}'", folio, printer_target))
 }
 
 /// Imprime el Estado de Cuenta / Extracto de Cartera de un Cliente en la impresora térmica configurada (ESC/POS)
@@ -1164,6 +1397,255 @@ pub fn print_customer_statement(db: State<'_, Db>, customer_id: i64) -> AppResul
     Ok(format!("Estado de cuenta de '{}' enviado a '{}'", customer_name, printer_target))
 }
 
+/// Construye el payload ESC/POS para un Comprobante de Abono a Cartera
+pub fn build_customer_payment_escpos_payload(
+    conn: &rusqlite::Connection,
+    payment_id: i64,
+    col_width: usize,
+    auto_cut: bool,
+    open_drawer: bool,
+) -> AppResult<(String, Vec<u8>)> {
+    let (
+        folio,
+        customer_name,
+        customer_tax_id,
+        cashier_name,
+        method_name,
+        amount_cents,
+        previous_balance_cents,
+        new_balance_cents,
+        reference,
+        notes,
+        created_at,
+    ): (
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT cp.folio,
+                    c.name,
+                    c.tax_id,
+                    COALESCE(u.full_name, u.username, 'Cajero'),
+                    COALESCE(pm.name, cp.method_name, 'Efectivo'),
+                    cp.amount_cents,
+                    cp.previous_balance_cents,
+                    cp.new_balance_cents,
+                    cp.reference,
+                    cp.notes,
+                    COALESCE(datetime(cp.created_at, 'localtime'), cp.created_at)
+             FROM customer_payments cp
+             JOIN customers c ON c.id = cp.customer_id
+             LEFT JOIN users u ON u.id = cp.user_id
+             LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
+             WHERE cp.id = ?1",
+            params![payment_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            },
+        )
+        .map_err(|_| {
+            crate::error::AppError::Validation(format!(
+                "Comprobante de abono con ID {} no encontrado",
+                payment_id
+            ))
+        })?;
+
+    let empresa_nombre: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'empresa_nombre'", [], |r| r.get(0))
+        .or_else(|_| conn.query_row("SELECT value FROM settings WHERE key = 'business_name'", [], |r| r.get(0)))
+        .unwrap_or_else(|_| "METAHABI POS".into());
+    let empresa_nit: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'empresa_nit'", [], |r| r.get(0))
+        .unwrap_or_default();
+    let empresa_direccion: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'empresa_direccion'", [], |r| r.get(0))
+        .unwrap_or_default();
+    let empresa_telefono: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'empresa_telefono'", [], |r| r.get(0))
+        .unwrap_or_default();
+    let caja_codigo: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'caja_codigo'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "CAJA-01".into());
+
+    let separator = "-".repeat(col_width);
+    let double_sep = "=".repeat(col_width);
+
+    let mut payload = Vec::with_capacity(1024);
+    payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
+
+    if open_drawer {
+        payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
+        payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
+    }
+
+    // Encabezado centrado
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_nombre.trim())));
+    payload.extend_from_slice(b"\x1B\x45\x00");
+
+    if !empresa_nit.trim().is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("NIT: {}\n", empresa_nit.trim())));
+    }
+    if !empresa_direccion.trim().is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_direccion.trim())));
+    }
+    if !empresa_telefono.trim().is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", empresa_telefono.trim())));
+    }
+
+    payload.extend_from_slice(double_sep.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    payload.extend_from_slice(&encode_escpos_text("COMPROBANTE DE ABONO CARTERA\n"));
+    payload.extend_from_slice(b"\x1B\x45\x00");
+    payload.extend_from_slice(double_sep.as_bytes());
+    payload.push(b'\n');
+
+    // Datos del recibo y cliente
+    payload.extend_from_slice(b"\x1B\x61\x00");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Recibo:", &folio, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Fecha:", &created_at, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &caja_codigo, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Cajero:", &cashier_name, col_width))));
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    payload.extend_from_slice(&encode_escpos_text(&format!("Cliente: {}\n", customer_name)));
+    payload.extend_from_slice(b"\x1B\x45\x00");
+    if let Some(ref tid) = customer_tax_id {
+        if !tid.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!("Doc/NIT: {}\n", tid.trim())));
+        }
+    }
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+
+    // Resumen financiero del abono
+    payload.extend_from_slice(&encode_escpos_text(&format!(
+        "{}\n",
+        pad_cols("Deuda Anterior:", &format_money(previous_balance_cents), col_width)
+    )));
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    payload.extend_from_slice(&encode_escpos_text(&format!(
+        "{}\n",
+        pad_cols("ABONO RECIBIDO:", &format_money(amount_cents), col_width)
+    )));
+    payload.extend_from_slice(&encode_escpos_text(&format!(
+        "{}\n",
+        pad_cols("NUEVO SALDO:", &format_money(new_balance_cents), col_width)
+    )));
+    payload.extend_from_slice(b"\x1B\x45\x00");
+
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(&encode_escpos_text(&format!(
+        "{}\n",
+        pad_cols("Medio de Pago:", &method_name, col_width)
+    )));
+    if let Some(ref rf) = reference {
+        if !rf.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!(
+                "{}\n",
+                pad_cols("Referencia:", rf.trim(), col_width)
+            )));
+        }
+    }
+    if let Some(ref nt) = notes {
+        if !nt.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!("Notas: {}\n", nt.trim())));
+        }
+    }
+
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(&encode_escpos_text("¡Gracias por su abono!\nConserve su comprobante.\n"));
+    payload.extend_from_slice(b"\x1B\x61\x00");
+
+    payload.extend_from_slice(b"\n\n\n\n");
+    if auto_cut {
+        payload.extend_from_slice(b"\x1D\x56\x42\x00");
+    }
+
+    Ok((folio, payload))
+}
+
+/// Imprime un Comprobante Térmico ESC/POS de Abono de Cartera
+#[tauri::command]
+pub fn print_customer_payment_ticket(
+    db: State<'_, Db>,
+    payment_id: i64,
+    open_drawer: Option<bool>,
+) -> AppResult<String> {
+    let conn = db.conn()?;
+
+    let printer_enabled = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_enabled'", [], |r| r.get::<_, String>(0))
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
+    if !printer_enabled {
+        return Err(crate::error::AppError::Validation(
+            "La impresión de tickets está deshabilitada en la configuración del POS.".into(),
+        ));
+    }
+
+    let printer_target: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "POS-58".into());
+
+    let paper_width: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_paper_width'", [], |r| r.get(0))
+        .unwrap_or_else(|_| "58mm".into());
+
+    let auto_cut = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
+    let drawer_setting = conn
+        .query_row("SELECT value FROM settings WHERE key = 'drawer_enabled'", [], |r| r.get::<_, String>(0))
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
+    let should_open_drawer = open_drawer.unwrap_or(false) && drawer_setting;
+    let col_width = if paper_width.contains("80") { 48 } else { 32 };
+
+    let (folio, payload) =
+        build_customer_payment_escpos_payload(&conn, payment_id, col_width, auto_cut, should_open_drawer)?;
+
+    #[cfg(windows)]
+    {
+        send_raw_to_printer_spooler(&printer_target, &payload, &format!("Abono {}", folio))
+            .map_err(|e| crate::error::AppError::Validation(e))?;
+    }
+
+    Ok(format!("Comprobante de abono ({}) enviado a '{}'", folio, printer_target))
+}
+
 /// Envía el pulso directo de apertura de gaveta (RJ11 ESC/POS) a la impresora configurada
 #[tauri::command]
 pub fn test_open_drawer(db: State<'_, Db>) -> AppResult<String> {
@@ -1287,6 +1769,51 @@ mod tests {
         assert!(text.contains("TOTAL VENTAS:"));
         assert!(text.contains("$15,000.00"));
         assert!(text.contains("Turno entregado sin novedad"));
+    }
+
+    #[test]
+    fn test_build_customer_payment_escpos_payload_includes_balances_and_method() {
+        use crate::commands::customers::{record_customer_payment_in_conn, RecordCustomerPaymentInput};
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Cartera', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO customers (id, name, tax_id, credit_limit_cents, current_balance_cents, is_credit_blocked, active)
+             VALUES (15, 'Carlos Restrepo', '10203040', 10000000, 4800000, 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        let pay = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 15,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 2000000,
+                reference: Some("M12345".into()),
+                notes: Some("Abono quincenal".into()),
+            },
+        )
+        .unwrap();
+
+        let (folio, payload) =
+            build_customer_payment_escpos_payload(&conn, pay.id, 32, true, true).unwrap();
+        assert_eq!(folio, pay.folio);
+        let text = String::from_utf8_lossy(&payload);
+        assert!(text.contains("COMPROBANTE DE ABONO CARTERA"));
+        assert!(text.contains("Carlos Restrepo"));
+        assert!(text.contains("$48,000.00"));
+        assert!(text.contains("$20,000.00"));
+        assert!(text.contains("$28,000.00"));
+        assert!(text.contains("M12345"));
     }
 }
 

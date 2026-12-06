@@ -532,6 +532,55 @@ export interface ShiftPaymentBreakdown {
   txCount: number;
 }
 
+export type CashMovementKind = "IN" | "OUT";
+export type CashMovementCategory =
+  | "REFUERZO_BASE"
+  | "OTRO_INGRESO"
+  | "SANGRIA"
+  | "GASTO_MENOR"
+  | "PAGO_PROVEEDOR";
+
+export interface CashMovement {
+  id: number;
+  clientTxId: string;
+  folio: string;
+  cashSessionId: number;
+  folioTurno: string;
+  userId: number;
+  erpUserId?: string | null;
+  cashierName: string;
+  kind: CashMovementKind;
+  category: CashMovementCategory;
+  amountCents: number;
+  reason: string;
+  thirdParty?: string | null;
+  reference?: string | null;
+  status: "ACTIVE" | "VOIDED" | string;
+  voidedByUserId?: number | null;
+  voidedByName?: string | null;
+  voidedReason?: string | null;
+  voidedAt?: string | null;
+  createdAt: string;
+  synced: boolean;
+}
+
+export interface CreateCashMovementInput {
+  userId: number;
+  kind: CashMovementKind;
+  category: CashMovementCategory;
+  amountCents: number;
+  reason: string;
+  thirdParty?: string | null;
+  reference?: string | null;
+  allowOverdraw?: boolean;
+}
+
+export interface VoidCashMovementInput {
+  movementId: number;
+  userId: number;
+  reason: string;
+}
+
 export interface ShiftSummary {
   shiftId: number;
   folio: string;
@@ -548,6 +597,11 @@ export interface ShiftSummary {
   customerPaymentsOtherCents: number;
   cashReturnsCents?: number;
   returnsCount?: number;
+  cashInCents?: number;
+  cashOutCents?: number;
+  cashInCount?: number;
+  cashOutCount?: number;
+  voidedMovementsCount?: number;
   totalTaxCents: number;
   expectedCashCents: number;
   paymentBreakdown?: ShiftPaymentBreakdown[];

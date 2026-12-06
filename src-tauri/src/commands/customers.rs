@@ -419,10 +419,127 @@ pub async fn update_customer_credit(
 #[tauri::command]
 pub async fn record_customer_payment(
     db: State<'_, Db>,
+    erp_client: State<'_, crate::erp_client::ErpClient>,
     input: RecordCustomerPaymentInput,
 ) -> Result<CustomerPaymentDto, String> {
+    // 1. Empujar primero cualquier venta fiada o abono pendiente en el outbox local (timeout acotado)
+    //    para que ventas recién hechas ya estén reflejadas en el ERP antes de consultar el saldo vivo.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        crate::commands::sync::outbox::dispatch_outbox_internal(&db),
+    )
+    .await;
+
+    // 2. Validación anti-doble-cobro multi-caja: refrescar el saldo vivo del ERP (timeout 4s).
+    //    Si otra caja acaba de cobrarle al cliente, recibiremos saldo = $0 y bloquearemos el doble cobro.
+    //    Si no hay conectividad, continúa en modo Offline-First con el saldo local.
+    let local_target = format!("local:{}", input.customer_id);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        fetch_and_cache_customer_remote_movements(&db, &erp_client, &local_target),
+    )
+    .await;
+
     let mut conn = db.conn().map_err(|e| e.to_string())?;
     record_customer_payment_in_conn(&mut conn, input)
+}
+
+/// Calcula el saldo deudor efectivo en centavos enteros bajo una única fuente de verdad determinista:
+/// - Con saldo remoto conocido del ERP: max(0, erp_balance + ventas_fiadas_pendientes_outbox - abonos_y_devoluciones_pendientes_outbox)
+/// - Sin caché remota (modo offline puro): `customers.current_balance_cents`
+///
+/// Jamás recalcula sobre el historial completo de compras/abonos anteriores, garantizando que
+/// carteras iniciales migradas o abonos históricos sobrantes nunca borren deudas nuevas legítimas.
+pub fn reconcile_local_customer_balance(conn: &rusqlite::Connection, customer_id: i64) -> i64 {
+    let db_balance: i64 = conn
+        .query_row(
+            "SELECT COALESCE(current_balance_cents, 0) FROM customers WHERE id = ?1",
+            params![customer_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+        .max(0);
+
+    let cache_key = format!("customer_remote_movements_{}", customer_id);
+    let cached_str = match get_setting(conn, &cache_key) {
+        Some(s) => s,
+        None => return db_balance,
+    };
+
+    let cached_val: serde_json::Value = match serde_json::from_str(&cached_str) {
+        Ok(v) => v,
+        Err(_) => return db_balance,
+    };
+
+    let remote_balance = cached_val["currentBalanceCents"].as_i64().unwrap_or(0).max(0);
+
+    // Calcular únicamente los deltas locales aún NO sincronizados al ERP (`sync_queue` en pending / in_flight)
+    let mut pending_credit_sales_cents: i64 = 0;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT payload FROM sync_queue WHERE entity_type = 'sale' AND status IN ('pending', 'in_flight')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for payload_str in rows.flatten() {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&payload_str) {
+                    if parsed["customerId"].as_i64() == Some(customer_id) {
+                        if let Some(payments) = parsed["payments"].as_array() {
+                            for p in payments {
+                                let m = p["method"].as_str().unwrap_or_default().to_lowercase();
+                                let erp = p["erpCode"].as_str().unwrap_or_default().to_uppercase();
+                                let is_credit = m == "credit"
+                                    || erp == "CREDITO"
+                                    || erp.contains("CREDITO")
+                                    || m.contains("credito")
+                                    || m.contains("crédito")
+                                    || m.contains("fiar")
+                                    || m.contains("cartera");
+                                if is_credit {
+                                    pending_credit_sales_cents += p["amountCents"].as_i64().unwrap_or(0).max(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pending_payments_cents: i64 = 0;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT payload FROM sync_queue WHERE entity_type = 'customer_payment' AND status IN ('pending', 'in_flight')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for payload_str in rows.flatten() {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&payload_str) {
+                    if parsed["customerId"].as_i64() == Some(customer_id) {
+                        pending_payments_cents += parsed["amountCents"].as_i64().unwrap_or(0).max(0);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pending_returns_cents: i64 = 0;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT payload FROM sync_queue WHERE entity_type = 'sale_return' AND status IN ('pending', 'in_flight')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for payload_str in rows.flatten() {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&payload_str) {
+                    if parsed["customerId"].as_i64() == Some(customer_id)
+                        && parsed["refundMethod"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .eq_ignore_ascii_case("credit_balance")
+                    {
+                        pending_returns_cents += parsed["totalCents"].as_i64().unwrap_or(0).max(0);
+                    }
+                }
+            }
+        }
+    }
+
+    (remote_balance + pending_credit_sales_cents - pending_payments_cents - pending_returns_cents).max(0)
 }
 
 fn infer_payment_method_type(code_or_id: Option<&str>, name: &str) -> String {
@@ -460,14 +577,16 @@ pub fn record_customer_payment_in_conn(
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-    // 1. Obtener datos actuales del cliente
-    let (customer_name, current_balance, customer_erp_id, customer_tax_id): (String, i64, Option<String>, Option<String>) = tx
+    // 1. Obtener datos actuales del cliente y reconciliar contra mayor neto local/remoto
+    let (customer_name, _raw_db_balance, customer_erp_id, customer_tax_id): (String, i64, Option<String>, Option<String>) = tx
         .query_row(
             "SELECT name, current_balance_cents, erp_id, tax_id FROM customers WHERE id = ?1",
             params![input.customer_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|_| format!("Cliente con ID {} no encontrado", input.customer_id))?;
+
+    let current_balance = reconcile_local_customer_balance(&tx, input.customer_id);
 
     if current_balance <= 0 {
         return Err(format!(
@@ -1058,6 +1177,14 @@ pub async fn get_customer_remote_movements(
     erp_client: State<'_, crate::erp_client::ErpClient>,
     erp_id: String,
 ) -> Result<CustomerRemoteMovementsDto, String> {
+    fetch_and_cache_customer_remote_movements(&db, &erp_client, &erp_id).await
+}
+
+async fn fetch_and_cache_customer_remote_movements(
+    db: &Db,
+    erp_client: &crate::erp_client::ErpClient,
+    erp_id: &str,
+) -> Result<CustomerRemoteMovementsDto, String> {
     let mut resolved_erp_id = erp_id.trim().to_string();
     let mut resolved_local_id: Option<i64> = None;
 
@@ -1225,6 +1352,23 @@ pub async fn get_customer_remote_movements(
             let _ = conn.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![cache_key, cache_val.to_string()],
+            );
+
+            // Persistir de inmediato en SQLite el saldo reconciliado para que record_customer_payment,
+            // validaciones de cupo y vistas locales tengan el mismo valor exacto.
+            let reconciled_balance = reconcile_local_customer_balance(&conn, lid);
+            let _ = conn.execute(
+                "UPDATE customers
+                 SET current_balance_cents = ?1,
+                     credit_limit_cents = CASE WHEN ?2 > 0 THEN ?2 ELSE credit_limit_cents END,
+                     is_credit_blocked = ?3
+                 WHERE id = ?4",
+                params![
+                    reconciled_balance,
+                    credit_limit_cents,
+                    if is_credit_blocked { 1 } else { 0 },
+                    lid
+                ],
             );
         }
     }
@@ -1486,6 +1630,182 @@ mod tests {
         )
         .unwrap();
         assert_ne!(p3.folio, p2.folio);
+    }
+
+    #[test]
+    fn test_record_payment_reconciles_balance_from_cached_remote_movements_when_db_balance_zero() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Uno', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        // Simular el escenario exacto reportado: customers.current_balance_cents = 0 en SQLite,
+        // pero movimientos remotos cacheados reflejan deuda real de $100.00 (10,000 centavos)
+        conn.execute(
+            "INSERT INTO customers (id, erp_id, name, tax_id, credit_limit_cents, current_balance_cents, active)
+             VALUES (45, 'erp-brayan-45', 'Brayan Guevara', '1032447061', 5000000, 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        let cached_remote = serde_json::json!({
+            "currentBalanceCents": 10000,
+            "creditLimitCents": 5000000,
+            "isCreditBlocked": false,
+            "creditSales": [
+                {
+                    "id": "ing-1",
+                    "folio": "V-CAJA02-001",
+                    "totalCents": 10000,
+                    "creditAmountCents": 10000,
+                    "createdAt": "2026-12-04T20:00:00.000Z",
+                    "itemsCount": 1,
+                    "items": []
+                }
+            ],
+            "payments": []
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('customer_remote_movements_45', ?1)",
+            params![cached_remote.to_string()],
+        )
+        .unwrap();
+
+        let receipt = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 45,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 10000,
+                reference: None,
+                notes: None,
+            },
+        )
+        .expect("Debe permitir abonar los $100.00 reconciliados aunque current_balance_cents local estuviera en 0");
+
+        assert_eq!(receipt.previous_balance_cents, 10000);
+        assert_eq!(receipt.new_balance_cents, 0);
+
+        let updated_db_balance: i64 = conn
+            .query_row("SELECT current_balance_cents FROM customers WHERE id = 45", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(updated_db_balance, 0);
+
+        // Un segundo intento de abonar con deuda ya saldada en $0.00 sí debe rechazarse
+        let second_attempt = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 45,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 5000,
+                reference: None,
+                notes: None,
+            },
+        );
+        assert!(second_attempt.is_err());
+    }
+
+    #[test]
+    fn test_record_payment_preserves_new_debt_with_surplus_history_and_blocks_double_charge() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Uno', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO customers (id, erp_id, name, tax_id, credit_limit_cents, current_balance_cents, active)
+             VALUES (46, 'erp-brayan-46', 'Brayan Guevara', '1032447061', 5000000, 50000, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Caso A (exacto del reporte): el cliente tiene abonos históricos sobrantes en el listado,
+        // pero el ERP reporta saldoPendiente = $500.00 (50,000 centavos) por una compra nueva legítima.
+        // El POS DEBE permitir abonar esos $500.00 sin borrarlos a $0.00.
+        let cached_remote_with_new_debt = serde_json::json!({
+            "currentBalanceCents": 50000,
+            "creditLimitCents": 5000000,
+            "isCreditBlocked": false,
+            "creditSales": [
+                {
+                    "id": "ing-1",
+                    "folio": "V-001",
+                    "totalCents": 10000,
+                    "creditAmountCents": 10000,
+                    "createdAt": "2026-12-01T10:00:00.000Z",
+                    "itemsCount": 1,
+                    "items": []
+                },
+                {
+                    "id": "ing-2",
+                    "folio": "V-002",
+                    "totalCents": 50000,
+                    "creditAmountCents": 50000,
+                    "createdAt": "2026-12-06T11:00:00.000Z",
+                    "itemsCount": 1,
+                    "items": []
+                }
+            ],
+            "payments": [
+                { "id": "p1", "folio": "REC-1", "amountCents": 40000, "method": "Efectivo", "createdAt": "2026-12-04T22:20:00.000Z", "notes": null },
+                { "id": "p2", "folio": "REC-2", "amountCents": 40000, "method": "Efectivo", "createdAt": "2026-12-04T22:24:00.000Z", "notes": null }
+            ]
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('customer_remote_movements_46', ?1)",
+            params![cached_remote_with_new_debt.to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(reconcile_local_customer_balance(&conn, 46), 50000);
+
+        // 1. Abonar los $500.00 debe aprobarse y dejar saldo en $0.00
+        let first_pay = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 46,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 50000,
+                reference: None,
+                notes: None,
+            },
+        )
+        .expect("Debe permitir abonar los $500.00 vigentes aunque existan abonos históricos sobrantes");
+        assert_eq!(first_pay.previous_balance_cents, 50000);
+        assert_eq!(first_pay.new_balance_cents, 0);
+
+        // 2. Un segundo abono inmediato (antes de que suba el outbox) debe ser rechazado (saldo = $0.00)
+        assert_eq!(reconcile_local_customer_balance(&conn, 46), 0);
+        let double_charge = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 46,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 50000,
+                reference: None,
+                notes: None,
+            },
+        );
+        assert!(
+            double_charge.is_err(),
+            "Jamás debe permitir un segundo cobro cuando el abono ya está pendiente en outbox"
+        );
     }
 }
 

@@ -13,11 +13,14 @@ import type {
 import type {
   AppInfo,
   CashierUser,
+  CashMovement,
   CashShift,
   CheckStockItemInput,
   CloseShiftInput,
+  CreateCashMovementInput,
   CreateCustomerInput,
   CreateSaleInput,
+  VoidCashMovementInput,
   Customer,
   CustomerCreditSale,
   CustomerPayment,
@@ -224,6 +227,16 @@ export const api = {
       invoke<string>("print_sale_ticket", { saleId }),
     printShiftTicket: (shiftId: number) =>
       invoke<string>("print_shift_ticket", { shiftId }),
+    printCashMovementTicket: (movementId: number, openDrawer?: boolean) =>
+      invoke<string>("print_cash_movement_ticket", {
+        movementId,
+        openDrawer: openDrawer ?? false,
+      }),
+    printCustomerPaymentTicket: (paymentId: number, openDrawer?: boolean) =>
+      invoke<string>("print_customer_payment_ticket", {
+        paymentId,
+        openDrawer: openDrawer ?? false,
+      }),
   },
 
   sync: {
@@ -263,6 +276,14 @@ export const api = {
     getShiftSummary: () => invoke<ShiftSummary>("get_shift_summary"),
     closeShift: (input: CloseShiftInput) =>
       invoke<CashShift>("close_shift", { input }),
+    listCashMovements: (shiftId?: number) =>
+      invoke<CashMovement[]>("list_shift_cash_movements", {
+        shiftId: shiftId ?? null,
+      }),
+    recordCashMovement: (input: CreateCashMovementInput) =>
+      invoke<CashMovement>("record_cash_movement", { input }),
+    voidCashMovement: (input: VoidCashMovementInput) =>
+      invoke<CashMovement>("void_cash_movement", { input }),
   },
 
   customers: {

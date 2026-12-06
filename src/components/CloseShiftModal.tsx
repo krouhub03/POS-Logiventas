@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { api } from "../services/api";
 import { formatCents } from "../lib/money";
-import type { CashShift, ShiftPaymentBreakdown, ShiftSummary } from "../types";
+import type { CashMovement, CashShift, ShiftPaymentBreakdown, ShiftSummary } from "../types";
 
 interface CloseShiftModalProps {
   onShiftClosed: (shift: CashShift) => void;
@@ -165,6 +165,8 @@ function getPaymentTheme(method: ShiftPaymentBreakdown): PaymentTheme {
 
 export function CloseShiftModal({ onShiftClosed, onCancel }: CloseShiftModalProps) {
   const [summary, setSummary] = useState<ShiftSummary | null>(null);
+  const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
+  const [showMovementsDetail, setShowMovementsDetail] = useState<boolean>(false);
   const [declaredPesos, setDeclaredPesos] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
   const [printReceipt, setPrintReceipt] = useState<boolean>(true);
@@ -220,10 +222,10 @@ export function CloseShiftModal({ onShiftClosed, onCancel }: CloseShiftModalProp
   useEffect(() => {
     checkPendingTickets();
 
-    api.shifts
-      .getShiftSummary()
-      .then((data) => {
+    Promise.all([api.shifts.getShiftSummary(), api.shifts.listCashMovements().catch(() => [])])
+      .then(([data, movs]) => {
         setSummary(data);
+        setCashMovements(movs);
         setLoadingSummary(false);
         // Focus en el campo de conteo físico
         setTimeout(() => inputRef.current?.focus(), 150);
@@ -518,6 +520,21 @@ export function CloseShiftModal({ onShiftClosed, onCancel }: CloseShiftModalProp
                   </>
                 )}
 
+                {(summary.cashInCents ?? 0) > 0 && (
+                  <>
+                    <span className="text-slate-400 dark:text-slate-500 font-bold">+</span>
+                    <div className="flex items-center gap-2 bg-white dark:bg-[#070b14] border border-emerald-200 dark:border-emerald-900/60 px-3 py-1.5 rounded-lg text-xs font-mono text-emerald-700 dark:text-emerald-300 shadow-xs">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      <span>
+                        Entradas de efectivo ({summary.cashInCount ?? 0}):{" "}
+                        <strong className="font-semibold">
+                          +{formatCents(summary.cashInCents ?? 0)}
+                        </strong>
+                      </span>
+                    </div>
+                  </>
+                )}
+
                 {(summary.cashReturnsCents ?? 0) > 0 && (
                   <>
                     <span className="text-slate-400 dark:text-slate-500 font-bold">−</span>
@@ -533,11 +550,74 @@ export function CloseShiftModal({ onShiftClosed, onCancel }: CloseShiftModalProp
                   </>
                 )}
 
+                {(summary.cashOutCents ?? 0) > 0 && (
+                  <>
+                    <span className="text-slate-400 dark:text-slate-500 font-bold">−</span>
+                    <div className="flex items-center gap-2 bg-white dark:bg-[#070b14] border border-amber-200 dark:border-amber-900/60 px-3 py-1.5 rounded-lg text-xs font-mono text-amber-800 dark:text-amber-300 shadow-xs">
+                      <span className="w-2 h-2 rounded-full bg-amber-500" />
+                      <span>
+                        Salidas / Retiros ({summary.cashOutCount ?? 0}):{" "}
+                        <strong className="font-semibold">
+                          -{formatCents(summary.cashOutCents ?? 0)}
+                        </strong>
+                      </span>
+                    </div>
+                  </>
+                )}
+
                 <div className="ml-auto text-xs text-slate-500 dark:text-slate-400 hidden lg:flex items-center gap-1.5">
                   <span className="text-emerald-600 dark:text-emerald-400">✓</span>
                   <span>{summary.salesCount} venta(s) realizadas</span>
                 </div>
               </div>
+
+              {cashMovements.length > 0 && (
+                <div className="mt-3 pt-2.5 border-t border-slate-200/70 dark:border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => setShowMovementsDetail((v) => !v)}
+                    className="text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-emerald-400 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span>{showMovementsDetail ? "▾" : "▸"}</span>
+                    <span>
+                      Ver detalle de {cashMovements.length} movimiento(s) manual(es) de efectivo
+                      {(summary.voidedMovementsCount ?? 0) > 0
+                        ? ` (${summary.voidedMovementsCount} anulado(s))`
+                        : ""}
+                    </span>
+                  </button>
+                  {showMovementsDetail && (
+                    <div className="mt-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-[#070b14]/80 divide-y divide-slate-100 dark:divide-slate-800 text-xs max-h-40 overflow-y-auto">
+                      {cashMovements.map((m) => (
+                        <div key={m.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="font-mono font-bold text-slate-500 mr-1.5">{m.folio}</span>
+                            <span className={m.status === "VOIDED" ? "line-through text-slate-400" : "font-semibold text-slate-800 dark:text-slate-200"}>
+                              {m.reason}
+                            </span>
+                            <span className="text-slate-400 ml-1.5">
+                              ({m.cashierName}
+                              {m.status === "VOIDED" ? ` · Anulado por ${m.voidedByName || "Operador"}` : ""})
+                            </span>
+                          </div>
+                          <span
+                            className={`font-mono font-bold shrink-0 ${
+                              m.status === "VOIDED"
+                                ? "line-through text-slate-400"
+                                : m.kind === "IN"
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : "text-rose-600 dark:text-rose-400"
+                            }`}
+                          >
+                            {m.kind === "IN" ? "+" : "-"}
+                            {formatCents(m.amountCents)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* 3. Matriz Dinámica de Medios de Pago Configurados (No van en billetes físicos) */}

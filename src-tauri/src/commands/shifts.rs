@@ -7,7 +7,8 @@ use crate::db::Db;
 use crate::erp_client::{get_setting, resolve_erp_config, ErpClient};
 use crate::error::{AppError, AppResult};
 use crate::models::shift::{
-    CashShift, CloseShiftInput, OpenShiftInput, ShiftPaymentBreakdown, ShiftSummary, ShiftZReport,
+    CashMovementDto, CashShift, CloseShiftInput, CreateCashMovementInput, OpenShiftInput,
+    ShiftPaymentBreakdown, ShiftSummary, ShiftZReport, VoidCashMovementInput,
 };
 
 pub fn internal_get_active_shift(conn: &rusqlite::Connection) -> AppResult<Option<CashShift>> {
@@ -301,7 +302,33 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
         |r| Ok((r.get(0)?, r.get(1)?)),
     ).unwrap_or((0, 0));
 
-    let expected_cash_cents = shift.opening_cents + cash_sales_cents + customer_payments_cash_cents - cash_returns_cents;
+    let (cash_in_cents, cash_out_cents, cash_in_count, cash_out_count, voided_movements_count): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status = 'ACTIVE' AND kind = 'IN' THEN amount_cents ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'ACTIVE' AND kind = 'OUT' THEN amount_cents ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'ACTIVE' AND kind = 'IN' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'ACTIVE' AND kind = 'OUT' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'VOIDED' THEN 1 ELSE 0 END), 0)
+             FROM cash_movements
+             WHERE cash_session_id = ?1",
+            params![shift.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap_or((0, 0, 0, 0, 0));
+
+    let expected_cash_cents = shift.opening_cents
+        + cash_sales_cents
+        + customer_payments_cash_cents
+        + cash_in_cents
+        - cash_returns_cents
+        - cash_out_cents;
 
     // Obtener desglose dinámico de todos los medios de pago configurados y con operaciones
     let mut breakdown_map: std::collections::HashMap<String, ShiftPaymentBreakdown> = std::collections::HashMap::new();
@@ -392,6 +419,11 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
         customer_payments_other_cents,
         cash_returns_cents,
         returns_count,
+        cash_in_cents,
+        cash_out_cents,
+        cash_in_count,
+        cash_out_count,
+        voided_movements_count,
         total_tax_cents,
         expected_cash_cents,
         payment_breakdown,
@@ -430,7 +462,12 @@ pub fn build_shift_z_report(conn: &Connection, shift_id: i64) -> AppResult<Shift
     ).map_err(|_| AppError::Validation(format!("Turno de caja #{shift_id} no encontrado")))?;
 
     let summary = get_shift_summary_for_shift(conn, &shift)?;
-    Ok(ShiftZReport { shift, summary })
+    let movements = list_shift_cash_movements_in_conn(conn, shift.id)?;
+    Ok(ShiftZReport {
+        shift,
+        summary,
+        movements,
+    })
 }
 
 pub fn close_shift_in_conn(
@@ -542,8 +579,12 @@ pub fn close_shift_in_conn(
         )
         .unwrap_or(0);
 
-    let expected_cents =
-        opening_cents + cash_sales_cents + customer_payments_cash_cents - cash_returns_cents;
+    let expected_cents = opening_cents
+        + cash_sales_cents
+        + customer_payments_cash_cents
+        + summary.cash_in_cents
+        - cash_returns_cents
+        - summary.cash_out_cents;
     let difference_cents = input.declared_cents - expected_cents;
 
     conn.execute(
@@ -588,6 +629,8 @@ pub fn close_shift_in_conn(
         "totalTarjeta": ((summary.card_sales_cents + customer_payments_tarjeta_cents) as f64) / 100.0,
         "totalDigital": ((summary.other_sales_cents + customer_payments_digital_cents) as f64) / 100.0,
         "totalDevolucionesEfectivo": (cash_returns_cents as f64) / 100.0,
+        "totalEntradasEfectivo": (summary.cash_in_cents as f64) / 100.0,
+        "totalSalidasEfectivo": (summary.cash_out_cents as f64) / 100.0,
         "totalIva": (summary.total_tax_cents as f64) / 100.0
     });
 
@@ -635,7 +678,7 @@ pub async fn close_shift(
             .flatten();
         let pending_count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sync_queue WHERE status = 'pending' AND entity_type IN ('sale', 'customer_payment', 'sale_return')",
+                "SELECT COUNT(*) FROM sync_queue WHERE status = 'pending' AND entity_type IN ('sale', 'customer_payment', 'sale_return', 'cash_movement')",
                 [],
                 |r| r.get(0),
             )
@@ -704,6 +747,386 @@ pub async fn close_shift(
     }
 
     Ok(closed_shift)
+}
+
+pub fn load_cash_movement_by_id(conn: &Connection, movement_id: i64) -> AppResult<CashMovementDto> {
+    conn.query_row(
+        "SELECT cm.id, cm.client_tx_id, cm.folio, cm.cash_session_id,
+                COALESCE(cs.folio, ''), cm.user_id, cm.erp_user_id, cm.cashier_name,
+                cm.kind, cm.category, cm.amount_cents, cm.reason, cm.third_party, cm.reference,
+                cm.status, cm.voided_by_user_id, cm.voided_by_name, cm.voided_reason,
+                CASE WHEN cm.voided_at IS NOT NULL THEN COALESCE(datetime(cm.voided_at, 'localtime'), cm.voided_at) ELSE NULL END,
+                COALESCE(datetime(cm.created_at, 'localtime'), cm.created_at),
+                cm.synced
+         FROM cash_movements cm
+         JOIN cash_sessions cs ON cs.id = cm.cash_session_id
+         WHERE cm.id = ?1",
+        params![movement_id],
+        |r| {
+            Ok(CashMovementDto {
+                id: r.get(0)?,
+                client_tx_id: r.get(1)?,
+                folio: r.get(2)?,
+                cash_session_id: r.get(3)?,
+                folio_turno: r.get(4)?,
+                user_id: r.get(5)?,
+                erp_user_id: r.get(6)?,
+                cashier_name: r.get(7)?,
+                kind: r.get(8)?,
+                category: r.get(9)?,
+                amount_cents: r.get(10)?,
+                reason: r.get(11)?,
+                third_party: r.get(12)?,
+                reference: r.get(13)?,
+                status: r.get(14)?,
+                voided_by_user_id: r.get(15)?,
+                voided_by_name: r.get(16)?,
+                voided_reason: r.get(17)?,
+                voided_at: r.get(18)?,
+                created_at: r.get(19)?,
+                synced: r.get::<_, i64>(20)? != 0,
+            })
+        },
+    )
+    .map_err(|_| AppError::Validation(format!("Movimiento de caja #{movement_id} no encontrado")))
+}
+
+pub fn list_shift_cash_movements_in_conn(
+    conn: &Connection,
+    shift_id: i64,
+) -> AppResult<Vec<CashMovementDto>> {
+    let mut stmt = conn.prepare(
+        "SELECT cm.id, cm.client_tx_id, cm.folio, cm.cash_session_id,
+                COALESCE(cs.folio, ''), cm.user_id, cm.erp_user_id, cm.cashier_name,
+                cm.kind, cm.category, cm.amount_cents, cm.reason, cm.third_party, cm.reference,
+                cm.status, cm.voided_by_user_id, cm.voided_by_name, cm.voided_reason,
+                CASE WHEN cm.voided_at IS NOT NULL THEN COALESCE(datetime(cm.voided_at, 'localtime'), cm.voided_at) ELSE NULL END,
+                COALESCE(datetime(cm.created_at, 'localtime'), cm.created_at),
+                cm.synced
+         FROM cash_movements cm
+         JOIN cash_sessions cs ON cs.id = cm.cash_session_id
+         WHERE cm.cash_session_id = ?1
+         ORDER BY cm.id DESC",
+    )?;
+
+    let rows = stmt.query_map(params![shift_id], |r| {
+        Ok(CashMovementDto {
+            id: r.get(0)?,
+            client_tx_id: r.get(1)?,
+            folio: r.get(2)?,
+            cash_session_id: r.get(3)?,
+            folio_turno: r.get(4)?,
+            user_id: r.get(5)?,
+            erp_user_id: r.get(6)?,
+            cashier_name: r.get(7)?,
+            kind: r.get(8)?,
+            category: r.get(9)?,
+            amount_cents: r.get(10)?,
+            reason: r.get(11)?,
+            third_party: r.get(12)?,
+            reference: r.get(13)?,
+            status: r.get(14)?,
+            voided_by_user_id: r.get(15)?,
+            voided_by_name: r.get(16)?,
+            voided_reason: r.get(17)?,
+            voided_at: r.get(18)?,
+            created_at: r.get(19)?,
+            synced: r.get::<_, i64>(20)? != 0,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn list_shift_cash_movements(
+    db: State<'_, Db>,
+    shift_id: Option<i64>,
+) -> AppResult<Vec<CashMovementDto>> {
+    let conn = db.read_conn()?;
+    let target_shift_id = match shift_id {
+        Some(sid) => sid,
+        None => match internal_get_active_shift(&conn)? {
+            Some(active) => active.id,
+            None => return Ok(Vec::new()),
+        },
+    };
+    list_shift_cash_movements_in_conn(&conn, target_shift_id)
+}
+
+fn build_cash_movement_sync_payload(conn: &Connection, movement_id: i64) -> AppResult<serde_json::Value> {
+    let dto = load_cash_movement_by_id(conn, movement_id)?;
+    let (shift_opened_utc, shift_opening_cents, created_utc, voided_utc): (String, i64, String, Option<String>) =
+        conn.query_row(
+            "SELECT cs.opened_at, cs.opening_cents, cm.created_at, cm.voided_at
+             FROM cash_movements cm
+             JOIN cash_sessions cs ON cs.id = cm.cash_session_id
+             WHERE cm.id = ?1",
+            params![movement_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+
+    Ok(json!({
+        "clientTxId": dto.client_tx_id,
+        "folioMovimiento": dto.folio,
+        "folioTurno": dto.folio_turno,
+        "fechaAperturaTurno": shift_opened_utc,
+        "baseInicialTurnoCents": shift_opening_cents,
+        "erpUserId": dto.erp_user_id,
+        "nombreCajero": dto.cashier_name,
+        "tipo": if dto.kind == "IN" { "ENTRADA" } else { "SALIDA" },
+        "categoria": dto.category,
+        "montoCents": dto.amount_cents,
+        "motivo": dto.reason,
+        "terceroNombre": dto.third_party,
+        "referencia": dto.reference,
+        "fecha": created_utc,
+        "estado": if dto.status == "VOIDED" { "ANULADO" } else { "ACTIVO" },
+        "anuladoPorNombre": dto.voided_by_name,
+        "motivoAnulacion": dto.voided_reason,
+        "fechaAnulacion": voided_utc,
+    }))
+}
+
+pub fn record_cash_movement_in_conn(
+    conn: &mut Connection,
+    input: CreateCashMovementInput,
+) -> AppResult<CashMovementDto> {
+    let kind = input.kind.trim().to_uppercase();
+    if kind != "IN" && kind != "OUT" {
+        return Err(AppError::Validation(
+            "El tipo de movimiento debe ser IN (entrada) u OUT (salida)".into(),
+        ));
+    }
+
+    let category = input.category.trim().to_uppercase();
+    let valid_category = matches!(
+        (kind.as_str(), category.as_str()),
+        ("IN", "REFUERZO_BASE")
+            | ("IN", "OTRO_INGRESO")
+            | ("OUT", "SANGRIA")
+            | ("OUT", "GASTO_MENOR")
+            | ("OUT", "PAGO_PROVEEDOR")
+    );
+    if !valid_category {
+        return Err(AppError::Validation(format!(
+            "Categoría '{}' no válida para movimiento '{}'",
+            category, kind
+        )));
+    }
+
+    if input.amount_cents <= 0 {
+        return Err(AppError::Validation(
+            "El monto del movimiento debe ser mayor a cero".into(),
+        ));
+    }
+
+    let reason = input.reason.trim().to_string();
+    if reason.chars().count() < 3 {
+        return Err(AppError::Validation(
+            "Ingresa un motivo descriptivo (mínimo 3 caracteres)".into(),
+        ));
+    }
+
+    let tx = conn.transaction()?;
+
+    let active_shift = internal_get_active_shift(&tx)?
+        .ok_or_else(|| AppError::Validation("Debes tener un turno de caja abierto para registrar entradas o salidas".into()))?;
+
+    if kind == "OUT" && !input.allow_overdraw.unwrap_or(false) {
+        let summary = get_shift_summary_for_shift(&tx, &active_shift)?;
+        if input.amount_cents > summary.expected_cash_cents {
+            let disp = (summary.expected_cash_cents as f64) / 100.0;
+            return Err(AppError::Validation(format!(
+                "SALDO_CAJA_INSUFICIENTE: El monto supera el efectivo teórico actual en caja (${disp:.2}). Verifica si digitaste un cero de más."
+            )));
+        }
+    }
+
+    let (cashier_name, erp_user_id): (String, Option<String>) = tx
+        .query_row(
+            "SELECT full_name, erp_user_id FROM users WHERE id = ?1",
+            params![input.user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| AppError::Validation("Usuario cajero no encontrado".into()))?;
+
+    let caja_code = get_setting(&tx, "caja_codigo")
+        .or_else(|| get_setting(&tx, "terminal_code"))
+        .unwrap_or_else(|| "POS".into())
+        .to_uppercase();
+    let next_seq: i64 = tx
+        .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM cash_movements", [], |r| r.get(0))
+        .unwrap_or(1);
+    let folio = format!("MC-{}-{:05}", caja_code, next_seq);
+    let rand_hex: String = tx
+        .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
+        .unwrap_or_else(|_| format!("{next_seq}"));
+    let client_tx_id = format!("cm-{}-{}", caja_code.to_lowercase(), rand_hex);
+
+    let third_party = input
+        .third_party
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let reference = input
+        .reference
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    tx.execute(
+        "INSERT INTO cash_movements (
+            client_tx_id, folio, cash_session_id, user_id, erp_user_id, cashier_name,
+            kind, category, amount_cents, reason, third_party, reference, status, synced
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'ACTIVE', 0)",
+        params![
+            client_tx_id,
+            folio,
+            active_shift.id,
+            input.user_id,
+            erp_user_id,
+            cashier_name,
+            kind,
+            category,
+            input.amount_cents,
+            reason,
+            third_party,
+            reference,
+        ],
+    )?;
+
+    let movement_id = tx.last_insert_rowid();
+    let sync_payload = build_cash_movement_sync_payload(&tx, movement_id)?;
+
+    tx.execute(
+        "INSERT INTO sync_queue (entity_type, entity_id, payload, status)
+         VALUES ('cash_movement', ?1, ?2, 'pending')",
+        params![movement_id, sync_payload.to_string()],
+    )?;
+
+    let dto = load_cash_movement_by_id(&tx, movement_id)?;
+    tx.commit()?;
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn record_cash_movement(
+    db: State<'_, Db>,
+    input: CreateCashMovementInput,
+) -> AppResult<CashMovementDto> {
+    let dto = {
+        let mut conn = db.conn()?;
+        record_cash_movement_in_conn(&mut conn, input)?
+    };
+
+    let db_clone = db.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::commands::sync::dispatch_outbox_internal(&db_clone).await;
+    });
+
+    Ok(dto)
+}
+
+/// Anulación trazable e inmutable (jamás borra la fila de SQLite).
+pub fn void_cash_movement_in_conn(
+    conn: &mut Connection,
+    input: VoidCashMovementInput,
+) -> AppResult<CashMovementDto> {
+    let void_reason = input.reason.trim().to_string();
+    if void_reason.chars().count() < 3 {
+        return Err(AppError::Validation(
+            "Debes indicar el motivo de la anulación (mínimo 3 caracteres)".into(),
+        ));
+    }
+
+    let tx = conn.transaction()?;
+
+    let (session_id, current_status, session_status): (i64, String, String) = tx
+        .query_row(
+            "SELECT cm.cash_session_id, cm.status, cs.status
+             FROM cash_movements cm
+             JOIN cash_sessions cs ON cs.id = cm.cash_session_id
+             WHERE cm.id = ?1",
+            params![input.movement_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| AppError::Validation("El movimiento de caja no existe".into()))?;
+
+    let _ = session_id;
+    if session_status != "open" {
+        return Err(AppError::Validation(
+            "No se puede anular un movimiento de un turno ya cerrado".into(),
+        ));
+    }
+    if current_status == "VOIDED" {
+        return Err(AppError::Validation(
+            "Este movimiento de caja ya fue anulado anteriormente".into(),
+        ));
+    }
+
+    let voided_by_name: String = tx
+        .query_row(
+            "SELECT full_name FROM users WHERE id = ?1",
+            params![input.user_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| AppError::Validation("Usuario operador no encontrado".into()))?;
+
+    tx.execute(
+        "UPDATE cash_movements
+         SET status = 'VOIDED',
+             voided_by_user_id = ?1,
+             voided_by_name = ?2,
+             voided_reason = ?3,
+             voided_at = datetime('now'),
+             synced = 0
+         WHERE id = ?4",
+        params![input.user_id, voided_by_name, void_reason, input.movement_id],
+    )?;
+
+    let sync_payload = build_cash_movement_sync_payload(&tx, input.movement_id)?;
+
+    // Si aún había un evento pendiente en cola para este movimiento, actualizar su payload;
+    // si ya había sido sincronizado, encolar un nuevo evento de actualización ANULADO.
+    let updated_pending = tx.execute(
+        "UPDATE sync_queue
+         SET payload = ?1
+         WHERE entity_type = 'cash_movement' AND entity_id = ?2 AND status = 'pending'",
+        params![sync_payload.to_string(), input.movement_id],
+    )?;
+
+    if updated_pending == 0 {
+        tx.execute(
+            "INSERT INTO sync_queue (entity_type, entity_id, payload, status)
+             VALUES ('cash_movement', ?1, ?2, 'pending')",
+            params![input.movement_id, sync_payload.to_string()],
+        )?;
+    }
+
+    let dto = load_cash_movement_by_id(&tx, input.movement_id)?;
+    tx.commit()?;
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn void_cash_movement(
+    db: State<'_, Db>,
+    input: VoidCashMovementInput,
+) -> AppResult<CashMovementDto> {
+    let dto = {
+        let mut conn = db.conn()?;
+        void_cash_movement_in_conn(&mut conn, input)?
+    };
+
+    let db_clone = db.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::commands::sync::dispatch_outbox_internal(&db_clone).await;
+    });
+
+    Ok(dto)
 }
 
 #[cfg(test)]
@@ -997,5 +1420,151 @@ mod tests {
         assert_eq!(payload["totalBanco"].as_f64(), Some(12000.0));
         assert_eq!(payload["totalTarjeta"].as_f64(), Some(8000.0));
         assert_eq!(payload["totalDigital"].as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn test_cash_movements_audit_overdraw_guard_and_void_immutability() {
+        let mut conn = setup_shift_test_db();
+
+        // Crear un segundo cajero para validar trazabilidad independiente por operador
+        conn.execute(
+            "INSERT INTO users (id, username, full_name, pin_hash, role, erp_user_id)
+             VALUES (2, 'laura', 'Laura Gómez', 'hash', 'cashier', 'erp-user-2')",
+            [],
+        )
+        .unwrap();
+
+        // Cajero 1 abre turno con base de $50.000 (5_000_000 cents)
+        conn.execute(
+            "INSERT INTO cash_sessions (user_id, folio, opening_cents, status)
+             VALUES (1, 'T-CAJA1-MOV-01', 5000000, 'open')",
+            [],
+        )
+        .unwrap();
+
+        // 1. Cajero 1 registra entrada de sencillo de $20.000
+        let mov_in = record_cash_movement_in_conn(
+            &mut conn,
+            CreateCashMovementInput {
+                user_id: 1,
+                kind: "IN".into(),
+                category: "REFUERZO_BASE".into(),
+                amount_cents: 2000000,
+                reason: "Monedas y billetes de $2.000".into(),
+                third_party: Some("Administración".into()),
+                reference: None,
+                allow_overdraw: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(mov_in.user_id, 1);
+        assert_eq!(mov_in.kind, "IN");
+
+        // Efectivo esperado ahora: $50.000 + $20.000 = $70.000
+        let sum_after_in = get_shift_summary_in_conn(&conn).unwrap();
+        assert_eq!(sum_after_in.cash_in_cents, 2000000);
+        assert_eq!(sum_after_in.expected_cash_cents, 7000000);
+
+        // 2. Escudo anti-error de dedo: intentar retirar $150.000 cuando solo hay $70.000 debe bloquearse
+        let overdraw_err = record_cash_movement_in_conn(
+            &mut conn,
+            CreateCashMovementInput {
+                user_id: 2,
+                kind: "OUT".into(),
+                category: "SANGRIA".into(),
+                amount_cents: 15000000,
+                reason: "Sangría con cero de más".into(),
+                third_party: None,
+                reference: None,
+                allow_overdraw: Some(false),
+            },
+        );
+        assert!(overdraw_err.is_err());
+
+        // 3. Cajero 2 (Laura Gómez) registra sangría real de $30.000 y un gasto menor erróneo de $5.000
+        let mov_sangria = record_cash_movement_in_conn(
+            &mut conn,
+            CreateCashMovementInput {
+                user_id: 2,
+                kind: "OUT".into(),
+                category: "SANGRIA".into(),
+                amount_cents: 3000000,
+                reason: "Retiro a caja fuerte mediodía".into(),
+                third_party: Some("Supervisor Carlos".into()),
+                reference: Some("VALE-01".into()),
+                allow_overdraw: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(mov_sangria.cashier_name, "Laura Gómez");
+        assert_eq!(mov_sangria.erp_user_id.as_deref(), Some("erp-user-2"));
+
+        let mov_error = record_cash_movement_in_conn(
+            &mut conn,
+            CreateCashMovementInput {
+                user_id: 2,
+                kind: "OUT".into(),
+                category: "GASTO_MENOR".into(),
+                amount_cents: 500000,
+                reason: "Compra bolsa hielo duplicada".into(),
+                third_party: None,
+                reference: None,
+                allow_overdraw: None,
+            },
+        )
+        .unwrap();
+
+        // Efectivo esperado antes de anular: 50k + 20k - 30k - 5k = $35.000
+        assert_eq!(get_shift_summary_in_conn(&conn).unwrap().expected_cash_cents, 3500000);
+
+        // 4. Cajero 1 anula el gasto duplicado -> registro permanece en BD como VOIDED con autor y motivo
+        let voided = void_cash_movement_in_conn(
+            &mut conn,
+            VoidCashMovementInput {
+                movement_id: mov_error.id,
+                user_id: 1,
+                reason: "Se registró dos veces por error".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(voided.status, "VOIDED");
+        assert!(voided.voided_by_name.is_some());
+        assert_eq!(
+            voided.voided_reason.as_deref(),
+            Some("Se registró dos veces por error")
+        );
+
+        // El efectivo esperado vuelve exactamente a $40.000 (50k + 20k - 30k) y cuenta 1 anulado
+        let sum_final = get_shift_summary_in_conn(&conn).unwrap();
+        assert_eq!(sum_final.cash_in_cents, 2000000);
+        assert_eq!(sum_final.cash_out_cents, 3000000);
+        assert_eq!(sum_final.voided_movements_count, 1);
+        assert_eq!(sum_final.expected_cash_cents, 4000000);
+
+        // Los 3 registros siguen existiendo físicamente en el historial (cero borrado silencioso)
+        let history = list_shift_cash_movements_in_conn(&conn, sum_final.shift_id).unwrap();
+        assert_eq!(history.len(), 3);
+
+        // 5. Cerrar turno con $40.000 declarados -> diferencia 0 y payload incluye entradas/salidas
+        let closed = close_shift_in_conn(
+            &conn,
+            &CloseShiftInput {
+                declared_cents: 4000000,
+                notes: Some("Cuadre perfecto con sangría".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(closed.difference_cents, Some(0));
+
+        let payload_str: String = conn
+            .query_row(
+                "SELECT payload FROM sync_queue WHERE entity_type = 'cash_session' AND entity_id = ?1",
+                params![closed.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+        assert_eq!(payload["totalEntradasEfectivo"].as_f64(), Some(20000.0));
+        assert_eq!(payload["totalSalidasEfectivo"].as_f64(), Some(30000.0));
     }
 }

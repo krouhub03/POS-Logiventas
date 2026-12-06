@@ -20,6 +20,7 @@ export type PosPermission =
   | "caja:abrir_turno"
   | "caja:cerrar_turno"
   | "caja:cuadre"
+  | "caja:movimientos"
   | "inventario:ver"
   | "inventario:costos"
   | "inventario:ajustar"
@@ -87,6 +88,7 @@ export function hasPermission(user: CashierUser | null, permission: PosPermissio
       permission === "inventario:costos" ||
       permission === "clientes:ver" ||
       permission === "caja:cuadre" ||
+      permission === "caja:movimientos" ||
       permission === "reportes:ver" ||
       permission === "pos:reportes" ||
       permission === "catalogo:categorias:gestionar" ||
@@ -126,6 +128,7 @@ export function hasPermission(user: CashierUser | null, permission: PosPermissio
       permission === "caja:abrir_turno" ||
       permission === "caja:cerrar_turno" ||
       permission === "caja:cuadre" ||
+      permission === "caja:movimientos" ||
       permission === "inventario:ver" ||
       permission === "clientes:ver"
     );

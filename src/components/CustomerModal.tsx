@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef } from "react";
 import { api } from "../services/api";
 import { formatCents, toCents } from "../lib/money";
+import { resolvePaymentMethodVisual } from "../lib/paymentMethodVisuals";
+import { playScanSuccess } from "../lib/sound";
+import { AbonoSuccessOverlay, type AbonoSuccessData } from "./AbonoSuccessOverlay";
 import type {
   Customer,
   CreateCustomerInput,
@@ -18,6 +21,7 @@ interface CustomerModalProps {
   onClose: () => void;
   onSelect: (customer: Customer | null) => void;
   onConfirmCharge?: (customer: Customer) => void;
+  onCustomerUpdated?: (customer: Customer) => void;
 }
 
 function parsePosDateMs(raw?: string | null): number {
@@ -37,6 +41,7 @@ export function CustomerModal({
   onClose,
   onSelect,
   onConfirmCharge,
+  onCustomerUpdated,
 }: CustomerModalProps) {
   const [mode, setMode] = useState<"search" | "details" | "create" | "payment">("search");
   const [search, setSearch] = useState("");
@@ -53,6 +58,7 @@ export function CustomerModal({
   const [loadingSales, setLoadingSales] = useState(false);
   const [expandedSaleId, setExpandedSaleId] = useState<number | null>(null);
   const [printingTicketId, setPrintingTicketId] = useState<number | null>(null);
+  const [printingPaymentId, setPrintingPaymentId] = useState<number | null>(null);
   const [printingStatement, setPrintingStatement] = useState(false);
   const [customerPayments, setCustomerPayments] = useState<CustomerPayment[]>([]);
   const [loadingPayments, setLoadingPayments] = useState(false);
@@ -71,26 +77,24 @@ export function CustomerModal({
   // Formulario de Abono a Cartera
   const [paymentCustomer, setPaymentCustomer] = useState<Customer | null>(null);
   const [paymentAmountStr, setPaymentAmountStr] = useState("");
+  const [paymentReceivedStr, setPaymentReceivedStr] = useState("");
+  const [paymentReceivedDirty, setPaymentReceivedDirty] = useState(false);
+  const [autoPrintAbono, setAutoPrintAbono] = useState(false);
+  const [abonoSuccessData, setAbonoSuccessData] = useState<AbonoSuccessData | null>(null);
   const [availableMethods, setAvailableMethods] = useState<PaymentMethod[]>([]);
   const [selectedMethodId, setSelectedMethodId] = useState<string>("");
   const [paymentRef, setPaymentRef] = useState("");
   const [paymentNotes, setPaymentNotes] = useState("");
   const [paymentSubmitting, setPaymentSubmitting] = useState(false);
 
-  const getMethodIcon = (type: string, code: string) => {
-    const t = (type || "").toUpperCase();
-    const c = (code || "").toLowerCase();
-    if (t === "EFECTIVO" || c.includes("cash") || c.includes("efectivo")) return "💵";
-    if (t === "TARJETA" || c.includes("card") || c.includes("tarjeta")) return "💳";
-    if (t === "CREDITO" || c.includes("credit") || c.includes("fiar")) return "📝";
-    if (c.includes("nequi") || c.includes("daviplata") || t === "DIGITAL") return "📱";
-    if (t === "BANCO" || c.includes("transfer")) return "🏦";
-    return "🏷️";
-  };
-
   const searchInputRef = useRef<HTMLInputElement>(null);
   const newNameInputRef = useRef<HTMLInputElement>(null);
   const paymentAmountInputRef = useRef<HTMLInputElement>(null);
+  const paymentReceivedInputRef = useRef<HTMLInputElement>(null);
+  const paymentRefInputRef = useRef<HTMLInputElement>(null);
+  const paymentNotesInputRef = useRef<HTMLInputElement>(null);
+  const paymentGridRef = useRef<HTMLDivElement>(null);
+  const isSubmittingPaymentRef = useRef(false);
   const customerRowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const isKeyboardNavRef = useRef(false);
   const paymentReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -135,7 +139,7 @@ export function CustomerModal({
     const remotePromise = api.customers.getRemoteMovements(remoteTarget).catch(() => null);
 
     Promise.all([localSalesPromise, localPaymentsPromise, remotePromise])
-      .then(([localSales, localPayments, remote]) => {
+      .then(async ([localSales, localPayments, remote]) => {
         const mergedSales = [...localSales];
         if (remote?.creditSales?.length) {
           const seenFolios = new Set(localSales.map((s) => s.folio));
@@ -195,65 +199,15 @@ export function CustomerModal({
         }
         setCustomerPayments(mergedPayments);
 
-        // Si el servidor remoto o la suma consolidada cronológica reporta saldo actualizado, sincronizar la vista
+        // Leer el cliente ya reconciliado por Rust (`get_customer_remote_movements` actualiza `customers.current_balance_cents`
+        // con la fórmula única: saldo_ERP + ventas_pendientes_outbox - abonos_pendientes_outbox).
         if (remote) {
-          const remoteSalesFolios = new Set((remote.creditSales || []).map((s) => s.folio));
-          const remotePaymentFolios = new Set((remote.payments || []).map((p) => p.folio));
-
-          const pendingLocalCreditSalesCents = localSales
-            .filter((s) => !remoteSalesFolios.has(s.folio))
-            .reduce((acc, s) => acc + Math.max(0, s.creditAmountCents - (s.returnedCents || 0)), 0);
-
-          const pendingLocalPaymentsCents = localPayments
-            .filter((p) => !remotePaymentFolios.has(p.folio))
-            .reduce((acc, p) => acc + Math.max(0, p.amountCents || 0), 0);
-
-          const timeline: Array<{ dateMs: number; kind: "sale" | "payment"; amountCents: number }> = [
-            ...mergedSales.map((s) => ({
-              dateMs: parsePosDateMs(s.createdAt),
-              kind: "sale" as const,
-              amountCents: Math.max(0, s.creditAmountCents - (s.returnedCents || 0)),
-            })),
-            ...mergedPayments.map((p) => ({
-              dateMs: parsePosDateMs(p.createdAt),
-              kind: "payment" as const,
-              amountCents: p.amountCents,
-            })),
-          ].sort((a, b) => a.dateMs - b.dateMs);
-
-          let chronologicalDebt = 0;
-          for (const ev of timeline) {
-            if (ev.kind === "payment") {
-              chronologicalDebt = Math.max(0, chronologicalDebt - ev.amountCents);
-            } else {
-              chronologicalDebt += ev.amountCents;
-            }
-          }
-
-          const remoteAdjustedBalance = Math.max(
-            0,
-            (remote.currentBalanceCents || 0) + pendingLocalCreditSalesCents - pendingLocalPaymentsCents
-          );
-          const hasPendingLocalDeltas = pendingLocalPaymentsCents > 0 || pendingLocalCreditSalesCents > 0;
-          const effectiveBalance = hasPendingLocalDeltas
-            ? remoteAdjustedBalance
-            : timeline.length > 0
-              ? Math.max(remote.currentBalanceCents || 0, chronologicalDebt)
-              : remote.currentBalanceCents ?? customer.currentBalanceCents ?? 0;
-          const effectiveLimit =
-            remote.creditLimitCents > 0
-              ? remote.creditLimitCents
-              : customer.creditLimitCents;
-
-          if (effectiveBalance !== customer.currentBalanceCents || effectiveLimit !== customer.creditLimitCents) {
-            const syncedCustomer: Customer = {
-              ...customer,
-              currentBalanceCents: effectiveBalance,
-              creditLimitCents: effectiveLimit,
-              isCreditBlocked: remote.isCreditBlocked ?? customer.isCreditBlocked,
-            };
-            setDetailCustomer(syncedCustomer);
-            setCustomers((prev) => prev.map((c) => (c.id === customer.id ? syncedCustomer : c)));
+          const freshCustomer = await api.customers.get(customer.id).catch(() => null);
+          if (freshCustomer) {
+            setDetailCustomer(freshCustomer);
+            setPaymentCustomer((prev) => (prev?.id === customer.id ? freshCustomer : prev));
+            setCustomers((prev) => prev.map((c) => (c.id === customer.id ? freshCustomer : c)));
+            onCustomerUpdated?.(freshCustomer);
           }
         }
       })
@@ -277,6 +231,20 @@ export function CustomerModal({
     }
   };
 
+  const handleReprintPaymentTicket = async (paymentId: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setPrintingPaymentId(paymentId);
+    setError(null);
+    try {
+      await api.printers.printCustomerPaymentTicket(paymentId, false);
+      setSuccessMsg(`✓ Comprobante de abono enviado con éxito a la impresora térmica.`);
+    } catch (err: unknown) {
+      setError(`Error reimprimiendo comprobante de abono: ${String(err)}`);
+    } finally {
+      setPrintingPaymentId(null);
+    }
+  };
+
   const handlePrintCustomerStatement = async () => {
     if (!detailCustomer) return;
     setPrintingStatement(true);
@@ -297,6 +265,11 @@ export function CustomerModal({
       return;
     }
     if (isOpen) {
+      isSubmittingPaymentRef.current = false;
+      setAbonoSuccessData(null);
+      setAutoPrintAbono(false);
+      setPaymentReceivedStr("");
+      setPaymentReceivedDirty(false);
       setMode("search");
       setDetailCustomer(null);
       setCustomerPayments([]);
@@ -398,13 +371,109 @@ export function CustomerModal({
     }
   }, [selectedIndex, mode, isOpen, customers.length]);
 
+  const getPaymentGridCols = () => {
+    if (paymentGridRef.current) {
+      const template = window.getComputedStyle(paymentGridRef.current).gridTemplateColumns;
+      if (template) {
+        const parts = template.split(" ").filter((s) => s.trim().length > 0);
+        if (parts.length > 0) return parts.length;
+      }
+    }
+    return 4;
+  };
+
+  const selectPaymentMethodById = (methodId: string) => {
+    setSelectedMethodId(methodId);
+    setError(null);
+    const pm = availableMethods.find((m) => m.id === methodId);
+    const comb = `${pm?.code || ""} ${pm?.type || ""} ${pm?.name || ""}`.toLowerCase();
+    const isCash =
+      !pm || pm.type === "EFECTIVO" || comb.includes("cash") || comb.includes("efectivo");
+    if (!isCash) {
+      setPaymentReceivedDirty(false);
+      setPaymentReceivedStr(paymentAmountStr);
+    }
+  };
+
+  const handlePaymentArrowNav = (directionKey: string) => {
+    const N = availableMethods.length;
+    if (N === 0) return;
+    let curIdx = availableMethods.findIndex((m) => m.id === selectedMethodId);
+    if (curIdx === -1) curIdx = 0;
+
+    const cols = getPaymentGridCols();
+    let nextIdx = curIdx;
+
+    if (directionKey === "ArrowRight") {
+      nextIdx = (curIdx + 1) % N;
+    } else if (directionKey === "ArrowLeft") {
+      nextIdx = (curIdx - 1 + N) % N;
+    } else if (directionKey === "ArrowDown") {
+      if (curIdx + cols < N) {
+        nextIdx = curIdx + cols;
+      } else {
+        const col = curIdx % cols;
+        const totalRows = Math.ceil(N / cols);
+        const currentRow = Math.floor(curIdx / cols);
+        nextIdx = currentRow < totalRows - 1 ? N - 1 : col < N ? col : 0;
+      }
+    } else if (directionKey === "ArrowUp") {
+      if (curIdx - cols >= 0) {
+        nextIdx = curIdx - cols;
+      } else {
+        const col = curIdx % cols;
+        const lastRow = Math.floor((N - 1) / cols);
+        const candidate = lastRow * cols + col;
+        nextIdx = candidate < N ? candidate : N - 1;
+      }
+    }
+
+    if (nextIdx !== curIdx && availableMethods[nextIdx]) {
+      selectPaymentMethodById(availableMethods[nextIdx].id);
+    }
+  };
+
   // Atajos de teclado globales para Escape, Flechas y Enter
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
+      if (abonoSuccessData) return;
+
+      if (mode === "payment" && (e.ctrlKey || e.metaKey) && (e.key === "p" || e.key === "P")) {
+        e.preventDefault();
+        setAutoPrintAbono((prev) => !prev);
+        return;
+      }
+
+      if (
+        mode === "payment" &&
+        ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"].includes(e.key)
+      ) {
+        const isEditingText =
+          document.activeElement === paymentRefInputRef.current ||
+          document.activeElement === paymentNotesInputRef.current;
+
+        if (isEditingText) {
+          if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            e.preventDefault();
+            e.stopPropagation();
+            handlePaymentArrowNav(e.key);
+          }
+          return;
+        }
+
+        e.preventDefault();
+        e.stopPropagation();
+        handlePaymentArrowNav(e.key);
+        return;
+      }
+
       if (e.key === "Escape") {
         e.preventDefault();
-        if (mode !== "search") {
+        if (mode === "payment" && detailCustomer) {
+          setMode("details");
+          setError(null);
+        } else if (mode !== "search") {
           setMode("search");
           setTimeout(() => searchInputRef.current?.focus(), 50);
         } else {
@@ -438,7 +507,21 @@ export function CustomerModal({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isOpen, mode, customers, selectedIndex, detailCustomer, canDirectCharge, onClose, onSelect, onConfirmCharge]);
+  }, [
+    isOpen,
+    mode,
+    customers,
+    selectedIndex,
+    detailCustomer,
+    canDirectCharge,
+    abonoSuccessData,
+    availableMethods,
+    selectedMethodId,
+    paymentAmountStr,
+    onClose,
+    onSelect,
+    onConfirmCharge,
+  ]);
 
   // Manejador de teclado en modo búsqueda (atajos locales adicionales)
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -534,8 +617,12 @@ export function CustomerModal({
   const handleOpenPayment = (customer: Customer, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     clearPaymentReturnTimer();
+    isSubmittingPaymentRef.current = false;
     setPaymentCustomer(customer);
     setPaymentAmountStr("");
+    setPaymentReceivedStr("");
+    setPaymentReceivedDirty(false);
+    setAutoPrintAbono(false);
     setPaymentRef("");
     setPaymentNotes("");
     setError(null);
@@ -543,11 +630,46 @@ export function CustomerModal({
     setMode("payment");
     refreshPaymentMethods();
     setTimeout(() => paymentAmountInputRef.current?.focus(), 50);
+
+    // Sincronizar en segundo plano movimientos remotos y leer el saldo ya reconciliado por Rust
+    const remoteTarget = customer.erpId || `local:${customer.id}`;
+    api.customers
+      .getRemoteMovements(remoteTarget)
+      .then(() => api.customers.get(customer.id))
+      .then((freshCustomer) => {
+        if (!freshCustomer) return;
+        setPaymentCustomer((prev) => (prev?.id === customer.id ? freshCustomer : prev));
+        setDetailCustomer((prev) => (prev?.id === customer.id ? freshCustomer : prev));
+        setCustomers((prev) => prev.map((c) => (c.id === customer.id ? freshCustomer : c)));
+        onCustomerUpdated?.(freshCustomer);
+      })
+      .catch(() => {});
   };
 
-  const handleSubmitPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!paymentCustomer) return;
+  const selectedPaymentMethodObj = availableMethods.find((m) => m.id === selectedMethodId);
+  const combinedSelPaymentMethod = `${selectedPaymentMethodObj?.code || ""} ${selectedPaymentMethodObj?.type || ""} ${selectedPaymentMethodObj?.name || ""}`.toLowerCase();
+  const isCashPaymentMethod =
+    !selectedPaymentMethodObj ||
+    selectedPaymentMethodObj.type === "EFECTIVO" ||
+    combinedSelPaymentMethod.includes("cash") ||
+    combinedSelPaymentMethod.includes("efectivo");
+
+  const abonoAmountCents = toCents(paymentAmountStr || 0);
+  const abonoReceivedCents = isCashPaymentMethod
+    ? paymentReceivedDirty
+      ? toCents(paymentReceivedStr || 0)
+      : abonoAmountCents
+    : abonoAmountCents;
+  const abonoChangeCents = isCashPaymentMethod
+    ? Math.max(0, abonoReceivedCents - abonoAmountCents)
+    : 0;
+  const abonoShortfallCents = isCashPaymentMethod
+    ? Math.max(0, abonoAmountCents - abonoReceivedCents)
+    : 0;
+
+  const handleSubmitPayment = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!paymentCustomer || paymentSubmitting || isSubmittingPaymentRef.current) return;
     clearPaymentReturnTimer();
 
     if ((paymentCustomer.currentBalanceCents || 0) <= 0) {
@@ -570,6 +692,26 @@ export function CustomerModal({
       return;
     }
 
+    const effectiveReceivedCents = isCashPaymentMethod
+      ? paymentReceivedDirty
+        ? toCents(paymentReceivedStr || 0)
+        : amountCents
+      : amountCents;
+
+    if (isCashPaymentMethod && effectiveReceivedCents < amountCents) {
+      setError(
+        `El billete entregado (${formatCents(effectiveReceivedCents)}) es menor al monto a abonar (${formatCents(amountCents)}).`
+      );
+      paymentReceivedInputRef.current?.focus();
+      return;
+    }
+
+    const effectiveChangeCents = isCashPaymentMethod
+      ? Math.max(0, effectiveReceivedCents - amountCents)
+      : 0;
+    const shouldPrint = autoPrintAbono;
+
+    isSubmittingPaymentRef.current = true;
     setPaymentSubmitting(true);
     setError(null);
 
@@ -578,7 +720,7 @@ export function CustomerModal({
     try {
       const input: RecordCustomerPaymentInput = {
         customerId: paymentCustomer.id,
-        userId: currentUserId || 1, // Usuario actual autenticado
+        userId: currentUserId || 1,
         paymentMethodId: selectedMethodObj?.id || selectedMethodId || undefined,
         method: selectedMethodObj?.name || "Efectivo",
         amountCents,
@@ -587,8 +729,7 @@ export function CustomerModal({
       };
 
       const receipt = await api.customers.recordPayment(input);
-      // Empujar abono al ERP de inmediato en segundo plano sin bloquear la caja
-      api.sync.dispatchOutbox().catch(() => {});
+      playScanSuccess();
 
       const updatedCustomer: Customer = {
         ...paymentCustomer,
@@ -596,28 +737,63 @@ export function CustomerModal({
       };
       setPaymentCustomer(updatedCustomer);
       setCustomers((prev) => prev.map((c) => (c.id === updatedCustomer.id ? updatedCustomer : c)));
-      if (detailCustomer?.id === updatedCustomer.id) {
-        setDetailCustomer(updatedCustomer);
-      }
+      onCustomerUpdated?.(updatedCustomer);
       if (currentCustomer?.id === updatedCustomer.id) {
         onSelect(updatedCustomer);
       }
 
-      setSuccessMsg(
-        `✓ Abono por ${formatCents(receipt.amountCents)} registrado exitosamente (Recibo #${receipt.folio}). Nuevo saldo: ${formatCents(receipt.newBalanceCents)}.`
-      );
+      const wasViewingOtherCustomer = detailCustomer?.id !== updatedCustomer.id;
+      setDetailCustomer(updatedCustomer);
+      setCustomerPayments((prev) => [receipt, ...prev.filter((p) => p.folio !== receipt.folio)]);
+      setMode("details");
 
-      // Recargar lista y volver a búsqueda tras breve retardo
-      reloadCustomers();
-      paymentReturnTimerRef.current = setTimeout(() => {
-        paymentReturnTimerRef.current = null;
-        setMode("search");
-        setPaymentCustomer(null);
-        setTimeout(() => searchInputRef.current?.focus(), 50);
-      }, 1800);
+      // Mostrar ventana de confirmación Sello Heroico "¡Abono Registrado!" de inmediato
+      setAbonoSuccessData({
+        payment: receipt,
+        paymentMethod: selectedMethodObj,
+        receivedCents: effectiveReceivedCents,
+        changeCents: effectiveChangeCents,
+      });
+
+      // Empujar primero el abono al ERP y, solo tras despachar el Outbox, hidratar movimientos sin condición de carrera
+      api.sync
+        .dispatchOutbox()
+        .catch(() => {})
+        .finally(() => {
+          reloadCustomers();
+          if (wasViewingOtherCustomer) {
+            handleOpenDetails(updatedCustomer);
+          }
+        });
+
+      // Impresión opcional de comprobante térmico y/o apertura de cajón monedero si es efectivo
+      api.settings
+        .getAll()
+        .then(async (sets) => {
+          const printerEnabled = sets.printer_enabled !== "false";
+          const drawerEnabled = sets.drawer_enabled !== "false";
+          let ticketPrinted = false;
+
+          if (shouldPrint && printerEnabled) {
+            try {
+              await api.printers.printCustomerPaymentTicket(receipt.id, isCashPaymentMethod);
+              ticketPrinted = true;
+            } catch (printErr) {
+              console.warn("[Abono-Print] No se pudo imprimir comprobante automáticamente:", printErr);
+            }
+          }
+
+          if (!ticketPrinted && drawerEnabled && isCashPaymentMethod) {
+            api.settings.testOpenDrawer().catch((drawerErr) => {
+              console.warn("[Abono-Drawer] No se pudo enviar pulso al cajón:", drawerErr);
+            });
+          }
+        })
+        .catch(() => {});
     } catch (err: unknown) {
       setError(String(err));
     } finally {
+      isSubmittingPaymentRef.current = false;
       setPaymentSubmitting(false);
     }
   };
@@ -1267,13 +1443,26 @@ export function CustomerModal({
                             {pay.createdAt} {pay.reference ? `• Ref: ${pay.reference}` : ""} {pay.notes ? `• ${pay.notes}` : ""}
                           </span>
                         </div>
-                        <div className="text-right font-mono">
-                          <span className="font-bold text-emerald-600 dark:text-emerald-400 block">
-                            +{formatCents(pay.amountCents)}
-                          </span>
-                          <span className="text-[0.7rem] text-slate-400 block">
-                            Saldo: {formatCents(pay.newBalanceCents)}
-                          </span>
+                        <div className="flex items-center gap-3">
+                          <div className="text-right font-mono">
+                            <span className="font-bold text-emerald-600 dark:text-emerald-400 block">
+                              +{formatCents(pay.amountCents)}
+                            </span>
+                            <span className="text-[0.7rem] text-slate-400 block">
+                              Saldo: {formatCents(pay.newBalanceCents)}
+                            </span>
+                          </div>
+                          {pay.id > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => handleReprintPaymentTicket(pay.id, e)}
+                              disabled={printingPaymentId === pay.id}
+                              title="Reimprimir comprobante térmico de este abono"
+                              className="px-2 py-1 rounded-lg text-xs font-bold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer shrink-0"
+                            >
+                              {printingPaymentId === pay.id ? "⏳" : "🖨️"}
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))
@@ -1419,27 +1608,158 @@ export function CustomerModal({
             </div>
           </div>
         ) : mode === "payment" && paymentCustomer ? (
-          /* MODO ABONO A CUENTA / CARTERA */
+          /* MODO ABONO A CUENTA / CARTERA (HOMOLOGADO CON COBROMODAL Y LOGOS ERP) */
           <form onSubmit={handleSubmitPayment} className="flex-1 min-h-0 flex flex-col overflow-hidden">
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-3.5">
-              <div className="p-3.5 bg-slate-50 dark:bg-slate-950/60 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                <div>
-                  <span className="text-xs text-slate-400 uppercase tracking-wider font-semibold block">Cliente Titular</span>
-                  <span className="text-sm font-bold text-slate-900 dark:text-white">{paymentCustomer.name}</span>
-                  {paymentCustomer.taxId && <span className="text-xs text-slate-500 font-mono ml-2">({paymentCustomer.taxId})</span>}
-                </div>
-                <div className="text-right">
-                  <span className="text-xs text-slate-400 uppercase tracking-wider font-semibold block">Saldo Deudor Actual</span>
-                  <span className="text-base font-mono font-black text-rose-600 dark:text-rose-400">
-                    {formatCents(paymentCustomer.currentBalanceCents || 0)}
+            {/* CINTA SUPERIOR DE CLIENTE Y DEUDA */}
+            <div className="shrink-0 px-6 py-3 bg-slate-100/90 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="min-w-0">
+                <span className="text-slate-500 dark:text-slate-400 font-medium">Cliente Titular: </span>
+                <strong className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  {paymentCustomer.name}
+                </strong>
+                {paymentCustomer.taxId && (
+                  <span className="text-slate-500 dark:text-slate-400 font-mono ml-1.5">
+                    ({paymentCustomer.taxId})
                   </span>
+                )}
+              </div>
+              <div className="text-right">
+                <span className="text-slate-500 dark:text-slate-400 font-semibold">Saldo Deudor Actual: </span>
+                <span className="text-base font-mono font-black text-rose-600 dark:text-rose-400">
+                  {formatCents(paymentCustomer.currentBalanceCents || 0)}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+              {/* CUADRÍCULA DE MEDIOS DE PAGO CON LOGOS OFICIALES DEL ERP */}
+              <div>
+                <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2 flex items-center justify-between">
+                  <span>Método de Pago (Sincronizado con ERP)</span>
+                  <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                    [← ↑ → ↓] Navegar medios
+                  </span>
+                </div>
+
+                {availableMethods.length === 0 ? (
+                  <div className="p-3 bg-slate-100 dark:bg-slate-800 rounded-xl text-xs text-slate-500 text-center animate-pulse">
+                    Sincronizando medios de pago desde el ERP...
+                  </div>
+                ) : (
+                  <div
+                    ref={paymentGridRef}
+                    className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2"
+                  >
+                    {availableMethods.map((pm) => {
+                      const isSelected = selectedMethodId === pm.id;
+                      const visual = resolvePaymentMethodVisual({
+                        code: pm.code,
+                        erpCode: pm.erpCode,
+                        name: pm.name,
+                        type: pm.type,
+                        color: pm.color,
+                        imageUrl: pm.imageUrl,
+                      });
+                      return (
+                        <button
+                          key={pm.id}
+                          type="button"
+                          onClick={() => selectPaymentMethodById(pm.id)}
+                          style={
+                            isSelected
+                              ? {
+                                  backgroundColor: visual.color,
+                                  borderColor: visual.color,
+                                  boxShadow: `0 6px 18px -6px ${visual.color}`,
+                                }
+                              : undefined
+                          }
+                          className={`py-2.5 px-2.5 rounded-xl text-xs font-bold transition-all flex flex-col items-center justify-center gap-1.5 border cursor-pointer ${
+                            isSelected
+                              ? "text-white scale-[1.02] ring-2 ring-white/40"
+                              : "bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700"
+                          }`}
+                        >
+                          <span
+                            className={`w-8 h-8 rounded-lg flex items-center justify-center overflow-hidden ${
+                              isSelected ? "bg-white/95 p-0.5 shadow-2xs" : "bg-white dark:bg-slate-900/70 p-0.5"
+                            }`}
+                          >
+                            <img
+                              src={visual.logoSrc}
+                              alt={pm.name}
+                              onError={(e) => {
+                                const target = e.currentTarget;
+                                if (target.src !== visual.fallbackLogoSrc) {
+                                  target.src = visual.fallbackLogoSrc;
+                                }
+                              }}
+                              className="w-full h-full object-contain rounded-md"
+                            />
+                          </span>
+                          <span className="truncate max-w-[120px] text-center">{pm.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* CINTA UNIFICADA: BALANCE DE ABONO */}
+              <div className="bg-slate-100 dark:bg-slate-900/90 rounded-2xl p-3.5 border border-slate-200 dark:border-slate-800">
+                <div className="grid grid-cols-3 divide-x divide-slate-200 dark:divide-slate-800 text-center">
+                  <div className="px-2">
+                    <span className="text-[11px] uppercase font-bold text-slate-500 dark:text-slate-400 block">
+                      Monto a Abonar
+                    </span>
+                    <span className="text-xl font-black text-slate-900 dark:text-white font-mono tabular-nums block mt-0.5">
+                      {formatCents(abonoAmountCents)}
+                    </span>
+                  </div>
+
+                  <div className="px-2">
+                    <span className="text-[11px] uppercase font-bold text-slate-500 dark:text-slate-400 block">
+                      {isCashPaymentMethod ? "Dinero Recibido" : "Cobro Exacto"}
+                    </span>
+                    <span
+                      className={`text-xl font-black font-mono tabular-nums block mt-0.5 ${
+                        abonoShortfallCents > 0
+                          ? "text-amber-600 dark:text-amber-400"
+                          : "text-emerald-600 dark:text-emerald-400"
+                      }`}
+                    >
+                      {formatCents(abonoReceivedCents)}
+                    </span>
+                  </div>
+
+                  <div className="px-2">
+                    <span className="text-[11px] uppercase font-bold text-slate-500 dark:text-slate-400 block">
+                      {isCashPaymentMethod ? "Cambio (Vuelto)" : "Nuevo Saldo"}
+                    </span>
+                    <span
+                      className={`text-xl font-black font-mono tabular-nums block mt-0.5 ${
+                        isCashPaymentMethod
+                          ? abonoChangeCents > 0
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-slate-400 dark:text-slate-500"
+                          : "text-amber-600 dark:text-amber-400"
+                      }`}
+                    >
+                      {isCashPaymentMethod
+                        ? formatCents(abonoChangeCents)
+                        : formatCents(
+                            Math.max(0, (paymentCustomer.currentBalanceCents || 0) - abonoAmountCents)
+                          )}
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              <div className="space-y-3">
+              {/* INPUTS DE IMPORTE A ABONAR Y BILLETE ENTREGADO */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                    Monto a Abonar ($ COP) <span className="text-rose-500">*</span>
+                    Importe a Abonar ($) <span className="text-rose-500">*</span>
                   </label>
                   <div className="relative">
                     <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 font-bold">$</span>
@@ -1451,9 +1771,15 @@ export function CustomerModal({
                       required
                       disabled={(paymentCustomer.currentBalanceCents || 0) <= 0}
                       value={paymentAmountStr}
-                      onChange={(e) => setPaymentAmountStr(e.target.value)}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setPaymentAmountStr(nextVal);
+                        if (!paymentReceivedDirty) {
+                          setPaymentReceivedStr(nextVal);
+                        }
+                      }}
                       placeholder="0"
-                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl pl-8 pr-4 py-2 text-base font-mono font-bold text-slate-900 dark:text-white focus:outline-none disabled:opacity-50"
+                      className="w-full bg-white dark:bg-slate-900 border-2 border-emerald-500/80 focus:border-emerald-500 rounded-xl pl-8 pr-4 py-2 text-lg font-mono font-black text-slate-900 dark:text-white focus:outline-none disabled:opacity-50"
                     />
                   </div>
                   {(paymentCustomer.currentBalanceCents || 0) <= 0 && (
@@ -1463,131 +1789,174 @@ export function CustomerModal({
                   )}
                 </div>
 
-                {/* BOTONES RÁPIDOS DE PAGO */}
-                <div className="flex flex-wrap gap-2">
-                  {paymentCustomer.currentBalanceCents > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setPaymentAmountStr((paymentCustomer.currentBalanceCents / 100).toString())}
-                      className="px-3 py-1 rounded-lg text-xs font-bold bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 hover:bg-emerald-200 cursor-pointer"
-                    >
-                      Pagar Total ({formatCents(paymentCustomer.currentBalanceCents)})
-                    </button>
-                  )}
-                  {paymentCustomer.currentBalanceCents > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setPaymentAmountStr((Math.round(paymentCustomer.currentBalanceCents / 2) / 100).toString())}
-                      className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 cursor-pointer"
-                    >
-                      50% ({formatCents(Math.round(paymentCustomer.currentBalanceCents / 2))})
-                    </button>
-                  )}
-                  {[20000, 50000, 100000].map((quickVal) => (
-                    <button
-                      key={quickVal}
-                      type="button"
-                      onClick={() => setPaymentAmountStr(quickVal.toString())}
-                      className="px-2.5 py-1 rounded-lg text-xs font-mono bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 cursor-pointer"
-                    >
-                      ${quickVal.toLocaleString("es-CO")}
-                    </button>
-                  ))}
-                </div>
-
-                {/* BOTONERA DINÁMICA DE MEDIOS DE RECAUDO (SINCRONIZADOS CON EL ERP) */}
-                <div className="space-y-1.5 pt-0.5">
-                  <div className="flex items-center justify-between">
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                      Medio de Recaudo (Sincronizado con ERP) <span className="text-rose-500">*</span>
-                    </label>
-                    <span className="text-[0.7rem] text-emerald-600 dark:text-emerald-400 font-semibold font-mono">
-                      {availableMethods.length > 0
-                        ? `${availableMethods.length} medios disponibles`
-                        : "Cargando..."}
-                    </span>
-                  </div>
-
-                  {availableMethods.length === 0 ? (
-                    <div className="p-3 bg-slate-100 dark:bg-slate-800 rounded-xl text-xs text-slate-500 text-center animate-pulse">
-                      Sincronizando medios de pago desde el ERP...
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {availableMethods.map((pm) => {
-                        const isSelected = selectedMethodId === pm.id;
-                        return (
-                          <button
-                            key={pm.id}
-                            type="button"
-                            onClick={() => setSelectedMethodId(pm.id)}
-                            className={`py-2 px-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 border text-left cursor-pointer ${
-                              isSelected
-                                ? "bg-emerald-600 text-white border-emerald-500 shadow-md shadow-emerald-700/20 scale-[1.01]"
-                                : "bg-slate-50 hover:bg-slate-100 dark:bg-slate-800/80 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
-                            }`}
-                          >
-                            <span className="text-base">{getMethodIcon(pm.type, pm.code)}</span>
-                            <span className="truncate">{pm.name}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      N° Comprobante / Referencia (Opcional)
-                    </label>
+                <div>
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    {isCashPaymentMethod ? "Billete Entregado ($)" : "Importe Exacto Recibido ($)"}
+                  </label>
+                  <div className="relative">
+                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 font-bold">$</span>
                     <input
-                      type="text"
-                      value={paymentRef}
-                      onChange={(e) => setPaymentRef(e.target.value)}
-                      placeholder="Ej: M12345 / Aprobación #4829"
-                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl py-2 px-3 text-xs text-slate-900 dark:text-white font-mono focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      Notas u Observaciones del Abono
-                    </label>
-                    <input
-                      type="text"
-                      value={paymentNotes}
-                      onChange={(e) => setPaymentNotes(e.target.value)}
-                      placeholder="Ej: Abono quincenal de factura anterior"
-                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl py-2 px-3 text-xs text-slate-900 dark:text-white focus:outline-none"
+                      ref={paymentReceivedInputRef}
+                      type="number"
+                      step="any"
+                      readOnly={!isCashPaymentMethod}
+                      disabled={(paymentCustomer.currentBalanceCents || 0) <= 0}
+                      value={
+                        isCashPaymentMethod
+                          ? paymentReceivedDirty
+                            ? paymentReceivedStr
+                            : paymentAmountStr
+                          : paymentAmountStr
+                      }
+                      onChange={(e) => {
+                        if (isCashPaymentMethod) {
+                          setPaymentReceivedDirty(true);
+                          setPaymentReceivedStr(e.target.value);
+                        }
+                      }}
+                      placeholder="0"
+                      className={`w-full border rounded-xl pl-8 pr-4 py-2 text-lg font-mono font-extrabold focus:outline-none ${
+                        isCashPaymentMethod
+                          ? "bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 focus:border-emerald-500 text-slate-900 dark:text-white"
+                          : "bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 cursor-not-allowed"
+                      }`}
                     />
                   </div>
                 </div>
               </div>
+
+              {/* CHIPS RÁPIDOS DE MONTO */}
+              <div className="flex flex-wrap gap-2">
+                {paymentCustomer.currentBalanceCents > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fullStr = (paymentCustomer.currentBalanceCents / 100).toString();
+                      setPaymentAmountStr(fullStr);
+                      if (!paymentReceivedDirty) setPaymentReceivedStr(fullStr);
+                    }}
+                    className="px-3 py-1 rounded-lg text-xs font-bold bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 hover:bg-emerald-200 cursor-pointer"
+                  >
+                    Pagar Total ({formatCents(paymentCustomer.currentBalanceCents)})
+                  </button>
+                )}
+                {paymentCustomer.currentBalanceCents > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const halfStr = (Math.round(paymentCustomer.currentBalanceCents / 2) / 100).toString();
+                      setPaymentAmountStr(halfStr);
+                      if (!paymentReceivedDirty) setPaymentReceivedStr(halfStr);
+                    }}
+                    className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 cursor-pointer"
+                  >
+                    50% ({formatCents(Math.round(paymentCustomer.currentBalanceCents / 2))})
+                  </button>
+                )}
+                {[20000, 50000, 100000]
+                  .filter((val) => val * 100 <= paymentCustomer.currentBalanceCents || isCashPaymentMethod)
+                  .map((quickVal) => (
+                    <button
+                      key={quickVal}
+                      type="button"
+                      onClick={() => {
+                        if (quickVal * 100 <= paymentCustomer.currentBalanceCents) {
+                          setPaymentAmountStr(quickVal.toString());
+                          if (!paymentReceivedDirty) setPaymentReceivedStr(quickVal.toString());
+                        } else if (isCashPaymentMethod) {
+                          setPaymentReceivedDirty(true);
+                          setPaymentReceivedStr(quickVal.toString());
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg text-xs font-mono font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 cursor-pointer"
+                    >
+                      {formatCents(quickVal * 100)}
+                    </button>
+                  ))}
+              </div>
+
+              {/* REFERENCIA Y NOTAS */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    N° Comprobante / Referencia (Opcional)
+                  </label>
+                  <input
+                    ref={paymentRefInputRef}
+                    type="text"
+                    value={paymentRef}
+                    onChange={(e) => setPaymentRef(e.target.value)}
+                    placeholder="Ej: M12345 / Aprobación #4829"
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl py-2 px-3 text-xs text-slate-900 dark:text-white font-mono focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Notas u Observaciones del Abono
+                  </label>
+                  <input
+                    ref={paymentNotesInputRef}
+                    type="text"
+                    value={paymentNotes}
+                    onChange={(e) => setPaymentNotes(e.target.value)}
+                    placeholder="Ej: Abono quincenal de cartera"
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl py-2 px-3 text-xs text-slate-900 dark:text-white focus:outline-none"
+                  />
+                </div>
+              </div>
             </div>
 
-            <div className="shrink-0 px-6 py-3.5 bg-slate-50 dark:bg-slate-950/80 border-t border-slate-200 dark:border-slate-800 flex gap-3">
+            {/* FOOTER DE ACCIONES HOMOLOGADO CON COBROMODAL */}
+            <div className="shrink-0 px-6 py-3.5 bg-slate-50 dark:bg-slate-950/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => {
                   clearPaymentReturnTimer();
-                  setMode("search");
+                  setError(null);
+                  setMode(detailCustomer ? "details" : "search");
                 }}
-                className="flex-1 py-2.5 px-4 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-xs transition-colors cursor-pointer"
+                className="py-2.5 px-4 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-xs transition-colors cursor-pointer"
               >
-                Volver a la lista (Esc)
+                [Esc] Volver
               </button>
-              <button
-                type="submit"
-                disabled={
-                  paymentSubmitting ||
-                  (paymentCustomer.currentBalanceCents || 0) <= 0 ||
-                  toCents(paymentAmountStr) <= 0
-                }
-                className="flex-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs uppercase tracking-wide transition-colors cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2 shadow-sm"
-              >
-                <span>{paymentSubmitting ? "Registrando Abono…" : "✓ Confirmar Abono (Enter)"}</span>
-              </button>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setAutoPrintAbono((prev) => !prev)}
+                  className={`py-2 px-3.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                    autoPrintAbono
+                      ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 shadow-xs"
+                      : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-700"
+                  }`}
+                  title="Activar o desactivar la impresión física del comprobante [Ctrl+P]"
+                >
+                  <span>🖨️</span>
+                  <span>
+                    Ticket: <strong className="font-mono uppercase">{autoPrintAbono ? "Sí" : "No"}</strong> [Ctrl+P]
+                  </span>
+                </button>
+
+                <button
+                  type="submit"
+                  disabled={
+                    paymentSubmitting ||
+                    (paymentCustomer.currentBalanceCents || 0) <= 0 ||
+                    abonoAmountCents <= 0 ||
+                    abonoShortfallCents > 0
+                  }
+                  className="py-2.5 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs uppercase tracking-wide transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none flex items-center justify-center gap-2 shadow-sm"
+                >
+                  <span>
+                    {paymentSubmitting
+                      ? "Registrando Abono…"
+                      : autoPrintAbono
+                        ? "✓ Confirmar e Imprimir (Enter)"
+                        : "✓ Confirmar Abono (Enter)"}
+                  </span>
+                </button>
+              </div>
             </div>
           </form>
         ) : (
@@ -1729,6 +2098,12 @@ export function CustomerModal({
           </form>
         )}
       </div>
+
+      {/* VENTANA DE CONFIRMACIÓN HEROICA DE ABONO (HOMOLOGADA CON VENTA) */}
+      <AbonoSuccessOverlay
+        data={abonoSuccessData}
+        onDismiss={() => setAbonoSuccessData(null)}
+      />
     </div>
   );
 }

@@ -15,6 +15,7 @@ import { ImageLightboxModal } from "../components/ImageLightboxModal";
 import { ReceiptModal } from "../components/ReceiptModal";
 import { RecentSalesModal } from "../components/RecentSalesModal";
 import { UserProfileSettingsModal } from "../components/UserProfileSettingsModal";
+import { CashMovementModal } from "../components/CashMovementModal";
 import { SaleSuccessOverlay, type SaleSuccessData } from "../components/SaleSuccessOverlay";
 import { toAssetUrl, resolveProductImageSrc, getDefaultProductImage } from "../lib/images";
 
@@ -406,6 +407,7 @@ export function SalesStationPage({
   const [saleSuccessData, setSaleSuccessData] = useState<SaleSuccessData | null>(null);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
   const [isUserProfileModalOpen, setIsUserProfileModalOpen] = useState(false);
+  const [isCashMovementModalOpen, setIsCashMovementModalOpen] = useState(false);
 
   const handleReprintLastSale = async () => {
     try {
@@ -541,6 +543,7 @@ export function SalesStationPage({
       !isRecentSalesOpen &&
       !isReceiptModalOpen &&
       !isUserProfileModalOpen &&
+      !isCashMovementModalOpen &&
       editingTicketId === null &&
       editingQtyLineId === null
     ) {
@@ -552,7 +555,7 @@ export function SalesStationPage({
         }
       }
     }
-  }, [isActive, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, editingTicketId, editingQtyLineId]);
+  }, [isActive, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, editingTicketId, editingQtyLineId]);
 
   useEffect(() => {
     if (isActive && editingTicketId === null && editingQtyLineId === null) {
@@ -1555,7 +1558,7 @@ export function SalesStationPage({
   // Manejador global de atajos de teclado estilo Eleventa
   useEffect(() => {
     if (!isActive) return;
-    if (isAnyModalOpen || isSearchOpen || isCobroOpen || isVariosOpen || isCustomerModalOpen || isRecentSalesOpen || isReceiptModalOpen || isUserProfileModalOpen || editingQtyLineId !== null) return;
+    if (isAnyModalOpen || isSearchOpen || isCobroOpen || isVariosOpen || isCustomerModalOpen || isRecentSalesOpen || isReceiptModalOpen || isUserProfileModalOpen || isCashMovementModalOpen || editingQtyLineId !== null) return;
     if (editingTicketId !== null) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1593,7 +1596,12 @@ export function SalesStationPage({
       } else if (e.key === "F6" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         onNavigateToReports?.();
-      } else if (e.key === "F7") {
+      } else if (e.key === "F7" && e.shiftKey) {
+        e.preventDefault();
+        if (activeShift && (hasPermission(cashier, "caja:movimientos") || hasPermission(cashier, "pos:operar"))) {
+          setIsCashMovementModalOpen(true);
+        }
+      } else if (e.key === "F7" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         onNavigateToSettings?.();
       } else if (e.key === "F8" && e.shiftKey) {
@@ -1706,12 +1714,12 @@ export function SalesStationPage({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isActive, isAnyModalOpen, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, editingTicketId, editingQtyLineId, cartLines, selectedLineIndex, onLockTerminal, onNavigateToSettings, onNavigateToReports, barcodeInput, tickets, activeTicketId]);
+  }, [isActive, isAnyModalOpen, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, editingTicketId, editingQtyLineId, cartLines, selectedLineIndex, onLockTerminal, onNavigateToSettings, onNavigateToReports, barcodeInput, tickets, activeTicketId, activeShift, cashier]);
 
   // Re-enfocar automáticamente el input si se hace clic en cualquier zona libre de la estación
   useEffect(() => {
     if (!isActive) return;
-    if (isAnyModalOpen || isSearchOpen || isCobroOpen || isVariosOpen || isCustomerModalOpen || isRecentSalesOpen || isReceiptModalOpen || isUserProfileModalOpen || editingTicketId !== null || editingQtyLineId !== null) return;
+    if (isAnyModalOpen || isSearchOpen || isCobroOpen || isVariosOpen || isCustomerModalOpen || isRecentSalesOpen || isReceiptModalOpen || isUserProfileModalOpen || isCashMovementModalOpen || editingTicketId !== null || editingQtyLineId !== null) return;
 
     const handleGlobalClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1727,7 +1735,7 @@ export function SalesStationPage({
     };
     window.addEventListener("click", handleGlobalClick);
     return () => window.removeEventListener("click", handleGlobalClick);
-  }, [isActive, isAnyModalOpen, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, editingTicketId, editingQtyLineId]);
+  }, [isActive, isAnyModalOpen, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, editingTicketId, editingQtyLineId]);
 
   // Temporizador de auto-bloqueo de terminal por inactividad
   useEffect(() => {
@@ -2071,6 +2079,19 @@ export function SalesStationPage({
 
         {/* Acciones de Cajón a la Derecha */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {(hasPermission(cashier, "caja:movimientos") || hasPermission(cashier, "pos:operar")) && (
+            <button
+              type="button"
+              disabled={!activeShift}
+              onClick={() => setIsCashMovementModalOpen(true)}
+              className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900 text-emerald-800 dark:text-emerald-300 text-xs font-bold transition-colors cursor-pointer shadow-2xs disabled:opacity-40"
+              title="Registrar Entradas y Salidas de Efectivo en Caja (Shift+F7)"
+            >
+              <span>💸</span>
+              <span className="hidden lg:inline">Mov. Caja</span>
+              <span className="text-[10px] bg-emerald-200/70 dark:bg-emerald-900 px-1 py-0.2 rounded font-mono">Shift+F7</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleManualOpenDrawer}
@@ -2961,6 +2982,7 @@ export function SalesStationPage({
         isOpen={isCobroOpen}
         totalCents={totalCents}
         initialCustomer={currentTicket?.customer || null}
+        currentUserId={cashier.id}
         onClose={handleCloseCobro}
         onConfirm={(payments, customerId, shouldPrint) => handleProcessSale(payments, customerId, shouldPrint)}
       />
@@ -3086,6 +3108,18 @@ export function SalesStationPage({
             "success"
           );
         }}
+      />
+
+      {/* Modal de Entradas y Salidas de Efectivo en Caja (Shift+F7) */}
+      <CashMovementModal
+        isOpen={isCashMovementModalOpen}
+        currentUserId={cashier.id}
+        currentCashierName={cashier.fullName || cashier.username}
+        onClose={() => {
+          setIsCashMovementModalOpen(false);
+          focusInput();
+        }}
+        onMovementRecorded={(msg) => showFeedback(msg, "success")}
       />
 
       {/* Modal de Configuración de Operador / Perfil / Preferencias de Estación (Alt+U) */}

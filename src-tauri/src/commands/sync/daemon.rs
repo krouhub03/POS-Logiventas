@@ -194,21 +194,23 @@ pub fn start_sync_daemon(app: tauri::AppHandle, db: Db) {
                 }
             }
 
-            // 4. Sincronización asíncrona de clientes (incremental cada 30s, full al arranque y cada 10 min, sin doble dispatch_outbox),
-            //    bodegas, proveedores e imágenes
+            // 4. Sincronización incremental continua de clientes cada 10s (para propagar abonos/saldos entre todas las cajas),
+            //    con full sync al arranque y cada 10 min
+            if !customers_synced_this_tick {
+                let force_full_customers =
+                    loop_count == 1 || loop_count >= last_full_customers_sync_loop + 60;
+                if sync_customers_internal_mode(&db, force_full_customers, false)
+                    .await
+                    .is_ok()
+                    && force_full_customers
+                {
+                    last_full_customers_sync_loop = loop_count;
+                }
+            }
+
+            // 4.5 Sincronización periódica (cada 30s) de bodegas, proveedores e imágenes
             if loop_count == 1 || loop_count % 3 == 0 {
                 let _ = sync_warehouses_internal(&db).await;
-                if !customers_synced_this_tick {
-                    let force_full_customers =
-                        loop_count == 1 || loop_count >= last_full_customers_sync_loop + 60;
-                    if sync_customers_internal_mode(&db, force_full_customers, false)
-                        .await
-                        .is_ok()
-                        && force_full_customers
-                    {
-                        last_full_customers_sync_loop = loop_count;
-                    }
-                }
                 let _ = crate::commands::orders::sync_suppliers_internal(&db).await;
                 let _ = crate::commands::images::upload_pending_images_internal(&app, &db).await;
                 let _ = crate::commands::images::download_pending_images_internal(&app, &db).await;

@@ -9,11 +9,12 @@ interface CobroModalProps {
   totalCents: number;
   isOpen: boolean;
   initialCustomer?: Customer | null;
+  currentUserId?: number;
   onClose: () => void;
   onConfirm: (payments: PaymentInput[], customerId?: number, shouldPrint?: boolean) => Promise<void>;
 }
 
-export function CobroModal({ totalCents, isOpen, initialCustomer, onClose, onConfirm }: CobroModalProps) {
+export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId, onClose, onConfirm }: CobroModalProps) {
   const [availableMethods, setAvailableMethods] = useState<PaymentMethod[]>([]);
   const [selectedMethodCode, setSelectedMethodCode] = useState<string>("cash");
   const [pagoInput, setPagoInput] = useState<string>("");
@@ -1162,6 +1163,7 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, onClose, onCon
       <CustomerModal
         isOpen={isCustomerModalOpen}
         currentCustomer={customer}
+        currentUserId={currentUserId}
         canDirectCharge={true}
         onClose={() => {
           setIsCustomerModalOpen(false);
@@ -1170,6 +1172,12 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, onClose, onCon
         onSelect={(selected) => {
           setCustomer(selected);
           setError(null);
+        }}
+        onCustomerUpdated={(updated) => {
+          if (customer?.id === updated.id) {
+            setCustomer(updated);
+            setError(null);
+          }
         }}
         onConfirmCharge={(selected) => {
           setCustomer(selected);
