@@ -6,7 +6,7 @@ import { resolvePaymentMethodVisual } from "../lib/paymentMethodVisuals";
 import { useTheme } from "../contexts/ThemeContext";
 import { useModals } from "../contexts/ModalContext";
 import { playScanSuccess, playStockWarning, playScanError } from "../lib/sound";
-import { hasPermission } from "../lib/permissions";
+import { hasPermission, isAdminUser } from "../lib/permissions";
 import { SearchProductModal } from "../components/SearchProductModal";
 import { CobroModal } from "../components/CobroModal";
 import { VariosModal } from "../components/VariosModal";
@@ -1609,7 +1609,12 @@ export function SalesStationPage({
         onNavigateToReports?.();
       } else if (e.key === "F7" && e.shiftKey) {
         e.preventDefault();
-        if (activeShift && (hasPermission(cashier, "caja:movimientos") || hasPermission(cashier, "pos:operar"))) {
+        if (
+          activeShift &&
+          (hasPermission(cashier, "caja:movimientos") ||
+            hasPermission(cashier, "caja:cuadre") ||
+            hasPermission(cashier, "pos:operar"))
+        ) {
           setIsCashMovementModalOpen(true);
         }
       } else if (e.key === "F7" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
@@ -1617,7 +1622,9 @@ export function SalesStationPage({
         onNavigateToSettings?.();
       } else if (e.key === "F8" && e.shiftKey) {
         e.preventDefault();
-        handleManualOpenDrawer();
+        if (isAdminUser(cashier)) {
+          handleManualOpenDrawer();
+        }
       } else if (e.key === "F8" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         onNavigateToOrders?.();
@@ -1995,17 +2002,19 @@ export function SalesStationPage({
           </div>
 
           {/* F3 Productos */}
-          <button
-            onClick={onNavigateToProducts}
-            className="group flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200/60 dark:border-transparent transition-all duration-200 cursor-pointer shadow-2xs"
-            title="Catálogo comercial de productos y servicios (F3)"
-          >
-            <span className="text-slate-400 font-mono text-[10px] group-hover:text-slate-600 dark:group-hover:text-slate-200">F3</span>
-            <PackageIcon />
-            <span className="overflow-hidden whitespace-nowrap transition-all duration-200 max-w-0 opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 text-xs">
-              Productos
-            </span>
-          </button>
+          {hasPermission(cashier, "inventario:ver") && (
+            <button
+              onClick={onNavigateToProducts}
+              className="group flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200/60 dark:border-transparent transition-all duration-200 cursor-pointer shadow-2xs"
+              title="Catálogo comercial de productos y servicios (F3)"
+            >
+              <span className="text-slate-400 font-mono text-[10px] group-hover:text-slate-600 dark:group-hover:text-slate-200">F3</span>
+              <PackageIcon />
+              <span className="overflow-hidden whitespace-nowrap transition-all duration-200 max-w-0 opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 text-xs">
+                Productos
+              </span>
+            </button>
+          )}
 
           {/* F4 Inventario */}
           {(hasPermission(cashier, "inventario:ajustar") || hasPermission(cashier, "inventario:ver")) && (
@@ -2071,7 +2080,6 @@ export function SalesStationPage({
 
           {/* F8 Pedidos a Proveedores y Proyección */}
           {(hasPermission(cashier, "compras:ver") ||
-            hasPermission(cashier, "inventario:ver") ||
             hasPermission(cashier, "inventario:ajustar")) && (
             <button
               type="button"
@@ -2090,7 +2098,9 @@ export function SalesStationPage({
 
         {/* Acciones de Cajón a la Derecha */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {(hasPermission(cashier, "caja:movimientos") || hasPermission(cashier, "pos:operar")) && (
+          {(hasPermission(cashier, "caja:movimientos") ||
+            hasPermission(cashier, "caja:cuadre") ||
+            hasPermission(cashier, "pos:operar")) && (
             <button
               type="button"
               disabled={!activeShift}
@@ -2103,16 +2113,18 @@ export function SalesStationPage({
               <span className="text-[10px] bg-emerald-200/70 dark:bg-emerald-900 px-1 py-0.2 rounded font-mono">Shift+F7</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={handleManualOpenDrawer}
-            className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900 text-amber-800 dark:text-amber-300 text-xs font-bold transition-colors cursor-pointer shadow-2xs"
-            title="Abrir cajón monedero manualmente vía pulso de la impresora (Shift+F8)"
-          >
-            <span>💵</span>
-            <span className="hidden lg:inline">Cajón</span>
-            <span className="text-[10px] bg-amber-200/70 dark:bg-amber-900 px-1 py-0.2 rounded font-mono">Shift+F8</span>
-          </button>
+          {isAdminUser(cashier) && (
+            <button
+              type="button"
+              onClick={handleManualOpenDrawer}
+              className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900 text-amber-800 dark:text-amber-300 text-xs font-bold transition-colors cursor-pointer shadow-2xs"
+              title="Abrir cajón monedero manualmente vía pulso de la impresora (Shift+F8)"
+            >
+              <span>💵</span>
+              <span className="hidden lg:inline">Cajón</span>
+              <span className="text-[10px] bg-amber-200/70 dark:bg-amber-900 px-1 py-0.2 rounded font-mono">Shift+F8</span>
+            </button>
+          )}
         </div>
       </nav>
 
@@ -3082,10 +3094,14 @@ export function SalesStationPage({
           setIsReceiptModalOpen(false);
           focusInput();
         }}
-        onRequestReturn={() => {
-          setIsReceiptModalOpen(false);
-          setIsRecentSalesOpen(true);
-        }}
+        onRequestReturn={
+          hasPermission(cashier, "pos:anular")
+            ? () => {
+                setIsReceiptModalOpen(false);
+                setIsRecentSalesOpen(true);
+              }
+            : undefined
+        }
         businessName={terminalStatus.empresaNombre || "METAHABI POS"}
         businessNit={terminalStatus.empresaNit || undefined}
         businessAddress={terminalStatus.empresaDireccion || undefined}
@@ -3099,6 +3115,7 @@ export function SalesStationPage({
       {/* Historial de Ventas, Buscador y Emisión de Devoluciones */}
       <RecentSalesModal
         isOpen={isRecentSalesOpen}
+        cashier={cashier}
         currentUserId={cashier.id}
         terminalCode={terminalStatus.cajaCodigo || "CAJA-01"}
         businessName={terminalStatus.empresaNombre || "METAHABI POS"}

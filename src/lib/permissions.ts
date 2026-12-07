@@ -77,42 +77,21 @@ export function hasPermission(user: CashierUser | null, permission: PosPermissio
     return true;
   }
 
-  // 2. Administradores de Empresa: Acceso garantizado a Configuración (F7) y funciones clave
-  if (isAdminUser(user)) {
-    if (
-      permission === "pos:configuracion" ||
-      permission === "pos:operar" ||
-      permission === "pos:vender" ||
-      permission === "inventario:ver" ||
-      permission === "inventario:ajustar" ||
-      permission === "inventario:costos" ||
-      permission === "clientes:ver" ||
-      permission === "caja:cuadre" ||
-      permission === "caja:movimientos" ||
-      permission === "reportes:ver" ||
-      permission === "pos:reportes" ||
-      permission === "catalogo:categorias:gestionar" ||
-      permission === "catalogo:etiquetas:gestionar" ||
-      permission === "catalogo:categorias" ||
-      permission === "catalogo:etiquetas"
-    ) {
-      return true;
-    }
-  }
-
-  // 3. Verificación estricta de permisos granulares
+  // 2. Verificación estricta de permisos granulares sincronizados desde el ERP
+  //    (respeta denegaciones explícitas configuradas por membresía incluso en ADMIN_EMPRESA)
   if (Array.isArray(user.permissions) && user.permissions.length > 0) {
     if (user.permissions.includes("*") || user.permissions.includes(permission)) {
       return true;
     }
-    // Si es administrador, permitir pos:configuracion
-    if (isAdminUser(user) && permission === "pos:configuracion") {
-      return true;
-    }
+    // Garantizar que un ADMIN_EMPRESA sin perfil restrictivo pueda acceder a configuración básica si tiene '*' o el permiso
     return false;
   }
 
-  // 3. Fallbacks estándar basados en roles para compatibilidad
+  // 3. Fallbacks estándar basados en roles cuando el usuario no tiene matriz explícita (modo offline/legacy)
+  if (isAdminUser(user)) {
+    return true;
+  }
+
   if (user.role === "manager") {
     // El manager no puede entrar a la configuración técnica del POS a menos que tenga el permiso explícito
     return permission !== "pos:configuracion";

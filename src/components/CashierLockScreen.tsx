@@ -71,6 +71,26 @@ export function CashierLockScreen({
   const [syncing, setSyncing] = useState(false);
   const [syncSuccessMsg, setSyncSuccessMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [clockStr, setClockStr] = useState(() =>
+    new Date().toLocaleTimeString("es-CO", {
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    })
+  );
+
+  useEffect(() => {
+    const tick = () =>
+      setClockStr(
+        new Date().toLocaleTimeString("es-CO", {
+          hour: "numeric",
+          minute: "2-digit",
+          hour12: true,
+        })
+      );
+    const id = setInterval(tick, 15000);
+    return () => clearInterval(id);
+  }, []);
 
   const cargarCajeros = useCallback(async () => {
     try {
@@ -78,7 +98,7 @@ export function CashierLockScreen({
       const list = await api.auth.listCashiers();
       setCashiers(list);
       const regular = list.filter(isCompanyCashier);
-      if (regular.length === 1) {
+      if (regular.length > 0) {
         setSelectedCashier((curr) => curr ?? regular[0]);
       }
 
@@ -88,7 +108,7 @@ export function CashierLockScreen({
         .then((freshList) => {
           setCashiers(freshList);
           const freshRegular = freshList.filter(isCompanyCashier);
-          if (freshRegular.length === 1) {
+          if (freshRegular.length > 0) {
             setSelectedCashier((curr) => curr ?? freshRegular[0]);
           }
         })
@@ -486,17 +506,25 @@ export function CashierLockScreen({
           </div>
         </div>
 
-        {/* Derecha: Botones de Acción de Sistema */}
-        <div className="flex items-center gap-2">
-          {/* Botón Sincronizar (solo icono 🔄 sin texto) */}
+        {/* Derecha: Reloj y Botones de Acción de Sistema */}
+        <div className="flex items-center gap-3">
+          <span
+            className={`text-sm font-bold tabular-nums tracking-tight ${
+              isDark ? "text-slate-200" : "text-slate-700"
+            }`}
+          >
+            {clockStr}
+          </span>
+
+          {/* Botón Sincronizar */}
           <button
             type="button"
             onClick={handleSyncUsers}
             disabled={syncing}
             className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-all active:scale-95 disabled:opacity-50 cursor-pointer ${
               isDark
-                ? "bg-slate-800/90 hover:bg-slate-700 text-slate-200 hover:text-white border-slate-700 hover:border-emerald-500/50 shadow-xs"
-                : "bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 border-slate-200 hover:border-emerald-500 shadow-xs"
+                ? "bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border-sky-500/30 shadow-xs"
+                : "bg-sky-50 hover:bg-sky-100 text-sky-600 border-sky-200 shadow-xs"
             }`}
             title={syncing ? "Sincronizando usuarios y catálogo con el ERP…" : "Sincronizar usuarios y catálogo con el ERP"}
             aria-label="Sincronizar con el ERP"
@@ -521,38 +549,12 @@ export function CashierLockScreen({
         </div>
       </header>
 
-      {/* ================= CONTENEDOR CENTRAL DE AUTENTICACIÓN ================= */}
-      <main className="w-full flex-1 flex items-center justify-center p-6 z-10 overflow-y-auto">
-        <div
-          className={`w-full max-w-4xl border rounded-3xl p-7 relative overflow-hidden transition-colors ${
-            isDark
-              ? "bg-slate-900/80 backdrop-blur-xl border-slate-800/80 shadow-2xl"
-              : "bg-white border-slate-200/90 shadow-xl shadow-slate-200/60"
-          }`}
-        >
-          {/* Línea de acento superior */}
-          <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500" />
-
-          {/* Encabezado del Card */}
-          <div className="text-center mb-6">
-            <div
-              className={`inline-flex items-center justify-center w-12 h-12 rounded-2xl border shadow-inner mb-2.5 ${
-                isDark ? "bg-slate-800/80 border-slate-700/80" : "bg-slate-50 border-slate-200"
-              }`}
-            >
-              <span className="text-2xl">🔒</span>
-            </div>
-            <h2 className={`text-2xl font-black tracking-tight ${isDark ? "text-white" : "text-slate-900"}`}>
-              Selecciona tu Usuario
-            </h2>
-            <p className={`text-xs mt-1 ${isDark ? "text-slate-400" : "text-slate-500"}`}>
-              Elige tu perfil de operador para ingresar al punto de venta y abrir sesión de turno
-            </p>
-          </div>
-
+      {/* ================= CONTENEDOR CENTRAL COMPACTO (SIN SCROLL, SIN CANDADO) ================= */}
+      <main className="w-full flex-1 flex items-center justify-center px-8 py-4 z-10 overflow-hidden">
+        <div className="w-full max-w-5xl">
           {syncSuccessMsg && (
             <div
-              className={`mb-5 p-3 rounded-xl border text-xs font-semibold text-center flex items-center justify-center gap-2 animate-in fade-in slide-in-from-top-1 ${
+              className={`mb-3.5 px-3.5 py-2 rounded-xl border text-xs font-semibold text-center flex items-center justify-center gap-2 animate-in fade-in slide-in-from-top-1 ${
                 isDark
                   ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
                   : "bg-emerald-50 border-emerald-200 text-emerald-800"
@@ -565,7 +567,7 @@ export function CashierLockScreen({
 
           {error && (
             <div
-              className={`mb-5 p-3 rounded-xl border text-xs font-semibold text-center flex items-center justify-center gap-2 ${
+              className={`mb-3.5 px-3.5 py-2 rounded-xl border text-xs font-semibold text-center flex items-center justify-center gap-2 ${
                 isDark
                   ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
                   : "bg-rose-50 border-rose-200 text-rose-700"
@@ -578,10 +580,10 @@ export function CashierLockScreen({
 
           {regularCashiers.length === 0 ? (
             <div
-              className={`p-8 text-center border border-dashed rounded-2xl my-4 ${
+              className={`max-w-lg mx-auto p-8 text-center border border-dashed rounded-2xl ${
                 isDark
-                  ? "border-slate-800 bg-slate-950/40 text-slate-400"
-                  : "border-slate-300 bg-slate-50/80 text-slate-600"
+                  ? "border-slate-800 bg-slate-900/60 text-slate-400"
+                  : "border-slate-300 bg-white/90 text-slate-600 shadow-sm"
               }`}
             >
               <div
@@ -608,20 +610,45 @@ export function CashierLockScreen({
                 <span className={syncing ? "animate-spin" : ""}>🔄</span>
                 <span>{syncing ? "Sincronizando…" : "Sincronizar Usuarios del ERP"}</span>
               </button>
+              <div className="mt-4 pt-3 border-t border-slate-200/70 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowSupportModal(true)}
+                  className={`text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    isDark
+                      ? "text-slate-400 hover:text-slate-200"
+                      : "text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  <span>🛠️</span>
+                  <span>Acceso de Soporte Técnico (PIN Maestro)</span>
+                </button>
+              </div>
             </div>
           ) : (
-            <div className="grid grid-cols-12 gap-7 items-start">
-              {/* Columna Izquierda: Operadores (7 columnas) */}
-              <div className="col-span-12 lg:col-span-7 space-y-4">
-                <div className="flex items-center justify-between">
+            <div className="grid grid-cols-12 gap-8 items-center">
+              {/* Columna Izquierda: Título + Operadores Frecuentes + Buscador (7 columnas) */}
+              <div className="col-span-12 lg:col-span-7 space-y-3.5">
+                <div className="flex items-end justify-between gap-4 pb-1">
+                  <div>
+                    <h2
+                      className={`text-2xl font-black tracking-tight leading-tight ${
+                        isDark ? "text-white" : "text-slate-900"
+                      }`}
+                    >
+                      Selecciona tu Usuario
+                    </h2>
+                    <p className={`text-xs mt-0.5 ${isDark ? "text-slate-400" : "text-slate-500"}`}>
+                      Elige tu perfil para ingresar a caja
+                    </p>
+                  </div>
                   <span
-                    className={`text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 ${
-                      isDark ? "text-slate-400" : "text-slate-600"
+                    className={`px-3 py-1 rounded-full text-[11px] font-semibold border shrink-0 ${
+                      isDark
+                        ? "bg-slate-800/80 text-slate-300 border-slate-700"
+                        : "bg-slate-200/70 text-slate-600 border-slate-200"
                     }`}
                   >
-                    <span>👥</span> Operadores Frecuentes
-                  </span>
-                  <span className={`text-[11px] font-medium ${isDark ? "text-slate-500" : "text-slate-400"}`}>
                     {regularCashiers.length} autorizados
                   </span>
                 </div>
@@ -636,43 +663,45 @@ export function CashierLockScreen({
                         key={c.id}
                         type="button"
                         onClick={() => handleSelectCashier(c)}
-                        className={`w-full text-left p-3 rounded-2xl border transition-all duration-150 flex items-center justify-between cursor-pointer group ${
+                        className={`w-full text-left px-4 py-3 rounded-2xl border transition-all duration-150 flex items-center justify-between cursor-pointer group ${
                           isSelected
                             ? isDark
-                              ? "bg-gradient-to-r from-emerald-950/60 to-slate-900/90 border-emerald-500 shadow-lg shadow-emerald-950/50"
-                              : "bg-emerald-50/90 border-emerald-500 ring-1 ring-emerald-500 shadow-md shadow-emerald-500/10"
+                              ? "bg-emerald-950/50 border-emerald-500 ring-1 ring-emerald-500/40 shadow-lg shadow-emerald-950/40"
+                              : "bg-emerald-50/75 border-emerald-500 ring-1 ring-emerald-500/20 shadow-md shadow-emerald-500/10"
                             : isDark
-                            ? "bg-slate-950/50 hover:bg-slate-800/60 border-slate-800 hover:border-slate-700"
-                            : "bg-slate-50 hover:bg-slate-100/90 border-slate-200 hover:border-slate-300"
+                            ? "bg-slate-900/70 hover:bg-slate-800/70 border-slate-800 hover:border-slate-700 shadow-xs"
+                            : "bg-white hover:bg-slate-50/90 border-slate-200/90 hover:border-slate-300 shadow-xs"
                         }`}
                       >
-                        <div className="flex items-center gap-3">
+                        <div className="flex items-center gap-3.5 min-w-0">
                           {/* Avatar */}
-                          <div className="relative">
-                            <div
-                              className="w-11 h-11 rounded-xl flex items-center justify-center font-bold text-sm font-mono border"
-                              style={{
-                                backgroundColor: rTheme.bg,
-                                borderColor: rTheme.border,
-                                color: rTheme.color,
-                              }}
-                            >
-                              {c.fullName.slice(0, 2).toUpperCase()}
-                            </div>
-                            {isSelected && (
-                              <div className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-emerald-600 text-white flex items-center justify-center text-[9px] font-black border border-white shadow-xs">
-                                ✓
-                              </div>
-                            )}
+                          <div
+                            className={`w-11 h-11 rounded-xl flex items-center justify-center font-extrabold text-sm tracking-wide shrink-0 transition-colors ${
+                              isSelected
+                                ? "bg-emerald-600 text-white shadow-sm shadow-emerald-600/30"
+                                : "border"
+                            }`}
+                            style={
+                              isSelected
+                                ? undefined
+                                : {
+                                    backgroundColor: rTheme.bg,
+                                    borderColor: rTheme.border,
+                                    color: rTheme.color,
+                                  }
+                            }
+                          >
+                            {c.fullName.slice(0, 2).toUpperCase()}
                           </div>
-                          <div>
-                            <div className="flex items-center gap-2">
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <span
-                                className={`font-bold text-sm transition-colors ${
+                                className={`font-bold text-sm truncate transition-colors ${
                                   isSelected
                                     ? isDark
-                                      ? "text-emerald-300"
-                                      : "text-emerald-900"
+                                      ? "text-emerald-200"
+                                      : "text-slate-900"
                                     : isDark
                                     ? "text-white group-hover:text-slate-100"
                                     : "text-slate-800 group-hover:text-slate-900"
@@ -681,7 +710,7 @@ export function CashierLockScreen({
                                 {c.fullName}
                               </span>
                               <span
-                                className="px-2 py-0.5 rounded text-[10px] font-bold border"
+                                className="px-2 py-0.5 rounded-md text-[10px] font-bold border shrink-0"
                                 style={{
                                   backgroundColor: rTheme.bg,
                                   borderColor: rTheme.border,
@@ -692,19 +721,24 @@ export function CashierLockScreen({
                               </span>
                             </div>
                             <p
-                              className={`text-[11px] font-mono mt-0.5 ${
+                              className={`text-xs truncate mt-0.5 ${
                                 isDark ? "text-slate-400" : "text-slate-500"
                               }`}
                             >
-                              @{c.username}
+                              {c.email || `@${c.username}`}
                             </p>
                           </div>
                         </div>
+
                         <span
-                          className={`text-[11px] font-mono font-bold px-2 py-1 rounded border ${
-                            isDark
+                          className={`text-[11px] font-mono font-bold px-2.5 py-1 rounded-lg border shrink-0 ${
+                            isSelected
+                              ? isDark
+                                ? "bg-emerald-900/50 text-emerald-300 border-emerald-700/60"
+                                : "bg-white/90 text-emerald-700 border-emerald-200"
+                              : isDark
                               ? "bg-slate-800/80 text-slate-400 border-slate-700/60"
-                              : "bg-white text-slate-500 border-slate-200"
+                              : "bg-slate-100 text-slate-500 border-slate-200"
                           }`}
                         >
                           #{idx + 1}
@@ -715,47 +749,48 @@ export function CashierLockScreen({
                 </div>
 
                 {/* Dropdown de lista completa */}
-                <div className="pt-2">
-                  <label
-                    className={`block text-xs font-bold mb-1.5 ${
-                      isDark ? "text-slate-400" : "text-slate-600"
-                    }`}
-                  >
-                    O buscar en lista completa de operadores:
-                  </label>
-                  <select
-                    value={selectedCashier?.id || ""}
-                    onChange={(e) => {
-                      const id = Number(e.target.value);
-                      const found = regularCashiers.find((c) => c.id === id);
-                      if (found) handleSelectCashier(found);
-                    }}
-                    className={`w-full rounded-xl px-3.5 py-2.5 text-xs font-semibold focus:outline-none focus:border-emerald-500 transition-colors border ${
-                      isDark
-                        ? "bg-slate-950/80 border-slate-700/80 text-slate-200"
-                        : "bg-white border-slate-200 text-slate-800 shadow-xs"
-                    }`}
-                  >
-                    <option value="">-- Haz clic para seleccionar cualquier operador ({regularCashiers.length}) --</option>
-                    {regularCashiers.map((c) => {
-                      const rTheme = getRoleTheme(c);
-                      return (
-                        <option key={c.id} value={c.id}>
-                          {c.fullName} (@{c.username}) — [{rTheme.label}]
-                        </option>
-                      );
-                    })}
-                  </select>
+                <div className="pt-1">
+                  <div className="relative">
+                    <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs">
+                      🔍
+                    </span>
+                    <select
+                      value={selectedCashier?.id || ""}
+                      onChange={(e) => {
+                        const id = Number(e.target.value);
+                        const found = regularCashiers.find((c) => c.id === id);
+                        if (found) handleSelectCashier(found);
+                      }}
+                      aria-label="Buscar en lista completa de operadores"
+                      className={`w-full rounded-xl pl-9 pr-4 py-2.5 text-xs font-medium focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 transition-colors border cursor-pointer ${
+                        isDark
+                          ? "bg-slate-900/80 border-slate-700/80 text-slate-200"
+                          : "bg-white border-slate-200/90 text-slate-700 shadow-xs"
+                      }`}
+                    >
+                      <option value="">
+                        Buscar en lista completa de operadores ({regularCashiers.length})...
+                      </option>
+                      {regularCashiers.map((c) => {
+                        const rTheme = getRoleTheme(c);
+                        return (
+                          <option key={c.id} value={c.id}>
+                            {c.fullName} ({c.email || `@${c.username}`}) — [{rTheme.label}]
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
                 </div>
 
                 {/* Acceso de Soporte */}
-                <div className="pt-2 flex justify-start">
+                <div className="pt-0.5 flex items-center justify-between">
                   <button
                     type="button"
                     onClick={() => setShowSupportModal(true)}
-                    className={`text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    className={`text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
                       isDark
-                        ? "text-slate-500 hover:text-slate-300"
+                        ? "text-slate-400 hover:text-slate-200"
                         : "text-slate-500 hover:text-slate-800"
                     }`}
                   >
@@ -765,156 +800,188 @@ export function CashierLockScreen({
                 </div>
               </div>
 
-              {/* Columna Derecha: PIN Pad (5 columnas) */}
+              {/* Columna Derecha: Tarjeta Elevada de PIN Pad (5 columnas) */}
               <div
-                className={`col-span-12 lg:col-span-5 border rounded-2xl p-5 flex flex-col justify-between ${
-                  isDark
-                    ? "bg-slate-950/60 border-slate-800/90"
-                    : "bg-slate-50/90 border-slate-200 shadow-xs"
+                className={`col-span-12 lg:col-span-5 lg:border-l lg:pl-8 flex justify-center ${
+                  isDark ? "lg:border-slate-800/80" : "lg:border-slate-200/90"
                 }`}
               >
-                {selectedCashier ? (
-                  <div>
-                    <div
-                      className={`flex items-center justify-between pb-3 border-b ${
-                        isDark ? "border-slate-800" : "border-slate-200"
-                      }`}
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className={`text-xs font-medium ${isDark ? "text-slate-400" : "text-slate-500"}`}>
-                          Ingresando:
-                        </span>
-                        <strong className={`text-xs font-bold ${isDark ? "text-emerald-400" : "text-emerald-700"}`}>
-                          {selectedCashier.fullName}
-                        </strong>
+                <div
+                  className={`w-full max-w-[320px] border rounded-2xl p-5 transition-colors ${
+                    isDark
+                      ? "bg-slate-900/90 border-slate-800 shadow-2xl shadow-black/40"
+                      : "bg-white border-slate-200/90 shadow-xl shadow-slate-300/50"
+                  }`}
+                >
+                  {selectedCashier ? (
+                    <div>
+                      {/* Encabezado del usuario seleccionado */}
+                      <div className="flex items-center gap-3 mb-4">
+                        <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-extrabold text-sm tracking-wide shrink-0 shadow-sm shadow-emerald-600/30">
+                          {selectedCashier.fullName.slice(0, 2).toUpperCase()}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`text-sm font-bold truncate ${
+                              isDark ? "text-white" : "text-slate-900"
+                            }`}
+                          >
+                            {selectedCashier.fullName}
+                          </div>
+                          <div
+                            className={`text-xs ${
+                              isDark ? "text-slate-400" : "text-slate-500"
+                            }`}
+                          >
+                            Ingresa tu PIN de 4 dígitos
+                          </div>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={handleBackToSelect}
-                        className={`text-[11px] underline cursor-pointer ${
-                          isDark ? "text-slate-400 hover:text-white" : "text-slate-500 hover:text-slate-800"
-                        }`}
-                      >
-                        Cambiar
-                      </button>
-                    </div>
 
-                    <div className="text-center mt-4">
-                      <span className={`text-xs ${isDark ? "text-slate-400" : "text-slate-600 font-medium"}`}>
-                        PIN de Seguridad (4 dígitos)
-                      </span>
-                      <div className="flex justify-center gap-3 my-3">
+                      {/* 4 Recuadros de PIN */}
+                      <div className="grid grid-cols-4 gap-2.5 mb-4">
                         {[0, 1, 2, 3].map((idx) => {
                           const isFilled = pin.length > idx;
+                          const isCurrent = pin.length === idx;
                           return (
                             <div
                               key={idx}
-                              className={`w-3.5 h-3.5 rounded-full border-2 transition-all duration-150 ${
+                              className={`h-12 rounded-xl border-2 flex items-center justify-center transition-all duration-150 ${
                                 isFilled
                                   ? isDark
-                                    ? "bg-emerald-400 border-emerald-300 shadow-[0_0_12px_#10b981] scale-110"
-                                    : "bg-emerald-600 border-emerald-500 shadow-md shadow-emerald-500/30 scale-110"
+                                    ? "bg-emerald-950/60 border-emerald-500"
+                                    : "bg-emerald-50/70 border-emerald-500"
+                                  : isCurrent
+                                  ? isDark
+                                    ? "bg-slate-800/80 border-emerald-500/60"
+                                    : "bg-white border-emerald-400/70"
                                   : isDark
-                                  ? "border-slate-700 bg-slate-800/60"
-                                  : "border-slate-300 bg-white"
+                                  ? "bg-slate-950/60 border-slate-700/80"
+                                  : "bg-white border-slate-200"
                               }`}
-                            />
+                            >
+                              {isFilled && (
+                                <span
+                                  className={`w-3 h-3 rounded-full transition-transform scale-100 ${
+                                    isDark
+                                      ? "bg-emerald-400 shadow-[0_0_10px_#10b981]"
+                                      : "bg-emerald-600"
+                                  }`}
+                                />
+                              )}
+                            </div>
                           );
                         })}
                       </div>
-                    </div>
 
-                    {/* Keypad */}
-                    <div className="grid grid-cols-3 gap-2 my-2">
-                      {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((digit) => (
+                      {/* Keypad numérico 3x4 */}
+                      <div className="grid grid-cols-3 gap-2">
+                        {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((digit) => (
+                          <button
+                            key={digit}
+                            type="button"
+                            onClick={() => handleKeyPress(digit)}
+                            className={`h-12 rounded-xl font-semibold text-lg border shadow-2xs transition-all cursor-pointer active:scale-95 ${
+                              isDark
+                                ? "bg-slate-800/80 hover:bg-slate-700 text-white border-slate-700/70"
+                                : "bg-slate-50/90 hover:bg-slate-100 text-slate-800 border-slate-200/90"
+                            }`}
+                          >
+                            {digit}
+                          </button>
+                        ))}
                         <button
-                          key={digit}
                           type="button"
-                          onClick={() => handleKeyPress(digit)}
-                          className={`h-11 rounded-xl font-bold text-base border shadow-xs transition-all cursor-pointer active:scale-95 ${
+                          onClick={handleBackspace}
+                          className={`h-12 rounded-xl font-bold text-base border transition-all cursor-pointer active:scale-95 ${
                             isDark
-                              ? "bg-slate-800/80 hover:bg-slate-700 text-white border-slate-700/60"
-                              : "bg-white hover:bg-slate-100 text-slate-800 border-slate-200"
+                              ? "bg-slate-800/50 hover:bg-slate-700/70 text-slate-300 hover:text-white border-slate-700/70"
+                              : "bg-slate-100/90 hover:bg-slate-200/80 text-slate-700 border-slate-200/90"
+                          }`}
+                          title="Borrar dígito"
+                        >
+                          ⌫
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleKeyPress("0")}
+                          className={`h-12 rounded-xl font-semibold text-lg border shadow-2xs transition-all cursor-pointer active:scale-95 ${
+                            isDark
+                              ? "bg-slate-800/80 hover:bg-slate-700 text-white border-slate-700/70"
+                              : "bg-slate-50/90 hover:bg-slate-100 text-slate-800 border-slate-200/90"
                           }`}
                         >
-                          {digit}
+                          0
                         </button>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={handleBackspace}
-                        className={`h-11 rounded-xl font-bold text-base border transition-all cursor-pointer active:scale-95 ${
-                          isDark
-                            ? "bg-slate-800/40 hover:bg-slate-700/60 text-slate-400 hover:text-white border-slate-700/60"
-                            : "bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-200"
-                        }`}
-                        title="Borrar dígito"
-                      >
-                        ⌫
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleKeyPress("0")}
-                        className={`h-11 rounded-xl font-bold text-base border shadow-xs transition-all cursor-pointer active:scale-95 ${
-                          isDark
-                            ? "bg-slate-800/80 hover:bg-slate-700 text-white border-slate-700/60"
-                            : "bg-white hover:bg-slate-100 text-slate-800 border-slate-200"
-                        }`}
-                      >
-                        0
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleClear}
-                        className={`h-11 rounded-xl font-bold text-xs border transition-all cursor-pointer active:scale-95 ${
-                          isDark
-                            ? "bg-slate-800/40 hover:bg-slate-700/60 text-slate-400 hover:text-rose-400 border-slate-700/60"
-                            : "bg-slate-100 hover:bg-slate-200 text-slate-500 hover:text-rose-600 border-slate-200"
-                        }`}
-                        title="Limpiar"
-                      >
-                        C
-                      </button>
-                    </div>
+                        <button
+                          type="button"
+                          disabled={loading || pin.length < 4}
+                          onClick={() => handlePinSubmit(pin)}
+                          className="h-12 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white font-bold text-sm shadow-md shadow-emerald-600/25 flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+                          title="Iniciar sesión (Enter)"
+                        >
+                          {loading ? "…" : "Entrar"}
+                        </button>
+                      </div>
 
-                    <button
-                      type="button"
-                      disabled={loading || pin.length < 4}
-                      onClick={() => handlePinSubmit(pin)}
-                      className="w-full mt-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-extrabold text-xs tracking-wider uppercase shadow-md shadow-emerald-600/30 flex items-center justify-center gap-2 transition-all active:scale-[0.98] cursor-pointer"
-                    >
-                      <span>{loading ? "Verificando..." : "🔓 Ingresar a Caja"}</span>
-                    </button>
-                    <p className={`text-[10px] text-center mt-2 font-mono ${isDark ? "text-slate-500" : "text-slate-400"}`}>
-                      Presiona Enter en el teclado físico
-                    </p>
-
-                    <div className="text-center mt-2.5">
-                      <button
-                        type="button"
-                        onClick={() => setShowForgotPinModal(true)}
-                        className={`text-[11px] transition-colors cursor-pointer font-medium inline-flex items-center gap-1.5 ${
-                          isDark
-                            ? "text-emerald-400/90 hover:text-emerald-300 hover:underline"
-                            : "text-emerald-700 hover:text-emerald-900 hover:underline"
+                      {/* Pie discreto del panel PIN */}
+                      <div className="flex items-center justify-between mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
+                        <button
+                          type="button"
+                          onClick={() => setShowForgotPinModal(true)}
+                          className={`text-[11px] transition-colors cursor-pointer font-medium inline-flex items-center gap-1 ${
+                            isDark
+                              ? "text-emerald-400/90 hover:text-emerald-300 hover:underline"
+                              : "text-emerald-700 hover:text-emerald-900 hover:underline"
+                          }`}
+                        >
+                          <span>¿Olvidaste tu PIN?</span>
+                        </button>
+                        {pin.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={handleClear}
+                            className={`text-[11px] font-medium cursor-pointer transition-colors ${
+                              isDark
+                                ? "text-slate-400 hover:text-rose-400"
+                                : "text-slate-400 hover:text-rose-600"
+                            }`}
+                          >
+                            Limpiar
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleBackToSelect}
+                            className={`text-[11px] font-medium cursor-pointer transition-colors ${
+                              isDark
+                                ? "text-slate-500 hover:text-slate-300"
+                                : "text-slate-400 hover:text-slate-700"
+                            }`}
+                          >
+                            Deseleccionar
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="py-12 flex flex-col items-center justify-center text-center px-4">
+                      <div
+                        className={`w-12 h-12 rounded-2xl flex items-center justify-center text-2xl mb-3 ${
+                          isDark ? "bg-slate-800 text-emerald-400" : "bg-emerald-50 text-emerald-600"
                         }`}
                       >
-                        <span>🔑</span>
-                        <span>¿Olvidaste tu PIN?</span>
-                      </button>
+                        👈
+                      </div>
+                      <p className={`text-sm font-bold ${isDark ? "text-slate-200" : "text-slate-800"}`}>
+                        Selecciona tu usuario
+                      </p>
+                      <p className={`text-xs mt-1 ${isDark ? "text-slate-400" : "text-slate-500"}`}>
+                        Elige tu perfil a la izquierda para ingresar tu PIN de 4 dígitos.
+                      </p>
                     </div>
-                  </div>
-                ) : (
-                  <div className="h-full flex flex-col items-center justify-center text-center p-6">
-                    <span className="text-3xl mb-2">👈</span>
-                    <p className={`text-xs font-semibold ${isDark ? "text-slate-400" : "text-slate-700"}`}>
-                      Selecciona tu usuario
-                    </p>
-                    <p className={`text-[11px] mt-1 ${isDark ? "text-slate-500" : "text-slate-400"}`}>
-                      Elige tu perfil a la izquierda para activar el teclado numérico de ingreso.
-                    </p>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             </div>
           )}

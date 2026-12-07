@@ -50,11 +50,14 @@ import { toAssetUrl, resolveProductImageSrc, getDefaultProductImage } from "../l
 import { ImageLightboxModal } from "../components/ImageLightboxModal";
 import { ProductImportExportModal } from "../components/products/ProductImportExportModal";
 import { TaxonomyManagementModal } from "../components/products/TaxonomyManagementModal";
+import { hasPermission } from "../lib/permissions";
 import { playScanSuccess } from "../lib/sound";
 
 export { toAssetUrl };
 
 export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }: ProductsPageProps) {
+  const canViewCosts = hasPermission(cashier ?? null, "inventario:costos");
+  const canAdjustInventory = hasPermission(cashier ?? null, "inventario:ajustar");
   const [activeTab, setActiveTab] = useState<"catalog" | "inventory" | "kardex">(initialTab);
   const [search, setSearch] = useState("");
   const [selectedProductId, setSelectedProductId] = useState<number | null>(null);
@@ -1552,7 +1555,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           return;
         }
       } else if (noModalOpen && e.key === "Enter" && rowNavActiveRef.current) {
-        if (activeTab === "catalog" && selectedProductId !== null) {
+        if (activeTab === "catalog" && selectedProductId !== null && canAdjustInventory) {
           const found = paginatedCatalogProducts.find((p) => p.id === selectedProductId);
           if (found) {
             e.preventDefault();
@@ -1560,7 +1563,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
             return;
           }
         }
-        if (activeTab === "inventory" && selectedProductId !== null) {
+        if (activeTab === "inventory" && selectedProductId !== null && canAdjustInventory) {
           const found = paginatedInventoryProducts.find((p) => p.id === selectedProductId);
           if (found) {
             e.preventDefault();
@@ -1571,7 +1574,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       } else if (e.key === "F1" && onBackToSales) {
         e.preventDefault();
         onBackToSales();
-      } else if (e.key === "F8" || (e.altKey && e.key.toLowerCase() === "n")) {
+      } else if ((e.key === "F8" || (e.altKey && e.key.toLowerCase() === "n")) && canAdjustInventory) {
         e.preventDefault();
         handleOpenCreateModal(false);
       } else if (
@@ -1700,15 +1703,17 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => handleOpenCreateModal(false)}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-sm transition-all cursor-pointer whitespace-nowrap active:scale-95"
-            title="Registrar nuevo producto o servicio (F8)"
-          >
-            <span>+ Nuevo</span>
-            <kbd className="bg-emerald-700/70 text-emerald-100 px-1.5 py-0.2 rounded text-[10px] font-mono">F8</kbd>
-          </button>
+          {canAdjustInventory && (
+            <button
+              type="button"
+              onClick={() => handleOpenCreateModal(false)}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-sm transition-all cursor-pointer whitespace-nowrap active:scale-95"
+              title="Registrar nuevo producto o servicio (F8)"
+            >
+              <span>+ Nuevo</span>
+              <kbd className="bg-emerald-700/70 text-emerald-100 px-1.5 py-0.2 rounded text-[10px] font-mono">F8</kbd>
+            </button>
+          )}
 
           {/* Menú de Opciones (Excel, Sincronización) */}
           <div className="relative" ref={moreMenuRef}>
@@ -1723,18 +1728,20 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
 
             {isMoreMenuOpen && (
               <div className="absolute right-0 mt-1.5 w-56 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl py-1 z-50 text-xs font-semibold animate-in fade-in zoom-in-95 duration-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsMoreMenuOpen(false);
-                    setExcelModalTab("import");
-                    setIsExcelModalOpen(true);
-                  }}
-                  className="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200 cursor-pointer"
-                >
-                  <span>📗</span>
-                  <span>Excel (Importar / Exportar)</span>
-                </button>
+                {canAdjustInventory && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMoreMenuOpen(false);
+                      setExcelModalTab("import");
+                      setIsExcelModalOpen(true);
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    <span>📗</span>
+                    <span>Excel (Importar / Exportar)</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -2232,18 +2239,20 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       </span>
                     </div>
                   </th>
-                  <th
-                    onClick={() => handleCatalogSort("cost")}
-                    className="py-3 px-4 text-right w-28 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
-                    title="Clic para ordenar por Costo"
-                  >
-                    <div className="flex items-center justify-end gap-1.5">
-                      <span>Costo</span>
-                      <span className={`text-[10px] ${catalogSortField === "cost" ? "text-indigo-600 dark:text-indigo-400 font-black" : "text-slate-400 opacity-50"}`}>
-                        {catalogSortField === "cost" ? (catalogSortOrder === "asc" ? "▲" : "▼") : "↕"}
-                      </span>
-                    </div>
-                  </th>
+                  {canViewCosts && (
+                    <th
+                      onClick={() => handleCatalogSort("cost")}
+                      className="py-3 px-4 text-right w-28 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
+                      title="Clic para ordenar por Costo"
+                    >
+                      <div className="flex items-center justify-end gap-1.5">
+                        <span>Costo</span>
+                        <span className={`text-[10px] ${catalogSortField === "cost" ? "text-indigo-600 dark:text-indigo-400 font-black" : "text-slate-400 opacity-50"}`}>
+                          {catalogSortField === "cost" ? (catalogSortOrder === "asc" ? "▲" : "▼") : "↕"}
+                        </span>
+                      </div>
+                    </th>
+                  )}
                   <th
                     onClick={() => handleCatalogSort("price")}
                     className="py-3 px-4 text-right w-28 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
@@ -2256,34 +2265,40 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       </span>
                     </div>
                   </th>
-                  <th
-                    onClick={() => handleCatalogSort("margin")}
-                    className="py-3 px-4 text-right w-28 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
-                    title="Clic para ordenar por Margen Bruto"
-                  >
-                    <div className="flex items-center justify-end gap-1.5">
-                      <span>Margen Bruto</span>
-                      <span className={`text-[10px] ${catalogSortField === "margin" ? "text-indigo-600 dark:text-indigo-400 font-black" : "text-slate-400 opacity-50"}`}>
-                        {catalogSortField === "margin" ? (catalogSortOrder === "asc" ? "▲" : "▼") : "↕"}
-                      </span>
-                    </div>
-                  </th>
-                  <th className="py-3 px-4 text-center w-28 select-none">Acciones</th>
+                  {canViewCosts && (
+                    <th
+                      onClick={() => handleCatalogSort("margin")}
+                      className="py-3 px-4 text-right w-28 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
+                      title="Clic para ordenar por Margen Bruto"
+                    >
+                      <div className="flex items-center justify-end gap-1.5">
+                        <span>Margen Bruto</span>
+                        <span className={`text-[10px] ${catalogSortField === "margin" ? "text-indigo-600 dark:text-indigo-400 font-black" : "text-slate-400 opacity-50"}`}>
+                          {catalogSortField === "margin" ? (catalogSortOrder === "asc" ? "▲" : "▼") : "↕"}
+                        </span>
+                      </div>
+                    </th>
+                  )}
+                  {canAdjustInventory && (
+                    <th className="py-3 px-4 text-center w-28 select-none">Acciones</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
                 {catalogProducts.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-12 text-center text-slate-400 dark:text-slate-500">
+                    <td colSpan={6 + (canViewCosts ? 2 : 0) + (canAdjustInventory ? 1 : 0)} className="py-12 text-center text-slate-400 dark:text-slate-500">
                       <div className="text-3xl mb-2">🔍</div>
                       <p className="font-semibold">No se encontraron productos ni servicios en el catálogo.</p>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenCreateModal(false)}
-                        className="mt-3 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
-                      >
-                        Crear Primer Ítem
-                      </button>
+                      {canAdjustInventory && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenCreateModal(false)}
+                          className="mt-3 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
+                        >
+                          Crear Primer Ítem
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ) : (
@@ -2423,9 +2438,11 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         </td>
 
                         {/* COSTO */}
-                        <td className="py-3 px-4 text-right text-slate-500 dark:text-slate-400 font-mono">
-                          {formatCents(p.costCents)}
-                        </td>
+                        {canViewCosts && (
+                          <td className="py-3 px-4 text-right text-slate-500 dark:text-slate-400 font-mono">
+                            {formatCents(p.costCents)}
+                          </td>
+                        )}
 
                         {/* PRECIO VENTA */}
                         <td className="py-3 px-4 text-right">
@@ -2455,49 +2472,53 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         </td>
 
                         {/* MARGEN BRUTO */}
-                        <td className="py-3 px-4 text-right">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded-md font-mono font-bold text-[11px] ${
-                              marginPct >= 25
-                                ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50"
-                                : marginPct >= 10
-                                ? "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50"
-                                : "bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/50"
-                            }`}
-                          >
-                            {marginPct >= 0 ? `+${marginPct.toFixed(1)}%` : `${marginPct.toFixed(1)}%`}
-                          </span>
-                        </td>
+                        {canViewCosts && (
+                          <td className="py-3 px-4 text-right">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded-md font-mono font-bold text-[11px] ${
+                                marginPct >= 25
+                                  ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50"
+                                  : marginPct >= 10
+                                  ? "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50"
+                                  : "bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/50"
+                              }`}
+                            >
+                              {marginPct >= 0 ? `+${marginPct.toFixed(1)}%` : `${marginPct.toFixed(1)}%`}
+                            </span>
+                          </td>
+                        )}
 
                         {/* ACCIONES */}
-                        <td className="py-3 px-4 text-center">
-                          <div className="flex items-center justify-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedProductId(p.id);
-                                handleOpenEditModal(p);
-                              }}
-                              className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-[11px] transition-colors"
-                              title="Modificar ficha de producto o servicio"
-                            >
-                              ✏️ Editar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedProductId(p.id);
-                                handleDeleteProduct(p);
-                              }}
-                              className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/40 text-rose-600 dark:text-rose-300 font-bold text-[11px] transition-colors cursor-pointer"
-                              title="Desactivar/Eliminar del catálogo"
-                            >
-                              🗑️
-                            </button>
-                          </div>
-                        </td>
+                        {canAdjustInventory && (
+                          <td className="py-3 px-4 text-center">
+                            <div className="flex items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedProductId(p.id);
+                                  handleOpenEditModal(p);
+                                }}
+                                className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-[11px] transition-colors"
+                                title="Modificar ficha de producto o servicio"
+                              >
+                                ✏️ Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedProductId(p.id);
+                                  handleDeleteProduct(p);
+                                }}
+                                className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/40 text-rose-600 dark:text-rose-300 font-bold text-[11px] transition-colors cursor-pointer"
+                                title="Desactivar/Eliminar del catálogo"
+                              >
+                                🗑️
+                              </button>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     );
                   })
@@ -2596,19 +2617,21 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
               </div>
 
               {/* 2. Inversión en Costo */}
-              <div className="bg-white dark:bg-slate-900 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-lg">
-                  💰
-                </div>
-                <div>
-                  <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                    Inversión Almacén (Costo)
+              {canViewCosts && (
+                <div className="bg-white dark:bg-slate-900 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-lg">
+                    💰
                   </div>
-                  <div className="text-base font-black text-slate-900 dark:text-white">
-                    {formatCents(inventoryKpis.totalCostValuation)}
+                  <div>
+                    <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                      Inversión Almacén (Costo)
+                    </div>
+                    <div className="text-base font-black text-slate-900 dark:text-white">
+                      {formatCents(inventoryKpis.totalCostValuation)}
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
 
               {/* 3. Venta Proyectada */}
               <div className="bg-white dark:bg-slate-900 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs flex items-center gap-3">
@@ -2706,37 +2729,41 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         </span>
                       </div>
                     </th>
-                    <th
-                      onClick={() => handleInventorySort("cost")}
-                      className="py-3 px-4 text-right w-28 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
-                      title="Clic para ordenar por Costo Unitario"
-                    >
-                      <div className="flex items-center justify-end gap-1.5">
-                        <span>Costo Unit.</span>
-                        <span className={`text-[10px] ${inventorySortField === "cost" ? "text-indigo-600 dark:text-indigo-400 font-black" : "text-slate-400 opacity-50"}`}>
-                          {inventorySortField === "cost" ? (inventorySortOrder === "asc" ? "▲" : "▼") : "↕"}
-                        </span>
-                      </div>
-                    </th>
-                    <th
-                      onClick={() => handleInventorySort("valuation")}
-                      className="py-3 px-4 text-right w-36 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
-                      title="Clic para ordenar por Valor Total en Bodega"
-                    >
-                      <div className="flex items-center justify-end gap-1.5">
-                        <span>Valor en Bodega</span>
-                        <span className={`text-[10px] ${inventorySortField === "valuation" ? "text-indigo-600 dark:text-indigo-400 font-black" : "text-slate-400 opacity-50"}`}>
-                          {inventorySortField === "valuation" ? (inventorySortOrder === "asc" ? "▲" : "▼") : "↕"}
-                        </span>
-                      </div>
-                    </th>
+                    {canViewCosts && (
+                      <>
+                        <th
+                          onClick={() => handleInventorySort("cost")}
+                          className="py-3 px-4 text-right w-28 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
+                          title="Clic para ordenar por Costo Unitario"
+                        >
+                          <div className="flex items-center justify-end gap-1.5">
+                            <span>Costo Unit.</span>
+                            <span className={`text-[10px] ${inventorySortField === "cost" ? "text-indigo-600 dark:text-indigo-400 font-black" : "text-slate-400 opacity-50"}`}>
+                              {inventorySortField === "cost" ? (inventorySortOrder === "asc" ? "▲" : "▼") : "↕"}
+                            </span>
+                          </div>
+                        </th>
+                        <th
+                          onClick={() => handleInventorySort("valuation")}
+                          className="py-3 px-4 text-right w-36 cursor-pointer select-none hover:bg-slate-200/60 dark:hover:bg-slate-900 transition-colors"
+                          title="Clic para ordenar por Valor Total en Bodega"
+                        >
+                          <div className="flex items-center justify-end gap-1.5">
+                            <span>Valor en Bodega</span>
+                            <span className={`text-[10px] ${inventorySortField === "valuation" ? "text-indigo-600 dark:text-indigo-400 font-black" : "text-slate-400 opacity-50"}`}>
+                              {inventorySortField === "valuation" ? (inventorySortOrder === "asc" ? "▲" : "▼") : "↕"}
+                            </span>
+                          </div>
+                        </th>
+                      </>
+                    )}
                     <th className="py-3 px-4 text-center w-48 select-none">Acciones de Almacén</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
                   {inventoryFilteredProducts.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-12 text-center text-slate-400 dark:text-slate-500">
+                      <td colSpan={canViewCosts ? 8 : 6} className="py-12 text-center text-slate-400 dark:text-slate-500">
                         <div className="text-3xl mb-2">📦</div>
                         <p className="font-semibold">No hay artículos físicos en esta vista de inventario.</p>
                       </td>
@@ -2822,30 +2849,34 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             {p.minStock} {p.unit}
                           </td>
 
-                          {/* COSTO UNITARIO */}
-                          <td className="py-3 px-4 text-right text-slate-500 dark:text-slate-400 font-mono">
-                            {formatCents(p.costCents)}
-                          </td>
-
-                          {/* VALOR EN BODEGA */}
-                          <td className="py-3 px-4 text-right font-black text-slate-900 dark:text-white font-mono">
-                            {formatCents(lineValuationCents)}
-                          </td>
+                          {/* COSTO UNITARIO Y VALOR EN BODEGA */}
+                          {canViewCosts && (
+                            <>
+                              <td className="py-3 px-4 text-right text-slate-500 dark:text-slate-400 font-mono">
+                                {formatCents(p.costCents)}
+                              </td>
+                              <td className="py-3 px-4 text-right font-black text-slate-900 dark:text-white font-mono">
+                                {formatCents(lineValuationCents)}
+                              </td>
+                            </>
+                          )}
 
                           {/* ACCIONES DE ALMACÉN */}
                           <td className="py-3 px-4 text-center">
                             <div className="flex items-center justify-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenAdjustModal(p, "add")}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 active:scale-95 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 border border-emerald-300 dark:border-emerald-700/70 text-emerald-700 dark:text-emerald-300 font-semibold text-xs transition-all shadow-xs hover:shadow-sm cursor-pointer"
-                                title="Entrada rápida de mercancía (+)"
-                              >
-                                <svg className="w-3.5 h-3.5 stroke-[2.5]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-                                </svg>
-                                <span>Entrada</span>
-                              </button>
+                              {canAdjustInventory && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenAdjustModal(p, "add")}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 active:scale-95 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 border border-emerald-300 dark:border-emerald-700/70 text-emerald-700 dark:text-emerald-300 font-semibold text-xs transition-all shadow-xs hover:shadow-sm cursor-pointer"
+                                  title="Entrada rápida de mercancía (+)"
+                                >
+                                  <svg className="w-3.5 h-3.5 stroke-[2.5]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+                                  </svg>
+                                  <span>Entrada</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleViewProductKardex(p)}
@@ -3341,7 +3372,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             <span className="font-semibold text-slate-800 dark:text-slate-200">
                               {m.reference || "Sin referencia"}
                             </span>
-                            {m.unitCostCents !== undefined && m.unitCostCents !== null && m.unitCostCents > 0 && (
+                            {canViewCosts && m.unitCostCents !== undefined && m.unitCostCents !== null && m.unitCostCents > 0 && (
                               <span className="block text-[10px] text-slate-400 font-mono">
                                 Costo Unit: {formatCents(m.unitCostCents)}
                               </span>

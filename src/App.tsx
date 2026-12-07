@@ -9,6 +9,7 @@ import { PairingScreen } from "./components/PairingScreen";
 import { CashierLockScreen } from "./components/CashierLockScreen";
 import { OpenShiftModal } from "./components/OpenShiftModal";
 import { CloseShiftModal } from "./components/CloseShiftModal";
+import { ShiftStartOverlay, type ShiftStartOverlayData } from "./components/ShiftStartOverlay";
 import { UpdateNotificationBanner } from "./components/UpdateNotificationBanner";
 import { LicenseBanner } from "./components/LicenseBanner";
 import { useModals } from "./contexts/ModalContext";
@@ -29,6 +30,7 @@ function App() {
     }
   });
   const [activeShift, setActiveShift] = useState<CashShift | null>(null);
+  const [shiftStartOverlay, setShiftStartOverlay] = useState<ShiftStartOverlayData | null>(null);
   const [loadingShift, setLoadingShift] = useState(false);
   const [showCloseShiftModal, setShowCloseShiftModal] = useState(false);
   const [exitActionPending, setExitActionPending] = useState(false);
@@ -189,12 +191,11 @@ function App() {
   const handleNavigateToOrders = useCallback(() => {
     if (
       !hasPermission(activeCashier, "compras:ver") &&
-      !hasPermission(activeCashier, "inventario:ver") &&
       !hasPermission(activeCashier, "inventario:ajustar")
     ) {
       alert({
         title: "Acceso Denegado",
-        message: "Tu perfil de usuario en el ERP no cuenta con permisos para acceder al módulo de Pedidos a Proveedores ('compras:ver' o 'inventario:ver').",
+        message: "Tu perfil de usuario en el ERP no cuenta con permisos para acceder al módulo de Pedidos a Proveedores ('compras:ver' o 'inventario:ajustar').",
         variant: "warning",
       });
       return;
@@ -333,7 +334,15 @@ function App() {
       <>
         <OpenShiftModal
           cashier={activeCashier}
-          onShiftOpened={(shift) => setActiveShift(shift)}
+          onShiftOpened={(shift) => {
+            setActiveShift(shift);
+            setShiftStartOverlay({
+              shift,
+              cashier: activeCashier,
+              terminalCode: terminalStatus.cajaCodigo || "CAJA-01",
+              businessName: terminalStatus.empresaNombre || "Metahabi POS",
+            });
+          }}
           onCancel={() => handleSetCashier(null)}
         />
         <UpdateNotificationBanner />
@@ -454,6 +463,12 @@ function App() {
           }}
         />
       )}
+
+      {/* ANIMACIÓN DE INICIO DE TURNO */}
+      <ShiftStartOverlay
+        data={shiftStartOverlay}
+        onDismiss={() => setShiftStartOverlay(null)}
+      />
 
       {/* BANNER FLOTANTE DE ACTUALIZACIÓN AUTOMÁTICA */}
       <UpdateNotificationBanner />

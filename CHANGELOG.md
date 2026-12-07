@@ -5,6 +5,24 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.2] - 2026-12-07
+### Agregado
+- **Pantalla Completa de Transición al Iniciar Turno (`ShiftStartOverlay.tsx`)**: nueva animación de bienvenida a pantalla completa con el emblema de Metahabi POS en anillo orbital, folio de turno, base inicial, barra de progreso secuencial y cierre instantáneo con tecla o clic.
+
+### Cambiado
+- **Nuevo Diseño Compacto de Pantalla de Operadores (`CashierLockScreen.tsx`)**: interfaz renovada en 2 columnas sin scroll vertical ni icono de candado, con reloj en vivo en el encabezado, tarjetas con selección activa en esmeralda y teclado numérico de PIN integrado con botón `Entrar`.
+- **Apertura de Caja y Turno Adaptada al Tema (`OpenShiftModal.tsx`)**: adaptación completa a modo claro y modo oscuro acorde a la identidad visual de Metahabi POS.
+
+### Seguridad
+- **Endurecimiento de Permisos RBAC por Perfil (`permissions.ts`, `SalesStationPage.tsx`, `ProductsPage.tsx`, `RecentSalesModal.tsx`)**:
+  - Apertura manual de cajón (`Shift+F8`) restringida exclusivamente al perfil de Administrador.
+  - Movimientos de caja (`Shift+F7`) habilitados para Cajero POS, Supervisor y Administrador con turno abierto.
+  - Devoluciones en Historial (F5) protegidas con el permiso `pos:anular` (reimpresión y consulta disponibles para todos).
+  - Pedidos a Proveedores (F8) restringido a `compras:ver` o `inventario:ajustar`.
+  - Catálogo (F3) e Inventario (F4) ocultan costos, márgenes y botones de edición/ajuste cuando el perfil no cuenta con `inventario:costos` o `inventario:ajustar`.
+
+---
+
 ## [0.4.1] - 2026-12-06
 ### Agregado
 - **Apertura de Cajón Configurable por Medio de Pago (`0048_payment_methods_open_drawer.sql` / `SettingsPage.tsx`)**: ahora cada terminal puede activar o desactivar individualmente si un medio de pago dispara el cajón monedero (**`💵 Abre cajón`** / **`🔒 No abre cajón`**) desde **Configuración (F7) → Medios de Pago**. Por defecto solo los medios de tipo efectivo abren el cajón; Nequi, Daviplata, Datáfono y Crédito Directo permanecen desactivados y la configuración local se conserva al sincronizar con el ERP.

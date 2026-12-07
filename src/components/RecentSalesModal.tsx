@@ -1,12 +1,14 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { formatCents } from "../lib/money";
 import { api } from "../services/api";
-import type { SaleReceipt, SaleReturnDto, SaleSummaryItem } from "../types";
+import { hasPermission } from "../lib/permissions";
+import type { CashierUser, SaleReceipt, SaleReturnDto, SaleSummaryItem } from "../types";
 import { ReceiptModal } from "./ReceiptModal";
 import { SaleReturnModal } from "./SaleReturnModal";
 
 interface RecentSalesModalProps {
   isOpen: boolean;
+  cashier?: CashierUser | null;
   currentUserId?: number;
   terminalCode?: string;
   businessName?: string;
@@ -39,6 +41,7 @@ function formatSaleDate(raw?: string | null): string {
 
 export function RecentSalesModal({
   isOpen,
+  cashier = null,
   currentUserId,
   terminalCode,
   businessName,
@@ -158,7 +161,10 @@ export function RecentSalesModal({
     }
   };
 
+  const canProcessReturns = hasPermission(cashier, "pos:anular");
+
   const handleOpenReturn = async (saleId: number) => {
+    if (!canProcessReturns) return;
     try {
       const detail = await api.sales.getDetail(saleId);
       setReturningSale(detail);
@@ -395,15 +401,17 @@ export function RecentSalesModal({
                             <span>Ver</span>
                           </button>
                           {s.returnStatus !== "full" ? (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenReturn(s.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-100 hover:bg-amber-200 dark:bg-amber-950/60 dark:hover:bg-amber-900/80 text-amber-900 dark:text-amber-200 text-xs font-bold border border-amber-300 dark:border-amber-700/60 transition-colors shadow-xs"
-                              title="Hacer devolución total o parcial de este ticket"
-                            >
-                              <span>↩️</span>
-                              <span>Devolución</span>
-                            </button>
+                            canProcessReturns && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenReturn(s.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-100 hover:bg-amber-200 dark:bg-amber-950/60 dark:hover:bg-amber-900/80 text-amber-900 dark:text-amber-200 text-xs font-bold border border-amber-300 dark:border-amber-700/60 transition-colors shadow-xs"
+                                title="Hacer devolución total o parcial de este ticket"
+                              >
+                                <span>↩️</span>
+                                <span>Devolución</span>
+                              </button>
+                            )
                           ) : (
                             <span className="text-[11px] font-medium text-slate-400 italic px-1">
                               Devuelto
@@ -439,7 +447,7 @@ export function RecentSalesModal({
         receipt={viewingReceipt}
         isOpen={viewingReceipt !== null}
         onClose={() => setViewingReceipt(null)}
-        onRequestReturn={(r) => handleOpenReturn(r.id)}
+        onRequestReturn={canProcessReturns ? (r) => handleOpenReturn(r.id) : undefined}
         businessName={businessName}
         businessNit={businessNit}
         businessAddress={businessAddress}

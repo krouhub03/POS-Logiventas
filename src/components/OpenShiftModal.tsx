@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { api } from "../services/api";
+import { useTheme } from "../contexts/ThemeContext";
 import type { CashShift, CashierUser } from "../types";
 
 interface OpenShiftModalProps {
@@ -9,6 +10,8 @@ interface OpenShiftModalProps {
 }
 
 export function OpenShiftModal({ cashier, onShiftOpened, onCancel }: OpenShiftModalProps) {
+  const { theme } = useTheme();
+  const isDark = theme === "dark";
   const [openingPesos, setOpeningPesos] = useState<string>("0");
   const [notes, setNotes] = useState<string>("");
   const [loading, setLoading] = useState(false);
@@ -58,26 +61,92 @@ export function OpenShiftModal({ cashier, onShiftOpened, onCancel }: OpenShiftMo
   };
 
   return (
-    <div style={styles.overlay}>
-      <div style={styles.modal}>
-        <div style={styles.header}>
-          <div style={styles.badge}>TURNO DE CAJA</div>
-          <h2 style={styles.title}>Apertura de Caja y Turno</h2>
-          <p style={styles.subtitle}>
-            Responsable: <strong>{cashier.fullName}</strong> ({cashier.role})
+    <div
+      className={`fixed inset-0 z-[9999] flex items-center justify-center p-4 backdrop-blur-sm transition-colors duration-200 ${
+        isDark ? "bg-slate-950/85" : "bg-slate-900/35"
+      }`}
+    >
+      <div
+        className={`w-full max-w-md rounded-2xl border p-7 relative overflow-hidden transition-colors ${
+          isDark
+            ? "bg-slate-900 border-slate-800 shadow-2xl shadow-black/60 text-slate-100"
+            : "bg-white border-slate-200/90 shadow-2xl shadow-slate-400/30 text-slate-900"
+        }`}
+      >
+        {/* Acento superior de marca */}
+        <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500" />
+
+        {/* Encabezado */}
+        <div className="text-center mb-6">
+          <span
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold uppercase tracking-wider border mb-2.5 ${
+              isDark
+                ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                : "bg-emerald-50 text-emerald-700 border-emerald-200"
+            }`}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+            Turno de Caja
+          </span>
+          <h2
+            className={`text-2xl font-black tracking-tight ${
+              isDark ? "text-white" : "text-slate-900"
+            }`}
+          >
+            Apertura de Caja y Turno
+          </h2>
+          <p
+            className={`text-xs mt-1 ${
+              isDark ? "text-slate-400" : "text-slate-500"
+            }`}
+          >
+            Responsable:{" "}
+            <strong className={isDark ? "text-slate-200" : "text-slate-800"}>
+              {cashier.fullName}
+            </strong>{" "}
+            ({cashier.profileName || cashier.role})
           </p>
         </div>
 
-        {error && <div style={styles.errorBanner}>{error}</div>}
+        {error && (
+          <div
+            className={`mb-4 px-3.5 py-2.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+              isDark
+                ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
+                : "bg-rose-50 border-rose-200 text-rose-700"
+            }`}
+          >
+            <span>⚠️</span>
+            <span>{error}</span>
+          </div>
+        )}
 
-        <form onSubmit={handleSubmit} style={styles.form}>
-          <div style={styles.field}>
-            <label style={styles.label}>Base Inicial en Efectivo (Monedas y Billetes)</label>
-            <div style={styles.inputWrapper}>
-              <span style={styles.currencyPrefix}>$</span>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {/* Base Inicial */}
+          <div>
+            <label
+              className={`block text-[11px] font-bold uppercase tracking-wider mb-1.5 ${
+                isDark ? "text-slate-300" : "text-slate-600"
+              }`}
+            >
+              Base Inicial en Efectivo (Monedas y Billetes)
+            </label>
+            <div
+              className={`flex items-center rounded-xl border-2 px-3.5 py-2 transition-colors focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-500/20 ${
+                isDark
+                  ? "bg-slate-950/80 border-slate-700"
+                  : "bg-slate-50/70 border-slate-200"
+              }`}
+            >
+              <span
+                className={`text-xl font-bold font-mono mr-2 select-none ${
+                  isDark ? "text-slate-400" : "text-slate-400"
+                }`}
+              >
+                $
+              </span>
               <input
                 ref={inputRef}
-                style={styles.input}
                 type="number"
                 step="any"
                 min="0"
@@ -85,31 +154,50 @@ export function OpenShiftModal({ cashier, onShiftOpened, onCancel }: OpenShiftMo
                 value={openingPesos}
                 onChange={(e) => setOpeningPesos(e.target.value)}
                 placeholder="0"
+                className={`w-full bg-transparent text-2xl font-black font-mono outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${
+                  isDark ? "text-white placeholder:text-slate-600" : "text-slate-900 placeholder:text-slate-400"
+                }`}
               />
             </div>
-            <span style={styles.hint}>
+            <p className={`text-[11px] mt-1.5 ${isDark ? "text-slate-400" : "text-slate-500"}`}>
               Ingresa el saldo en efectivo con el que inicias operaciones en tu cajón.
-            </span>
+            </p>
           </div>
 
-          <div style={styles.field}>
-            <label style={styles.label}>Observaciones de Apertura (Opcional)</label>
+          {/* Observaciones */}
+          <div>
+            <label
+              className={`block text-[11px] font-bold uppercase tracking-wider mb-1.5 ${
+                isDark ? "text-slate-300" : "text-slate-600"
+              }`}
+            >
+              Observaciones de Apertura (Opcional)
+            </label>
             <input
-              style={styles.inputSimple}
               type="text"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Ej. Recibido de supervisor turno mañana..."
+              className={`w-full rounded-xl border px-3.5 py-2.5 text-xs font-medium outline-none transition-colors focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 ${
+                isDark
+                  ? "bg-slate-950/80 border-slate-700 text-slate-100 placeholder:text-slate-500"
+                  : "bg-white border-slate-200 text-slate-800 placeholder:text-slate-400"
+              }`}
             />
           </div>
 
-          <div style={styles.actions}>
+          {/* Acciones */}
+          <div className="flex items-center gap-3 pt-2">
             {onCancel && (
               <button
                 type="button"
                 onClick={onCancel}
                 disabled={loading}
-                style={styles.cancelBtn}
+                className={`px-4 py-3 rounded-xl text-xs font-bold border transition-all cursor-pointer active:scale-95 disabled:opacity-50 ${
+                  isDark
+                    ? "bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700"
+                    : "bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200"
+                }`}
               >
                 Cancelar
               </button>
@@ -117,10 +205,7 @@ export function OpenShiftModal({ cashier, onShiftOpened, onCancel }: OpenShiftMo
             <button
               type="submit"
               disabled={loading}
-              style={{
-                ...styles.submitBtn,
-                ...(loading ? styles.btnDisabled : {}),
-              }}
+              className="flex-1 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold tracking-wide shadow-md shadow-emerald-600/25 transition-all cursor-pointer active:scale-[0.98]"
             >
               {loading ? "Abriendo Turno..." : "Abrir Turno e Iniciar Ventas (Enter)"}
             </button>
@@ -130,148 +215,3 @@ export function OpenShiftModal({ cashier, onShiftOpened, onCancel }: OpenShiftMo
     </div>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  overlay: {
-    position: "fixed",
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    background: "rgba(3, 7, 18, 0.85)",
-    backdropFilter: "blur(6px)",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    zIndex: 9999,
-  },
-  modal: {
-    background: "#0f172a",
-    border: "1px solid #1e293b",
-    borderRadius: "16px",
-    width: "480px",
-    maxWidth: "92vw",
-    padding: "2rem",
-    boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.7)",
-  },
-  header: {
-    textAlign: "center",
-    marginBottom: "1.5rem",
-  },
-  badge: {
-    display: "inline-block",
-    background: "rgba(16, 185, 129, 0.15)",
-    color: "#10b981",
-    fontSize: "0.75rem",
-    fontWeight: 700,
-    letterSpacing: "0.08em",
-    padding: "0.25rem 0.65rem",
-    borderRadius: "9999px",
-    marginBottom: "0.5rem",
-    border: "1px solid rgba(16, 185, 129, 0.3)",
-  },
-  title: {
-    fontSize: "1.4rem",
-    fontWeight: 700,
-    color: "#f8fafc",
-    margin: "0.25rem 0",
-  },
-  subtitle: {
-    fontSize: "0.85rem",
-    color: "#94a3b8",
-    margin: 0,
-  },
-  form: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "1.2rem",
-  },
-  field: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.35rem",
-  },
-  label: {
-    fontSize: "0.78rem",
-    fontWeight: 600,
-    color: "#cbd5e1",
-    textTransform: "uppercase",
-    letterSpacing: "0.04em",
-  },
-  inputWrapper: {
-    position: "relative",
-    display: "flex",
-    alignItems: "center",
-  },
-  currencyPrefix: {
-    position: "absolute",
-    left: "1rem",
-    color: "#64748b",
-    fontSize: "1.4rem",
-    fontWeight: 700,
-  },
-  input: {
-    width: "100%",
-    background: "#020617",
-    border: "2px solid #334155",
-    borderRadius: "10px",
-    padding: "0.75rem 1rem 0.75rem 2.2rem",
-    fontSize: "1.5rem",
-    fontWeight: 700,
-    color: "#38bdf8",
-    outline: "none",
-  },
-  inputSimple: {
-    width: "100%",
-    background: "#020617",
-    border: "1px solid #334155",
-    borderRadius: "8px",
-    padding: "0.65rem 0.85rem",
-    fontSize: "0.9rem",
-    color: "#f8fafc",
-    outline: "none",
-  },
-  hint: {
-    fontSize: "0.75rem",
-    color: "#64748b",
-  },
-  actions: {
-    display: "flex",
-    gap: "0.75rem",
-    marginTop: "0.5rem",
-  },
-  cancelBtn: {
-    flex: 1,
-    background: "#1e293b",
-    border: "1px solid #334155",
-    color: "#cbd5e1",
-    padding: "0.75rem",
-    borderRadius: "8px",
-    fontWeight: 600,
-    cursor: "pointer",
-  },
-  submitBtn: {
-    flex: 2,
-    background: "#10b981",
-    border: "none",
-    color: "#ffffff",
-    padding: "0.75rem",
-    borderRadius: "8px",
-    fontWeight: 700,
-    fontSize: "0.95rem",
-    cursor: "pointer",
-  },
-  btnDisabled: {
-    opacity: 0.5,
-    cursor: "not-allowed",
-  },
-  errorBanner: {
-    background: "rgba(239, 68, 68, 0.15)",
-    border: "1px solid rgba(239, 68, 68, 0.4)",
-    color: "#fca5a5",
-    padding: "0.65rem 0.85rem",
-    borderRadius: "8px",
-    fontSize: "0.85rem",
-    marginBottom: "1rem",
-  },
-};
