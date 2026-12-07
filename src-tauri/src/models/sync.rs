@@ -52,4 +52,5 @@ pub struct PaymentMethodDto {
     pub puc_account_name: Option<String>,
     pub active: i64,
     pub terminal_enabled: i64,
+    pub open_drawer: i64,
 }

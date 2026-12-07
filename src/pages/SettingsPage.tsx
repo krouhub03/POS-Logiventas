@@ -228,6 +228,29 @@ export function SettingsPage({
     }
   };
 
+  const handleToggleMethodOpenDrawer = async (id: string, currentOpenDrawer: number) => {
+    const nextOpenDrawer = currentOpenDrawer !== 1;
+    try {
+      await api.sync.togglePaymentMethodOpenDrawer(id, nextOpenDrawer);
+      setPaymentMethods((prev) =>
+        prev.map((pm) =>
+          pm.id === id ? { ...pm, openDrawer: nextOpenDrawer ? 1 : 0 } : pm
+        )
+      );
+      showMsg(
+        nextOpenDrawer
+          ? "💵 Este medio de pago abrirá el cajón al cobrar"
+          : "🔒 Este medio de pago NO abrirá el cajón al cobrar"
+      );
+    } catch (err) {
+      modalAlert({
+        title: "Error al configurar cajón",
+        message: String(err),
+        variant: "error",
+      });
+    }
+  };
+
   const handleSyncPaymentMethods = async () => {
     setSyncingMethods(true);
     try {
@@ -1311,6 +1334,7 @@ export function SettingsPage({
                   <div className="space-y-3">
                     {paymentMethods.map((pm) => {
                       const isEnabled = pm.terminalEnabled === 1;
+                      const opensDrawer = pm.openDrawer === 1;
                       const getIcon = () => {
                         const t = (pm.type || "").toUpperCase();
                         const c = (pm.code || "").toLowerCase();
@@ -1361,7 +1385,24 @@ export function SettingsPage({
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-3">
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleMethodOpenDrawer(pm.id, pm.openDrawer)}
+                              title={
+                                opensDrawer
+                                  ? "Al cobrar con este medio se enviará pulso de apertura al cajón monedero"
+                                  : "Al cobrar con este medio NO se abrirá el cajón monedero"
+                              }
+                              className={`px-3 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border ${
+                                opensDrawer
+                                  ? "bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/60 dark:hover:bg-amber-950 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700/60"
+                                  : "bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700"
+                              }`}
+                            >
+                              <span>{opensDrawer ? "💵 Abre cajón" : "🔒 No abre cajón"}</span>
+                            </button>
+
                             <button
                               type="button"
                               onClick={() => handleToggleMethod(pm.id, pm.terminalEnabled)}
@@ -1382,7 +1423,7 @@ export function SettingsPage({
 
                 <div className="flex items-center gap-2 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-500 dark:text-slate-400">
                   <span className="text-emerald-500 font-bold">⚡ Guardado Automático:</span>
-                  <span>Cualquier medio de pago que habilites o deshabilites se guarda de forma instantánea en esta caja.</span>
+                  <span>La habilitación y la apertura de cajón de cada medio de pago se guardan al instante solo para esta caja (en pagos mixtos, el cajón abre si al menos un medio lo requiere).</span>
                 </div>
               </div>
             )}

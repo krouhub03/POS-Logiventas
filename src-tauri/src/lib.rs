@@ -146,6 +146,7 @@ pub fn run() {
             commands::sync::sync_payment_methods,
             commands::sync::get_payment_methods,
             commands::sync::toggle_payment_method_terminal_status,
+            commands::sync::toggle_payment_method_open_drawer,
             commands::sync::sync_warehouses,
             commands::sync::sync_customers,
             commands::sync::query_remote_kardex,

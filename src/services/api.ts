@@ -252,6 +252,8 @@ export const api = {
     getPaymentMethods: () => invoke<PaymentMethod[]>("get_payment_methods"),
     togglePaymentMethodTerminalStatus: (id: string, enabled: boolean) =>
       invoke<void>("toggle_payment_method_terminal_status", { id, enabled }),
+    togglePaymentMethodOpenDrawer: (id: string, openDrawer: boolean) =>
+      invoke<void>("toggle_payment_method_open_drawer", { id, openDrawer }),
     syncWarehouses: () => invoke<number>("sync_warehouses"),
     syncCustomers: () => invoke<number>("sync_customers"),
     queryRemoteKardex: (filter: KardexFilter) =>

@@ -87,6 +87,20 @@ export function calcPvpFromBaseWithTax(
 }
 
 /**
+ * Calcula el Precio de Venta al Público (PVP) unitario final en centavos,
+ * sumando IVA porcentual (basis points) e impuesto nominal fijo si existen.
+ */
+export function calcProductPvpCents(
+  basePriceCents: number,
+  taxRateBp: number,
+  taxFixedCents = 0
+): number {
+  const { pvpCents } = calcPvpFromBaseWithTax(basePriceCents, taxRateBp);
+  const safeFixed = Number.isFinite(taxFixedCents) && taxFixedCents > 0 ? Math.round(taxFixedCents) : 0;
+  return pvpCents + safeFixed;
+}
+
+/**
  * Calcula ganancia neta, utilidad sobre costo (markup %), margen bruto sobre venta (%)
  * y estado del semáforo de rentabilidad.
  */

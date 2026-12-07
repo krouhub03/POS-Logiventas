@@ -5,6 +5,16 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.1] - 2026-12-06
+### Agregado
+- **Apertura de Cajón Configurable por Medio de Pago (`0048_payment_methods_open_drawer.sql` / `SettingsPage.tsx`)**: ahora cada terminal puede activar o desactivar individualmente si un medio de pago dispara el cajón monedero (**`💵 Abre cajón`** / **`🔒 No abre cajón`**) desde **Configuración (F7) → Medios de Pago**. Por defecto solo los medios de tipo efectivo abren el cajón; Nequi, Daviplata, Datáfono y Crédito Directo permanecen desactivados y la configuración local se conserva al sincronizar con el ERP.
+
+### Cambiado
+- **Precio de Venta Final (PVP con IVA incluido) en Búsqueda F10 y Catálogo F3 (`SearchProductModal.tsx` / `ProductsPage.tsx` / `pricing.ts`)**: las pantallas de búsqueda y catálogo ahora muestran el precio final al público con IVA e impuesto fijo incluidos (manteniendo la base gravable interna para facturación y contabilidad), junto con un subtítulo discreto de base + tarifa de IVA cuando aplica.
+- **Control Unificado de Pulso RJ11 en Ventas y Abonos (`printers.rs` / `SalesStationPage.tsx` / `CustomerModal.tsx`)**: tanto la impresión de tickets térmicos como el pulso directo al cajón respetan la configuración `open_drawer` de los medios usados (en pagos mixtos abre si al menos un medio lo requiere o si hay vueltas en efectivo).
+
+---
+
 ## [0.4.0] - 2026-12-06
 ### Agregado
 - **Confirmación Heroica de Abonos (`AbonoSuccessOverlay.tsx`)**: nueva ventana central `¡Abono Registrado!` con animación fluida de 3 segundos, cierre instantáneo con cualquier tecla sin propagarse al modal subyacente, monto abonado, saldo anterior, saldo restante y cambio/vuelto.

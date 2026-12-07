@@ -488,6 +488,47 @@ fn pad_cols(left: &str, right: &str, width: usize) -> String {
     }
 }
 
+/// Determina si una venta requiere disparar el pulso del cajón monedero según
+/// la configuración `payment_methods.open_drawer` de los medios usados (o si generó cambio en efectivo).
+pub(crate) fn sale_requires_drawer(conn: &rusqlite::Connection, sale_id: i64, change_cents: i64) -> bool {
+    if change_cents > 0 {
+        return true;
+    }
+
+    let mut stmt = match conn.prepare(
+        "SELECT COALESCE(
+            pm.open_drawer,
+            CASE
+                WHEN LOWER(COALESCE(p.method, '')) LIKE '%cash%'
+                  OR LOWER(COALESCE(p.method, '')) LIKE '%efectivo%'
+                THEN 1
+                ELSE 0
+            END
+         )
+         FROM payments p
+         LEFT JOIN payment_methods pm
+           ON pm.id = p.payment_method_id
+           OR LOWER(pm.code) = LOWER(p.method)
+           OR LOWER(pm.erp_code) = LOWER(p.method)
+         WHERE p.sale_id = ?1",
+    ) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+
+    let rows = match stmt.query_map(rusqlite::params![sale_id], |r| r.get::<_, i64>(0)) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+
+    for flag in rows.flatten() {
+        if flag == 1 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Imprime un comprobante de venta real directamente en la impresora térmica configurada (ESC/POS)
 #[tauri::command]
 pub fn print_sale_ticket(db: State<'_, Db>, sale_id: i64) -> AppResult<String> {
@@ -572,8 +613,8 @@ pub fn print_sale_ticket(db: State<'_, Db>, sale_id: i64) -> AppResult<String> {
     // 1. Inicializar impresora (ESC @), desactivar modo multibyte chino (FS .) y seleccionar tabla CP850/CP437 (ESC t 2)
     payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
 
-    // 2. Pulso de cajón monedero (si está activo al imprimir)
-    if drawer_enabled && drawer_on_print {
+    // 2. Pulso de cajón monedero (solo si está activo al imprimir y algún medio de pago de la venta abre cajón)
+    if drawer_enabled && drawer_on_print && sale_requires_drawer(&conn, sale_id, receipt.change_cents) {
         payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
         payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
     }
@@ -1814,6 +1855,61 @@ mod tests {
         assert!(text.contains("$20,000.00"));
         assert!(text.contains("$28,000.00"));
         assert!(text.contains("M12345"));
+    }
+
+    #[test]
+    fn test_sale_requires_drawer_respects_payment_method_config() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO payment_methods (id, code, erp_code, name, type, active, terminal_enabled, open_drawer)
+             VALUES ('pm-cash', 'EFECTIVO', 'EFECTIVO', 'Efectivo', 'EFECTIVO', 1, 1, 1),
+                    ('pm-nequi', 'NEQUI', 'NEQUI', 'Nequi', 'DIGITAL', 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+
+        // Venta 1: solo Nequi (open_drawer = 0) -> NO abre cajón
+        conn.execute(
+            "INSERT INTO sales (id, folio, user_id, subtotal_cents, discount_cents, tax_cents, total_cents, paid_cents, change_cents, status)
+             VALUES (101, 'V-101', 1, 10000, 0, 0, 10000, 10000, 0, 'completed')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO payments (sale_id, method, payment_method_id, amount_cents) VALUES (101, 'NEQUI', 'pm-nequi', 10000)",
+            [],
+        )
+        .unwrap();
+        assert!(!sale_requires_drawer(&conn, 101, 0));
+
+        // Venta 2: pago mixto Nequi (0) + Efectivo (1) -> SÍ abre cajón
+        conn.execute(
+            "INSERT INTO sales (id, folio, user_id, subtotal_cents, discount_cents, tax_cents, total_cents, paid_cents, change_cents, status)
+             VALUES (102, 'V-102', 1, 15000, 0, 0, 15000, 15000, 0, 'completed')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO payments (sale_id, method, payment_method_id, amount_cents)
+             VALUES (102, 'NEQUI', 'pm-nequi', 10000),
+                    (102, 'EFECTIVO', 'pm-cash', 5000)",
+            [],
+        )
+        .unwrap();
+        assert!(sale_requires_drawer(&conn, 102, 0));
+
+        // Si el usuario habilita open_drawer = 1 para Nequi -> ahora Venta 1 SÍ abre cajón
+        conn.execute("UPDATE payment_methods SET open_drawer = 1 WHERE id = 'pm-nequi'", [])
+            .unwrap();
+        assert!(sale_requires_drawer(&conn, 101, 0));
     }
 }
 

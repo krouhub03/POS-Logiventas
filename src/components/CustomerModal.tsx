@@ -766,7 +766,12 @@ export function CustomerModal({
           }
         });
 
-      // Impresión opcional de comprobante térmico y/o apertura de cajón monedero si es efectivo
+      // Impresión opcional de comprobante térmico y/o apertura de cajón monedero según openDrawer del medio de pago
+      const methodOpensDrawer = selectedMethodObj
+        ? selectedMethodObj.openDrawer === 1
+        : isCashPaymentMethod;
+      const shouldOpenDrawerForAbono = methodOpensDrawer || effectiveChangeCents > 0;
+
       api.settings
         .getAll()
         .then(async (sets) => {
@@ -776,14 +781,14 @@ export function CustomerModal({
 
           if (shouldPrint && printerEnabled) {
             try {
-              await api.printers.printCustomerPaymentTicket(receipt.id, isCashPaymentMethod);
+              await api.printers.printCustomerPaymentTicket(receipt.id, shouldOpenDrawerForAbono);
               ticketPrinted = true;
             } catch (printErr) {
               console.warn("[Abono-Print] No se pudo imprimir comprobante automáticamente:", printErr);
             }
           }
 
-          if (!ticketPrinted && drawerEnabled && isCashPaymentMethod) {
+          if (!ticketPrinted && drawerEnabled && shouldOpenDrawerForAbono) {
             api.settings.testOpenDrawer().catch((drawerErr) => {
               console.warn("[Abono-Drawer] No se pudo enviar pulso al cajón:", drawerErr);
             });

@@ -6,6 +6,7 @@ import {
   calcBaseFromPvpWithTax,
   calcInventoryValuation,
   calcPriceFromMarkup,
+  calcProductPvpCents,
   calcProfitability,
   calcPvpFromBaseWithTax,
   calcUnitCostFromPack,
@@ -834,8 +835,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           valB = b.costCents || 0;
           break;
         case "price":
-          valA = a.priceCents || 0;
-          valB = b.priceCents || 0;
+          valA = calcProductPvpCents(a.priceCents || 0, a.taxRateBp || 0, a.taxFixedCents || 0);
+          valB = calcProductPvpCents(b.priceCents || 0, b.taxRateBp || 0, b.taxFixedCents || 0);
           break;
         case "margin": {
           const marginA = a.priceCents > 0 ? ((a.priceCents - a.costCents) / a.priceCents) * 100 : 0;
@@ -2328,7 +2329,9 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                                   handleOpenLightbox(
                                     imgSrc,
                                     p.name,
-                                    `Código / SKU: ${p.sku} • Precio: ${formatCents(p.priceCents)}`,
+                                    `Código / SKU: ${p.sku} • Precio: ${formatCents(
+                                      calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents)
+                                    )}`,
                                     p.id
                                   );
                                 }}
@@ -2425,8 +2428,30 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         </td>
 
                         {/* PRECIO VENTA */}
-                        <td className="py-3 px-4 text-right font-black text-sm text-emerald-600 dark:text-emerald-400">
-                          {formatCents(p.priceCents)}
+                        <td className="py-3 px-4 text-right">
+                          {(() => {
+                            const pvpCents = calcProductPvpCents(
+                              p.priceCents,
+                              p.taxRateBp,
+                              p.taxFixedCents
+                            );
+                            const hasTax = p.taxRateBp > 0 || (p.taxFixedCents ?? 0) > 0;
+                            return (
+                              <>
+                                <div className="font-black text-sm text-emerald-600 dark:text-emerald-400 font-mono">
+                                  {formatCents(pvpCents)}
+                                </div>
+                                {hasTax && (
+                                  <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                                    Base {formatCents(p.priceCents)}
+                                    {p.taxRateBp > 0
+                                      ? ` · IVA ${Number((p.taxRateBp / 100).toFixed(2))}%`
+                                      : ""}
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
                         </td>
 
                         {/* MARGEN BRUTO */}

@@ -69,6 +69,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0045_purchase_order_scheduled_date.sql"),
     include_str!("../../migrations/0046_fix_customer_payments_utc_and_method.sql"),
     include_str!("../../migrations/0047_cash_movements.sql"),
+    include_str!("../../migrations/0048_payment_methods_open_drawer.sql"),
 ];
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
@@ -660,5 +661,41 @@ mod tests {
         assert!(column_exists(&conn, "cash_movements", "cashier_name"));
         assert!(column_exists(&conn, "cash_movements", "status"));
         assert!(column_exists(&conn, "cash_movements", "voided_by_name"));
+    }
+
+    #[test]
+    fn migration_0048_adds_payment_methods_open_drawer() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+
+        // Ejecutar hasta 0047 (índice len-2) e insertar medios de prueba antes de 0048
+        let before_0048 = MIGRATIONS.len() - 1;
+        for (idx, sql) in MIGRATIONS.iter().take(before_0048).enumerate() {
+            let tx = conn.transaction().unwrap();
+            let version = idx + 1;
+            apply_migration_batch(&tx, version, sql).unwrap();
+            tx.pragma_update(None, "user_version", version as i64).unwrap();
+            tx.commit().unwrap();
+        }
+
+        conn.execute(
+            "INSERT INTO payment_methods (id, code, erp_code, name, type, active, terminal_enabled)
+             VALUES ('pm-cash', 'EFECTIVO', 'EFECTIVO', 'Efectivo', 'EFECTIVO', 1, 1),
+                    ('pm-nequi', 'NEQUI', 'NEQUI', 'Nequi', 'DIGITAL', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+
+        assert!(column_exists(&conn, "payment_methods", "open_drawer"));
+        let cash_open: i64 = conn
+            .query_row("SELECT open_drawer FROM payment_methods WHERE id = 'pm-cash'", [], |r| r.get(0))
+            .unwrap();
+        let nequi_open: i64 = conn
+            .query_row("SELECT open_drawer FROM payment_methods WHERE id = 'pm-nequi'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cash_open, 1);
+        assert_eq!(nequi_open, 0);
     }
 }

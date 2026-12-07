@@ -1360,26 +1360,39 @@ export function SalesStationPage({
       refreshCatalogMap();
       focusInput();
 
-      // Impresión y apertura automática de cajón monedero
-      api.settings
-        .getAll()
-        .then(async (sets) => {
+      // Impresión y apertura automática de cajón monedero (respetando openDrawer por medio de pago)
+      Promise.all([
+        api.settings.getAll(),
+        api.sync.getPaymentMethods().catch(() => []),
+      ])
+        .then(async ([sets, allMethods]) => {
           const printerEnabled = sets.printer_enabled !== "false";
           const drawerEnabled = sets.drawer_enabled !== "false";
           const drawerOpenOnSale = sets.drawer_open_on_sale !== "false";
           const drawerOpenOnPrint = sets.drawer_open_on_print !== "false";
 
-          // Detectar si la venta involucró efectivo (pago o vuelto)
-          const hasCashPayment = payments.some(
-            (p) =>
-              p.method.toLowerCase().includes("cash") ||
-              p.method.toLowerCase().includes("efectivo")
-          );
-          const hadCashTransaction = hasCashPayment || (receipt.changeCents && receipt.changeCents > 0);
+          // Determinar si al menos un medio de pago usado en la venta abre cajón (o si hay vueltas en efectivo)
+          const anyMethodOpensDrawer = payments.some((p) => {
+            const methodLower = p.method.toLowerCase();
+            const matched = allMethods.find(
+              (m) =>
+                m.id === p.method ||
+                m.code.toLowerCase() === methodLower ||
+                m.erpCode.toLowerCase() === methodLower ||
+                m.name.toLowerCase() === methodLower
+            );
+            if (matched) {
+              return matched.openDrawer === 1;
+            }
+            return methodLower.includes("cash") || methodLower.includes("efectivo");
+          });
+          const saleRequiresDrawer =
+            anyMethodOpensDrawer || Boolean(receipt.changeCents && receipt.changeCents > 0);
 
           let ticketPrinted = false;
 
           // Si se solicitó explícitamente imprimir ticket y la impresora está habilitada
+          // (printSaleTicket verifica internamente en SQLite si la venta requiere pulso de cajón)
           if (shouldPrint && printerEnabled) {
             try {
               await api.printers.printSaleTicket(receipt.id);
@@ -1389,15 +1402,13 @@ export function SalesStationPage({
             }
           }
 
-          // Si el ticket NO se imprimió (por toggle 'Ticket: No', error de impresora, o auto_print desactivado),
-          // pero el cajón monedero está habilitado y la venta tuvo efectivo o está configurado para abrir:
-          if (!ticketPrinted && drawerEnabled) {
-            const shouldOpenDrawer = hadCashTransaction || drawerOpenOnSale || drawerOpenOnPrint;
-            if (shouldOpenDrawer) {
-              api.settings.testOpenDrawer().catch((err) => {
-                console.warn("[Auto-Drawer] No se pudo enviar pulso directo al cajón:", err);
-              });
-            }
+          // Si el ticket NO envió el pulso (porque no se imprimió o drawer_open_on_print está desactivado),
+          // abrir el cajón únicamente si está habilitado globalmente y la venta requiere cajón.
+          const drawerSentWithTicket = ticketPrinted && drawerOpenOnPrint;
+          if (!drawerSentWithTicket && drawerEnabled && drawerOpenOnSale && saleRequiresDrawer) {
+            api.settings.testOpenDrawer().catch((err) => {
+              console.warn("[Auto-Drawer] No se pudo enviar pulso directo al cajón:", err);
+            });
           }
         })
         .catch(() => {});

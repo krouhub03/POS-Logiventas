@@ -491,6 +491,7 @@ export interface PaymentMethod {
   pucAccountName: string | null;
   active: number;
   terminalEnabled: number;
+  openDrawer: number;
 }
 
 /* ==============================================================

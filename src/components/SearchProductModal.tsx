@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { api } from "../services/api";
 import { formatCents } from "../lib/money";
+import { calcProductPvpCents } from "../lib/pricing";
 import { parseTags } from "../lib/tags";
 import { resolveProductImageSrc, getDefaultProductImage } from "../lib/images";
 import type { Product, ProductTag, PinnedFilter } from "../types";
@@ -946,6 +947,8 @@ export function SearchProductModal({
                   const isLowStock = p.controlsStock && p.stock <= p.minStock;
                   const kind = p.isBundle ? "bundle" : p.isService ? "service" : "product";
                   const imgSrc = resolveProductImageSrc(p.imageLocalPath, p.imageUrl, kind);
+                  const pvpCents = calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents);
+                  const hasTax = p.taxRateBp > 0 || (p.taxFixedCents ?? 0) > 0;
 
                   return (
                     <div
@@ -1053,8 +1056,24 @@ export function SearchProductModal({
 
                       {/* PRECIO Y EXISTENCIA */}
                       <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2">
-                        <div className="font-black text-sm text-emerald-600 dark:text-emerald-400 font-mono truncate">
-                          {formatCents(p.priceCents)}
+                        <div
+                          className="min-w-0"
+                          title={
+                            hasTax
+                              ? `PVP con impuestos: ${formatCents(pvpCents)} (Base: ${formatCents(p.priceCents)}${p.taxRateBp > 0 ? ` + IVA ${Number((p.taxRateBp / 100).toFixed(2))}%` : ""}${(p.taxFixedCents ?? 0) > 0 ? ` + Imp. fijo ${formatCents(p.taxFixedCents ?? 0)}` : ""})`
+                              : undefined
+                          }
+                        >
+                          <div className="font-black text-sm text-emerald-600 dark:text-emerald-400 font-mono truncate">
+                            {formatCents(pvpCents)}
+                          </div>
+                          {hasTax && (
+                            <div className="text-[9px] font-medium text-slate-400 dark:text-slate-500 truncate">
+                              {p.taxRateBp > 0
+                                ? `IVA ${Number((p.taxRateBp / 100).toFixed(2))}% incl.`
+                                : "Imp. incl."}
+                            </div>
+                          )}
                         </div>
                         <div className="shrink-0 text-right">
                           {p.isService || !p.controlsStock ? (
@@ -1125,6 +1144,8 @@ export function SearchProductModal({
                     const isLowStock = p.controlsStock && p.stock <= p.minStock;
                     const kind = p.isBundle ? "bundle" : p.isService ? "service" : "product";
                     const imgSrc = resolveProductImageSrc(p.imageLocalPath, p.imageUrl, kind);
+                    const pvpCents = calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents);
+                    const hasTax = p.taxRateBp > 0 || (p.taxFixedCents ?? 0) > 0;
 
                     return (
                       <tr
@@ -1229,8 +1250,16 @@ export function SearchProductModal({
                         </td>
 
                         {/* PRECIO VENTA */}
-                        <td className="py-2.5 px-4 text-right font-black text-sm text-emerald-600 dark:text-emerald-400 font-mono">
-                          {formatCents(p.priceCents)}
+                        <td className="py-2.5 px-4 text-right font-mono">
+                          <div className="font-black text-sm text-emerald-600 dark:text-emerald-400">
+                            {formatCents(pvpCents)}
+                          </div>
+                          {hasTax && (
+                            <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
+                              Base {formatCents(p.priceCents)}
+                              {p.taxRateBp > 0 ? ` · IVA ${Number((p.taxRateBp / 100).toFixed(2))}%` : ""}
+                            </div>
+                          )}
                         </td>
 
                         {/* EXISTENCIA */}

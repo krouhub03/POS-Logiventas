@@ -709,11 +709,21 @@ pub async fn sync_payment_methods_internal(db: &Db) -> AppResult<usize> {
         let puc_account_id = pm["puc_account_id"].as_str();
         let puc_account_name = pm["puc_account_name"].as_str();
         let active = pm["active"].as_i64().unwrap_or(1);
+        let default_open_drawer: i64 = if pm_type.eq_ignore_ascii_case("EFECTIVO")
+            || code.eq_ignore_ascii_case("cash")
+            || code.eq_ignore_ascii_case("efectivo")
+            || erp_code.eq_ignore_ascii_case("cash")
+            || erp_code.eq_ignore_ascii_case("efectivo")
+        {
+            1
+        } else {
+            0
+        };
 
         if !code.is_empty() {
             tx.execute(
-                "INSERT INTO payment_methods (id, code, erp_code, name, type, color, image_url, puc_code, puc_account_id, puc_account_name, active, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'))
+                "INSERT INTO payment_methods (id, code, erp_code, name, type, color, image_url, puc_code, puc_account_id, puc_account_name, active, open_drawer, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))
                  ON CONFLICT(code) DO UPDATE SET
                     id = excluded.id,
                     erp_code = excluded.erp_code,
@@ -737,7 +747,8 @@ pub async fn sync_payment_methods_internal(db: &Db) -> AppResult<usize> {
                     puc_code,
                     puc_account_id,
                     puc_account_name,
-                    active
+                    active,
+                    default_open_drawer
                 ],
             )?;
             synced_count += 1;
@@ -781,7 +792,7 @@ pub async fn sync_payment_methods(db: State<'_, Db>) -> AppResult<usize> {
 pub async fn get_payment_methods(db: State<'_, Db>) -> AppResult<Vec<PaymentMethodDto>> {
     let conn = db.conn()?;
     let mut stmt = conn.prepare(
-        "SELECT id, code, erp_code, name, type, color, image_url, puc_code, puc_account_id, puc_account_name, active, terminal_enabled
+        "SELECT id, code, erp_code, name, type, color, image_url, puc_code, puc_account_id, puc_account_name, active, terminal_enabled, open_drawer
          FROM payment_methods
          ORDER BY name ASC",
     )?;
@@ -800,6 +811,7 @@ pub async fn get_payment_methods(db: State<'_, Db>) -> AppResult<Vec<PaymentMeth
             puc_account_name: r.get(9)?,
             active: r.get(10)?,
             terminal_enabled: r.get(11)?,
+            open_drawer: r.get(12)?,
         })
     })?;
 
@@ -820,6 +832,21 @@ pub async fn toggle_payment_method_terminal_status(
     let val: i64 = if enabled { 1 } else { 0 };
     conn.execute(
         "UPDATE payment_methods SET terminal_enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![val, id],
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn toggle_payment_method_open_drawer(
+    db: State<'_, Db>,
+    id: String,
+    open_drawer: bool,
+) -> AppResult<()> {
+    let conn = db.conn()?;
+    let val: i64 = if open_drawer { 1 } else { 0 };
+    conn.execute(
+        "UPDATE payment_methods SET open_drawer = ?1, updated_at = datetime('now') WHERE id = ?2",
         params![val, id],
     )?;
     Ok(())
