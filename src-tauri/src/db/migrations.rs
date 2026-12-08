@@ -70,6 +70,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0046_fix_customer_payments_utc_and_method.sql"),
     include_str!("../../migrations/0047_cash_movements.sql"),
     include_str!("../../migrations/0048_payment_methods_open_drawer.sql"),
+    include_str!("../../migrations/0049_sale_items_tax_fixed.sql"),
+    include_str!("../../migrations/0050_cash_movements_envase_categories.sql"),
 ];
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
@@ -668,8 +670,11 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
 
-        // Ejecutar hasta 0047 (índice len-2) e insertar medios de prueba antes de 0048
-        let before_0048 = MIGRATIONS.len() - 1;
+        // Ejecutar hasta justo antes de 0048 e insertar medios de prueba antes de 0048
+        let before_0048 = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("open_drawer"))
+            .expect("Debe existir migración 0048 open_drawer");
         for (idx, sql) in MIGRATIONS.iter().take(before_0048).enumerate() {
             let tx = conn.transaction().unwrap();
             let version = idx + 1;
@@ -689,6 +694,8 @@ mod tests {
         run(&mut conn).unwrap();
 
         assert!(column_exists(&conn, "payment_methods", "open_drawer"));
+        assert!(column_exists(&conn, "sale_items", "tax_fixed_cents"));
+        assert!(column_exists(&conn, "sale_return_items", "tax_fixed_cents"));
         let cash_open: i64 = conn
             .query_row("SELECT open_drawer FROM payment_methods WHERE id = 'pm-cash'", [], |r| r.get(0))
             .unwrap();

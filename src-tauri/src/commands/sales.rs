@@ -298,9 +298,11 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         )
         .unwrap_or_else(|_| "CAJA-01".into());
 
-    // 2. Calcular importes con precisión en centavos conforme a AGENTS.md
+    // 2. Calcular importes con precisión en centavos conforme a AGENTS.md y Art. 454 E.T. Colombia
     let mut subtotal_cents: i64 = 0;
     let mut tax_cents: i64 = 0;
+    let mut total_percent_tax_cents: i64 = 0;
+    let mut total_fixed_tax_cents: i64 = 0;
     let mut discount_cents: i64 = 0;
     let mut calculated_items = Vec::new();
 
@@ -317,31 +319,34 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         if item_discount < 0 {
             return Err(AppError::Validation("El descuento no puede ser negativo".into()));
         }
+        if item_discount > item_subtotal {
+            return Err(AppError::Validation(format!(
+                "El descuento de la línea '{}' (${:.2}) no puede superar el subtotal bruto (${:.2})",
+                it.description,
+                item_discount as f64 / 100.0,
+                item_subtotal as f64 / 100.0
+            )));
+        }
+        let taxable_base = (item_subtotal - item_discount).max(0);
         let tax_bp = it.tax_rate_bp.unwrap_or(0);
         let tax_fixed = it.tax_fixed_cents.unwrap_or(0);
-        // Redondeo bancario al centavo más cercano: (subtotal * bp + 5000) / 10000 + (tax_fixed * qty)
+        // Base gravable neta (Art. 454 E.T.): descuento comercial en factura reduce la base del IVA
         let percent_tax = if tax_bp > 0 {
-            (item_subtotal * tax_bp + 5000) / 10000
+            (taxable_base * tax_bp + 5000) / 10000
         } else {
             0
         };
         let fixed_tax = (tax_fixed as f64 * it.quantity).round() as i64;
         let item_tax = percent_tax + fixed_tax;
-        if item_discount > item_subtotal + item_tax {
-            return Err(AppError::Validation(format!(
-                "El descuento de la línea '{}' (${:.2}) no puede superar el valor del producto (${:.2})",
-                it.description,
-                item_discount as f64 / 100.0,
-                (item_subtotal + item_tax) as f64 / 100.0
-            )));
-        }
-        let item_total = item_subtotal + item_tax - item_discount;
+        let item_total = taxable_base + item_tax;
 
         subtotal_cents += item_subtotal;
         tax_cents += item_tax;
+        total_percent_tax_cents += percent_tax;
+        total_fixed_tax_cents += fixed_tax;
         discount_cents += item_discount;
 
-        calculated_items.push((it, item_subtotal, item_discount, item_tax, item_total));
+        calculated_items.push((it, item_subtotal, item_discount, percent_tax, fixed_tax, item_tax, item_total));
     }
 
     let total_cents = subtotal_cents + tax_cents - discount_cents;
@@ -473,7 +478,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     let mut bundle_children_ids = std::collections::HashSet::<i64>::new();
     let mut total_physical_demand = std::collections::HashMap::<i64, f64>::new();
 
-    for (it, _, _, _, _) in &calculated_items {
+    for (it, _, _, _, _, _, _) in &calculated_items {
         if let Some(pid) = it.product_id {
             let is_bundle: i64 = tx
                 .query_row("SELECT is_bundle FROM products WHERE id = ?1", params![pid], |r| r.get(0))
@@ -500,7 +505,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     }
 
     if !bundle_children_ids.is_empty() {
-        for (it, _, _, _, _) in &calculated_items {
+        for (it, _, _, _, _, _, _) in &calculated_items {
             if let Some(pid) = it.product_id {
                 if bundle_children_ids.contains(&pid) {
                     *total_physical_demand.entry(pid).or_insert(0.0) += it.quantity;
@@ -527,8 +532,9 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         }
     }
 
-    for (it, _item_subtotal, item_discount, item_tax, item_total) in &calculated_items {
+    for (it, _item_subtotal, item_discount, _percent_tax, fixed_tax, item_tax, item_total) in &calculated_items {
         let item_discount = *item_discount;
+        let fixed_tax = *fixed_tax;
         let item_tax = *item_tax;
         let item_total = *item_total;
         let (mut unit_cost_cents, is_bundle_item): (i64, i64) = if let Some(pid) = it.product_id {
@@ -575,8 +581,8 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         }
 
         tx.execute(
-            "INSERT INTO sale_items (sale_id, product_id, description, quantity, unit_price_cents, discount_cents, tax_cents, total_cents, unit_cost_cents)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO sale_items (sale_id, product_id, description, quantity, unit_price_cents, discount_cents, tax_cents, tax_fixed_cents, total_cents, unit_cost_cents)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 sale_id,
                 it.product_id,
@@ -585,6 +591,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
                 it.unit_price_cents,
                 item_discount,
                 item_tax,
+                fixed_tax,
                 item_total,
                 unit_cost_cents
             ],
@@ -838,7 +845,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     )?;
 
     // 5. Inserción en outbox (sync_queue) dentro de la misma transacción ACID
-    let payload_items: Vec<serde_json::Value> = calculated_items.iter().map(|(it, _item_subtotal, item_discount, item_tax, item_total)| {
+    let payload_items: Vec<serde_json::Value> = calculated_items.iter().map(|(it, _item_subtotal, item_discount, percent_tax, fixed_tax, item_tax, item_total)| {
         let (erp_id, sku, barcode, cost_cents): (Option<String>, Option<String>, Option<String>, i64) = if let Some(pid) = it.product_id {
             tx.query_row(
                 "SELECT erp_id, sku, barcode, cost_cents FROM products WHERE id = ?1",
@@ -865,6 +872,8 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
             "unitCostCents": cost_cents,
             "taxRateBp": it.tax_rate_bp.unwrap_or(0),
             "discountCents": *item_discount,
+            "ivaCents": *percent_tax,
+            "taxFixedCents": *fixed_tax,
             "taxCents": *item_tax,
             "totalCents": *item_total
         })
@@ -912,6 +921,8 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         "customerTaxId": customer_tax_id,
         "subtotalCents": subtotal_cents,
         "discountCents": discount_cents,
+        "ivaCents": total_percent_tax_cents,
+        "taxFixedCents": total_fixed_tax_cents,
         "taxCents": tax_cents,
         "totalCents": total_cents,
         "paidCents": paid_cents,
@@ -1248,11 +1259,13 @@ pub fn create_sale_return_in_conn(
         unit_cost_cents: i64,
         line_discount_cents: i64,
         line_tax_cents: i64,
+        line_tax_fixed_cents: i64,
         line_total_cents: i64,
         disposition: String,
     }
 
     let mut validated_lines = Vec::new();
+    let mut return_tax_fixed_cents: i64 = 0;
 
     for req_item in &input.items {
         if req_item.quantity <= 0.0 {
@@ -1268,12 +1281,13 @@ pub fn create_sale_return_in_conn(
             unit_price_cents,
             orig_discount_cents,
             orig_tax_cents,
+            orig_tax_fixed_cents,
             orig_total_cents,
             unit_cost_cents,
-        ): (i64, Option<i64>, String, f64, f64, i64, i64, i64, i64, i64) = tx
+        ): (i64, Option<i64>, String, f64, f64, i64, i64, i64, i64, i64, i64) = tx
             .query_row(
                 "SELECT id, product_id, description, quantity, COALESCE(returned_quantity, 0.0),
-                        unit_price_cents, discount_cents, tax_cents, total_cents, COALESCE(unit_cost_cents, 0)
+                        unit_price_cents, discount_cents, tax_cents, COALESCE(tax_fixed_cents, 0), total_cents, COALESCE(unit_cost_cents, 0)
                  FROM sale_items
                  WHERE id = ?1 AND sale_id = ?2",
                 params![req_item.sale_item_id, sale_id],
@@ -1289,6 +1303,7 @@ pub fn create_sale_return_in_conn(
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
                     ))
                 },
             )
@@ -1308,16 +1323,17 @@ pub fn create_sale_return_in_conn(
         }
 
         let is_full_line = (req_item.quantity - orig_qty).abs() < 1e-6 && already_returned < 1e-6;
-        let (line_sub, line_disc, line_tax, line_tot) = if is_full_line {
+        let (line_sub, line_disc, line_tax, line_tax_fixed, line_tot) = if is_full_line {
             let sub = (orig_qty * unit_price_cents as f64).round() as i64;
-            (sub, orig_discount_cents, orig_tax_cents, orig_total_cents)
+            (sub, orig_discount_cents, orig_tax_cents, orig_tax_fixed_cents, orig_total_cents)
         } else {
             let ratio = req_item.quantity / orig_qty;
             let sub = (req_item.quantity * unit_price_cents as f64).round() as i64;
             let disc = (orig_discount_cents as f64 * ratio).round() as i64;
             let tax = (orig_tax_cents as f64 * ratio).round() as i64;
+            let tax_fixed = (orig_tax_fixed_cents as f64 * ratio).round() as i64;
             let tot = sub + tax - disc;
-            (sub, disc, tax, tot)
+            (sub, disc, tax, tax_fixed, tot)
         };
 
         let raw_disp = req_item
@@ -1334,6 +1350,7 @@ pub fn create_sale_return_in_conn(
         return_subtotal_cents += line_sub;
         return_discount_cents += line_disc;
         return_tax_cents += line_tax;
+        return_tax_fixed_cents += line_tax_fixed;
         return_total_cents += line_tot;
 
         validated_lines.push(ValidatedReturnLine {
@@ -1345,6 +1362,7 @@ pub fn create_sale_return_in_conn(
             unit_cost_cents,
             line_discount_cents: line_disc,
             line_tax_cents: line_tax,
+            line_tax_fixed_cents: line_tax_fixed,
             line_total_cents: line_tot,
             disposition,
         });
@@ -1581,9 +1599,9 @@ pub fn create_sale_return_in_conn(
         tx.execute(
             "INSERT INTO sale_return_items (
                 return_id, sale_item_id, product_id, description, quantity,
-                unit_price_cents, unit_cost_cents, discount_cents, tax_cents,
+                unit_price_cents, unit_cost_cents, discount_cents, tax_cents, tax_fixed_cents,
                 total_cents, inventory_disposition
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 return_id,
                 line.sale_item_id,
@@ -1594,6 +1612,7 @@ pub fn create_sale_return_in_conn(
                 line.unit_cost_cents,
                 line.line_discount_cents,
                 line.line_tax_cents,
+                line.line_tax_fixed_cents,
                 line.line_total_cents,
                 final_disp
             ],
@@ -1635,6 +1654,8 @@ pub fn create_sale_return_in_conn(
             "unitPriceCents": line.unit_price_cents,
             "unitCostCents": line.unit_cost_cents,
             "discountCents": line.line_discount_cents,
+            "ivaCents": (line.line_tax_cents - line.line_tax_fixed_cents).max(0),
+            "taxFixedCents": line.line_tax_fixed_cents,
             "taxCents": line.line_tax_cents,
             "totalCents": line.line_total_cents,
             "taxRateBp": tax_rate_bp,
@@ -1687,6 +1708,8 @@ pub fn create_sale_return_in_conn(
         "cashierName": &cashier_name,
         "subtotalCents": return_subtotal_cents,
         "discountCents": return_discount_cents,
+        "ivaCents": (return_tax_cents - return_tax_fixed_cents).max(0),
+        "taxFixedCents": return_tax_fixed_cents,
         "taxCents": return_tax_cents,
         "totalCents": return_total_cents,
         "notes": &input.notes,
@@ -1825,11 +1848,11 @@ mod tests {
         )
         .unwrap();
 
-        // Venta de 2 unidades:
+        // Venta de 2 unidades (Base gravable neta Art. 454 E.T.):
         // Subtotal = 2 * 5,000,000 = 10,000,000 ($100,000.00)
-        // IVA 19% (1900 bp) = 1,900,000 ($19,000.00) + Impoconsumo fijo = 2 * 15,000 = 30,000 ($300.00) -> tax_cents = 1,930,000
-        // Descuento = 50,000 ($500.00)
-        // Total esperado = 10,000,000 + 1,930,000 - 50,000 = 11,880,000 ($118,800.00)
+        // Descuento = 50,000 ($500.00) -> Base gravable neta = 9,950,000 ($99,500.00)
+        // IVA 19% (1900 bp) sobre base neta = 1,890,500 + Impoconsumo fijo = 2 * 15,000 = 30,000 -> tax_cents = 1,920,500
+        // Total esperado = 10,000,000 + 1,920,500 - 50,000 = 11,870,500 ($118,705.00)
         let receipt = create_sale_in_conn(
             &mut conn,
             CreateSaleInput {
@@ -1848,7 +1871,7 @@ mod tests {
                 }],
                 payments: vec![PaymentInput {
                     method: "cash".into(),
-                    amount_cents: 11880000,
+                    amount_cents: 11870500,
                     reference: None,
                 }],
                 client_tx_id: None,
@@ -1857,9 +1880,9 @@ mod tests {
         .expect("Debe registrar la venta con impuestos exactos");
 
         assert_eq!(receipt.subtotal_cents, 10000000);
-        assert_eq!(receipt.tax_cents, 1930000);
+        assert_eq!(receipt.tax_cents, 1920500);
         assert_eq!(receipt.discount_cents, 50000);
-        assert_eq!(receipt.total_cents, 11880000);
+        assert_eq!(receipt.total_cents, 11870500);
         assert_eq!(
             receipt.total_cents,
             receipt.subtotal_cents + receipt.tax_cents - receipt.discount_cents
@@ -2511,12 +2534,12 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 1000000,
                     tax_rate_bp: Some(1900),
-                    tax_fixed_cents: Some(0),
+                    tax_fixed_cents: Some(5000),
                     discount_cents: Some(50000),
                 }],
                 payments: vec![PaymentInput {
                     method: "cash".into(),
-                    amount_cents: 1140000,
+                    amount_cents: 1135500,
                     reference: None,
                 }],
             },
@@ -2532,9 +2555,14 @@ mod tests {
             .unwrap();
         let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
         let item0 = &payload["items"][0];
+        // Base gravable neta (Art. 454 E.T.): 1,000,000 - 50,000 = 950,000 -> IVA 19% = 180,500; impuesto fijo = 5,000; tax = 185,500; total = 1,135,500
         assert_eq!(item0["discountCents"].as_i64(), Some(50000));
-        assert_eq!(item0["taxCents"].as_i64(), Some(190000));
-        assert_eq!(item0["totalCents"].as_i64(), Some(1140000));
+        assert_eq!(item0["ivaCents"].as_i64(), Some(180500));
+        assert_eq!(item0["taxFixedCents"].as_i64(), Some(5000));
+        assert_eq!(item0["taxCents"].as_i64(), Some(185500));
+        assert_eq!(item0["totalCents"].as_i64(), Some(1135500));
+        assert_eq!(payload["ivaCents"].as_i64(), Some(180500));
+        assert_eq!(payload["taxFixedCents"].as_i64(), Some(5000));
 
         // 2. Cerrar todos los turnos y verificar que create_sale_in_conn rechace ventas sin turno abierto
         conn.execute("UPDATE cash_sessions SET status = 'closed'", []).unwrap();

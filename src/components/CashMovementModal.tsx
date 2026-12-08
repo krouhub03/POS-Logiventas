@@ -28,6 +28,11 @@ const CATEGORIES_BY_KIND: Record<
       hint: "Cambio o monedas ingresadas desde caja fuerte/principal",
     },
     {
+      id: "DEPOSITO_ENVASE",
+      label: "Depósito / Fianza de envase",
+      hint: "Fianza o depósito dejado por cliente por envase o canasta retornable",
+    },
+    {
       id: "OTRO_INGRESO",
       label: "Otro ingreso a caja",
       hint: "Ingreso manual de efectivo al cajón de turno",
@@ -48,6 +53,11 @@ const CATEGORIES_BY_KIND: Record<
       id: "PAGO_PROVEEDOR",
       label: "Pago rápido a proveedor",
       hint: "Pago directo en efectivo contra entrega",
+    },
+    {
+      id: "DEVOLUCION_ENVASE",
+      label: "Devolución depósito / envase",
+      hint: "Reintegro de fianza o depósito al cliente al entregar envase o canasta",
     },
   ],
 };

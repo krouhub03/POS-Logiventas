@@ -1078,9 +1078,11 @@ fn friendly_cash_category_label(category: &str) -> &'static str {
     match category {
         "REFUERZO_BASE" => "Refuerzo de base / Sencillo",
         "OTRO_INGRESO" => "Otro ingreso a caja",
+        "DEPOSITO_ENVASE" => "Deposito / Fianza de envase",
         "SANGRIA" => "Retiro / Sangria a caja fuerte",
         "GASTO_MENOR" => "Gasto menor operativo",
         "PAGO_PROVEEDOR" => "Pago a proveedor en efectivo",
+        "DEVOLUCION_ENVASE" => "Devolucion deposito / envase",
         _ => "Movimiento de efectivo",
     }
 }
@@ -1792,7 +1794,7 @@ mod tests {
         .unwrap();
 
         let closed = close_shift_in_conn(
-            &conn,
+            &mut conn,
             &CloseShiftInput {
                 declared_cents: 6500000, // $65,000.00 exacto
                 notes: Some("Turno entregado sin novedad".into()),

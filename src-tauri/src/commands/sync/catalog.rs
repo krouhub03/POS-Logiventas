@@ -47,6 +47,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         price_cents: i64,
         cost_cents: i64,
         tax_rate_bp: i64,
+        tax_fixed_cents: i64,
         stock: f64,
         min_stock: f64,
         tags: String,
@@ -60,7 +61,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         let conn = db.conn()?;
         let mut stmt = conn.prepare(
             "SELECT p.id, p.erp_id, p.sku, p.barcode, p.name, p.unit, p.is_service, p.price_cents, p.cost_cents, \
-                    p.tax_rate_bp, p.stock, p.min_stock, p.tags, p.is_bundle, COALESCE(c.name, 'General'), p.active, p.updated_at \
+                    p.tax_rate_bp, COALESCE(p.tax_fixed_cents, 0), p.stock, p.min_stock, p.tags, p.is_bundle, COALESCE(c.name, 'General'), p.active, p.updated_at \
              FROM products p \
              LEFT JOIN categories c ON c.id = p.category_id \
              WHERE p.needs_erp_upload = 1",
@@ -78,13 +79,14 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     price_cents: r.get(7)?,
                     cost_cents: r.get(8)?,
                     tax_rate_bp: r.get(9)?,
-                    stock: r.get(10)?,
-                    min_stock: r.get(11)?,
-                    tags: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
-                    is_bundle: r.get::<_, i64>(13).unwrap_or(0),
-                    category_name: r.get::<_, String>(14).unwrap_or_else(|_| "General".to_string()),
-                    active: r.get::<_, i64>(15).unwrap_or(1),
-                    updated_at: r.get(16)?,
+                    tax_fixed_cents: r.get(10)?,
+                    stock: r.get(11)?,
+                    min_stock: r.get(12)?,
+                    tags: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                    is_bundle: r.get::<_, i64>(14).unwrap_or(0),
+                    category_name: r.get::<_, String>(15).unwrap_or_else(|_| "General".to_string()),
+                    active: r.get::<_, i64>(16).unwrap_or(1),
+                    updated_at: r.get(17)?,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -120,6 +122,8 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 "price_cents": row.price_cents,
                 "cost_cents": row.cost_cents,
                 "tax_rate_bp": row.tax_rate_bp,
+                "tax_fixed_cents": row.tax_fixed_cents,
+                "taxFixedCents": row.tax_fixed_cents,
                 "stock": row.stock,
                 "min_stock": row.min_stock,
                 "tags": row.tags,

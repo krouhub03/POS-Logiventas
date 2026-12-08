@@ -101,10 +101,15 @@ fn query_period_totals(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
 
-        let (units_sold, total_cost_cents): (f64, i64) = conn.query_row(
+        let (units_sold, total_cost_cents, net_tax_cents): (f64, i64, i64) = conn.query_row(
             "SELECT
                 COALESCE(SUM(MAX(0.0, si.quantity - COALESCE(si.returned_quantity, 0.0))), 0.0),
-                COALESCE(SUM(CAST(ROUND(MAX(0.0, si.quantity - COALESCE(si.returned_quantity, 0.0)) * COALESCE(si.unit_cost_cents, 0)) AS INTEGER)), 0)
+                COALESCE(SUM(CAST(ROUND(MAX(0.0, si.quantity - COALESCE(si.returned_quantity, 0.0)) * COALESCE(si.unit_cost_cents, 0)) AS INTEGER)), 0),
+                COALESCE(SUM(
+                    CASE WHEN si.quantity > 0
+                         THEN CAST(ROUND(COALESCE(si.tax_cents, 0) * MAX(0.0, si.quantity - COALESCE(si.returned_quantity, 0.0)) / si.quantity) AS INTEGER)
+                         ELSE 0 END
+                ), 0)
              FROM sale_items si
              JOIN sales s ON s.id = si.sale_id
              WHERE s.status = 'completed'
@@ -112,11 +117,13 @@ fn query_period_totals(
                AND date(s.created_at, 'localtime') <= date(?2)
                AND (?3 = 0 OR s.user_id = ?4)",
             params![start_date, end_date, has_cashier, cashier_filter],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
         let net_sales_cents = (gross_sales_cents - returns_cents).max(0);
-        let profit_cents = net_sales_cents - total_cost_cents;
+        // Utilidad bruta real excluye impuestos recaudados (IVA / Impoconsumo no son ingreso propio)
+        let net_revenue_ex_tax_cents = (net_sales_cents - net_tax_cents).max(0);
+        let profit_cents = net_revenue_ex_tax_cents - total_cost_cents;
 
         Ok(PeriodTotals {
             gross_sales_cents,
@@ -130,7 +137,8 @@ fn query_period_totals(
         })
     } else {
         // Con filtro de categoría: agregación por líneas de esa categoría
-        let (tickets_count, gross_sales_cents, net_sales_cents, units_sold, total_cost_cents, returns_count): (
+        let (tickets_count, gross_sales_cents, net_sales_cents, net_tax_cents, units_sold, total_cost_cents, returns_count): (
+            i64,
             i64,
             i64,
             i64,
@@ -146,6 +154,11 @@ fn query_period_totals(
                          THEN CAST(ROUND(si.total_cents * MAX(0.0, si.quantity - COALESCE(si.returned_quantity, 0.0)) / si.quantity) AS INTEGER)
                          ELSE 0 END
                 ), 0),
+                COALESCE(SUM(
+                    CASE WHEN si.quantity > 0
+                         THEN CAST(ROUND(COALESCE(si.tax_cents, 0) * MAX(0.0, si.quantity - COALESCE(si.returned_quantity, 0.0)) / si.quantity) AS INTEGER)
+                         ELSE 0 END
+                ), 0),
                 COALESCE(SUM(MAX(0.0, si.quantity - COALESCE(si.returned_quantity, 0.0))), 0.0),
                 COALESCE(SUM(CAST(ROUND(MAX(0.0, si.quantity - COALESCE(si.returned_quantity, 0.0)) * COALESCE(si.unit_cost_cents, 0)) AS INTEGER)), 0),
                 COUNT(DISTINCT CASE WHEN COALESCE(si.returned_quantity, 0.0) > 0 THEN s.id ELSE NULL END)
@@ -159,11 +172,12 @@ fn query_period_totals(
                AND (?3 = 0 OR s.user_id = ?4)
                AND COALESCE(c.name, 'Sin categoría') = ?5",
             params![start_date, end_date, has_cashier, cashier_filter, cat_str],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
 
         let returns_cents = (gross_sales_cents - net_sales_cents).max(0);
-        let profit_cents = net_sales_cents - total_cost_cents;
+        let net_revenue_ex_tax_cents = (net_sales_cents - net_tax_cents).max(0);
+        let profit_cents = net_revenue_ex_tax_cents - total_cost_cents;
 
         Ok(PeriodTotals {
             gross_sales_cents,

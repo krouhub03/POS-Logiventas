@@ -229,8 +229,8 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
 
-    // 2. Agregación exacta de pagos por categoría normalizada
-    let (cash_sales_cents, card_sales_cents, transfer_sales_cents, other_sales_cents): (i64, i64, i64, i64) = conn.query_row(
+    // 2. Agregación exacta de pagos por categoría normalizada (separando CREDITO de otros/digitales)
+    let (cash_sales_cents, card_sales_cents, transfer_sales_cents, credit_sales_cents, other_sales_cents): (i64, i64, i64, i64, i64) = conn.query_row(
         "SELECT 
             COALESCE(SUM(CASE 
                 WHEN LOWER(p.method) IN ('cash', 'efectivo') OR UPPER(COALESCE(pm.type, '')) = 'EFECTIVO'
@@ -242,9 +242,12 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
                 WHEN LOWER(p.method) IN ('transfer', 'transferencia') OR UPPER(COALESCE(pm.type, '')) = 'TRANSFERENCIA'
                 THEN p.amount_cents ELSE 0 END), 0) as transfer_cents,
             COALESCE(SUM(CASE 
+                WHEN LOWER(p.method) IN ('credit', 'credito', 'fiado') OR UPPER(COALESCE(pm.type, '')) = 'CREDITO'
+                THEN p.amount_cents ELSE 0 END), 0) as credit_cents,
+            COALESCE(SUM(CASE 
                 WHEN NOT (
-                    LOWER(p.method) IN ('cash', 'efectivo', 'card', 'tarjeta', 'transfer', 'transferencia')
-                    OR UPPER(COALESCE(pm.type, '')) IN ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA')
+                    LOWER(p.method) IN ('cash', 'efectivo', 'card', 'tarjeta', 'transfer', 'transferencia', 'credit', 'credito', 'fiado')
+                    OR UPPER(COALESCE(pm.type, '')) IN ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA', 'CREDITO')
                 )
                 THEN p.amount_cents ELSE 0 END), 0) as other_cents
          FROM payments p
@@ -252,7 +255,7 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
          LEFT JOIN payment_methods pm ON pm.id = p.payment_method_id OR pm.code = p.method
          WHERE s.cash_session_id = ?1 AND s.status = 'completed'",
         params![shift.id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
 
     let (customer_payments_cash_cents, customer_payments_other_cents): (i64, i64) = conn.query_row(
@@ -414,6 +417,7 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
         cash_sales_cents,
         card_sales_cents,
         transfer_sales_cents,
+        credit_sales_cents,
         other_sales_cents,
         customer_payments_cash_cents,
         customer_payments_other_cents,
@@ -471,7 +475,7 @@ pub fn build_shift_z_report(conn: &Connection, shift_id: i64) -> AppResult<Shift
 }
 
 pub fn close_shift_in_conn(
-    conn: &Connection,
+    conn: &mut Connection,
     input: &CloseShiftInput,
 ) -> AppResult<CashShift> {
     if input.declared_cents < 0 {
@@ -490,6 +494,13 @@ pub fn close_shift_in_conn(
     let user_id = active.user_id;
     let user_name = active.user_name;
     let opened_at = active.opened_at;
+    let opened_at_utc: String = conn
+        .query_row(
+            "SELECT opened_at FROM cash_sessions WHERE id = ?1",
+            params![shift_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| opened_at.clone());
     let opening_cents = active.opening_cents;
 
     let erp_user_id: Option<String> = conn
@@ -587,7 +598,9 @@ pub fn close_shift_in_conn(
         - summary.cash_out_cents;
     let difference_cents = input.declared_cents - expected_cents;
 
-    conn.execute(
+    let tx = conn.transaction()?;
+
+    tx.execute(
         "UPDATE cash_sessions
          SET closed_at = datetime('now'),
              closing_cents = ?1,
@@ -607,19 +620,19 @@ pub fn close_shift_in_conn(
         ],
     )?;
 
-    let closed_at: String = conn.query_row(
+    let closed_at: String = tx.query_row(
         "SELECT closed_at FROM cash_sessions WHERE id = ?1",
         params![shift_id],
         |r| r.get(0),
     )?;
 
-    // Encolar en sync_queue para asegurar sincronización en background con totales autoritativos del POS
+    // Encolar en sync_queue dentro de la misma transacción ACID con fechas UTC consistentes y totalCredito separado
     let sync_payload = json!({
         "folioTurno": folio,
         "erpUserId": erp_user_id,
         "efectivoDeclarado": (input.declared_cents as f64) / 100.0,
         "baseInicial": (opening_cents as f64) / 100.0,
-        "fechaApertura": opened_at,
+        "fechaApertura": opened_at_utc,
         "fechaCierre": closed_at,
         "observaciones": input.notes.clone().unwrap_or_default(),
         "totalVentas": (summary.total_sales_cents as f64) / 100.0,
@@ -628,17 +641,20 @@ pub fn close_shift_in_conn(
         "totalBanco": ((summary.transfer_sales_cents + customer_payments_banco_cents) as f64) / 100.0,
         "totalTarjeta": ((summary.card_sales_cents + customer_payments_tarjeta_cents) as f64) / 100.0,
         "totalDigital": ((summary.other_sales_cents + customer_payments_digital_cents) as f64) / 100.0,
+        "totalCredito": (summary.credit_sales_cents as f64) / 100.0,
         "totalDevolucionesEfectivo": (cash_returns_cents as f64) / 100.0,
         "totalEntradasEfectivo": (summary.cash_in_cents as f64) / 100.0,
         "totalSalidasEfectivo": (summary.cash_out_cents as f64) / 100.0,
         "totalIva": (summary.total_tax_cents as f64) / 100.0
     });
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO sync_queue (entity_type, entity_id, payload, status)
          VALUES ('cash_session', ?1, ?2, 'pending')",
         params![shift_id, sync_payload.to_string()],
     )?;
+
+    tx.commit()?;
 
     Ok(CashShift {
         id: shift_id,
@@ -665,8 +681,8 @@ pub async fn close_shift(
     input: CloseShiftInput,
 ) -> AppResult<CashShift> {
     let (closed_shift, cfg, erp_user_id, pending_sales_or_payments, queued_payload_str) = {
-        let conn = db.conn()?;
-        let closed = close_shift_in_conn(&conn, &input)?;
+        let mut conn = db.conn()?;
+        let closed = close_shift_in_conn(&mut conn, &input)?;
         let cfg = resolve_erp_config(&conn);
         let erp_uid: Option<String> = conn
             .query_row(
@@ -908,9 +924,11 @@ pub fn record_cash_movement_in_conn(
         (kind.as_str(), category.as_str()),
         ("IN", "REFUERZO_BASE")
             | ("IN", "OTRO_INGRESO")
+            | ("IN", "DEPOSITO_ENVASE")
             | ("OUT", "SANGRIA")
             | ("OUT", "GASTO_MENOR")
             | ("OUT", "PAGO_PROVEEDOR")
+            | ("OUT", "DEVOLUCION_ENVASE")
     );
     if !valid_category {
         return Err(AppError::Validation(format!(
@@ -1312,7 +1330,7 @@ mod tests {
 
         // 5. Cerrar turno declarando exactamente $85.000 -> Diferencia = 0
         let closed = close_shift_in_conn(
-            &conn,
+            &mut conn,
             &CloseShiftInput {
                 declared_cents: 8500000,
                 notes: Some("Cuadre perfecto".into()),
@@ -1400,7 +1418,7 @@ mod tests {
         assert_eq!(summary.expected_cash_cents, 5000000);
 
         let closed = close_shift_in_conn(
-            &conn,
+            &mut conn,
             &CloseShiftInput {
                 declared_cents: 5000000,
                 notes: None,
@@ -1547,7 +1565,7 @@ mod tests {
 
         // 5. Cerrar turno con $40.000 declarados -> diferencia 0 y payload incluye entradas/salidas
         let closed = close_shift_in_conn(
-            &conn,
+            &mut conn,
             &CloseShiftInput {
                 declared_cents: 4000000,
                 notes: Some("Cuadre perfecto con sangría".into()),

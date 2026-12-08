@@ -103,6 +103,8 @@ pub struct ShiftSummary {
     pub cash_sales_cents: i64,
     pub card_sales_cents: i64,
     pub transfer_sales_cents: i64,
+    #[serde(default)]
+    pub credit_sales_cents: i64,
     pub other_sales_cents: i64,
     pub customer_payments_cash_cents: i64,
     pub customer_payments_other_cents: i64,

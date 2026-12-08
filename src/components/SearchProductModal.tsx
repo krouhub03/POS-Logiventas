@@ -957,7 +957,7 @@ export function SearchProductModal({
                       onClick={() => handleSelectProduct(p)}
                       className={`group relative p-3 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between select-none ${
                         isSelected
-                          ? "bg-sky-50/70 dark:bg-sky-950/40 border-sky-500 dark:border-sky-400 ring-2 ring-sky-500/30 shadow-md scale-[1.01]"
+                          ? "bg-sky-200/80 dark:bg-sky-950/40 border-sky-600 dark:border-sky-400 ring-2 ring-sky-600/40 shadow-md scale-[1.01]"
                           : "bg-white dark:bg-slate-900 border-slate-200/90 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-sm"
                       }`}
                     >
@@ -1154,8 +1154,8 @@ export function SearchProductModal({
                         onClick={() => handleSelectProduct(p)}
                         className={`cursor-pointer transition-colors ${
                           isSelected
-                            ? "bg-sky-50/90 dark:bg-sky-950/40 text-slate-900 dark:text-white border-l-4 border-l-sky-500 font-semibold"
-                            : "hover:bg-slate-50/80 dark:hover:bg-slate-800/40 text-slate-700 dark:text-slate-300"
+                            ? "bg-sky-200/85 dark:bg-sky-950/40 text-slate-950 dark:text-white border-l-4 border-l-sky-600 font-semibold"
+                            : "hover:bg-slate-100/80 dark:hover:bg-slate-800/40 text-slate-700 dark:text-slate-300"
                         }`}
                       >
                         {/* TIPO / FOTO */}

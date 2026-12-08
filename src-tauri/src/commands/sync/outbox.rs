@@ -875,7 +875,10 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
 
                         let (status, err) = resultados_map.get(&uuid)
                             .cloned()
-                            .unwrap_or_else(|| ("synced".to_string(), None));
+                            .unwrap_or_else(|| (
+                                "omitted_partial".to_string(),
+                                Some("Omitido por corte preventivo de lote ERP; se reintentará".to_string()),
+                            ));
 
                         if status == "synced" || status == "skipped" {
                             let _ = conn.execute(
@@ -883,6 +886,11 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                                 params![id],
                             );
                             total_synced += 1;
+                        } else if status == "omitted_partial" {
+                            let _ = conn.execute(
+                                "UPDATE sync_queue SET status = 'pending', last_error = ?1 WHERE id = ?2",
+                                params![err, id],
+                            );
                         } else {
                             let err_msg = err.unwrap_or_else(|| "Error al procesar movimiento de inventario".to_string());
                             let _ = conn.execute(
@@ -1004,7 +1012,10 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                             let (status, err) = resultados_map
                                 .get(&client_tx_id)
                                 .cloned()
-                                .unwrap_or_else(|| ("synced".to_string(), None));
+                                .unwrap_or_else(|| (
+                                    "omitted_partial".to_string(),
+                                    Some("Omitido por corte preventivo de lote ERP; se reintentará".to_string()),
+                                ));
 
                             if status == "synced" || status == "updated" || status == "skipped" {
                                 let _ = conn.execute(
@@ -1016,12 +1027,21 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                                     params![entity_id],
                                 );
                                 total_synced += 1;
+                            } else if status == "omitted_partial" {
+                                let _ = conn.execute(
+                                    "UPDATE sync_queue SET status = 'pending', last_error = ?1 WHERE id = ?2",
+                                    params![err, queue_id],
+                                );
                             } else {
                                 let err_msg = err.unwrap_or_else(|| {
                                     "Error al procesar movimiento de caja en ERP".to_string()
                                 });
                                 let _ = conn.execute(
-                                    "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
+                                    "UPDATE sync_queue
+                                     SET attempts = attempts + 1,
+                                         last_error = ?1,
+                                         status = CASE WHEN attempts + 1 >= 10 THEN 'failed' ELSE status END
+                                     WHERE id = ?2",
                                     params![err_msg, queue_id],
                                 );
                                 total_failed += 1;

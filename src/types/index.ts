@@ -537,9 +537,11 @@ export type CashMovementKind = "IN" | "OUT";
 export type CashMovementCategory =
   | "REFUERZO_BASE"
   | "OTRO_INGRESO"
+  | "DEPOSITO_ENVASE"
   | "SANGRIA"
   | "GASTO_MENOR"
-  | "PAGO_PROVEEDOR";
+  | "PAGO_PROVEEDOR"
+  | "DEVOLUCION_ENVASE";
 
 export interface CashMovement {
   id: number;
@@ -593,6 +595,7 @@ export interface ShiftSummary {
   cashSalesCents: number;
   cardSalesCents: number;
   transferSalesCents: number;
+  creditSalesCents?: number;
   otherSalesCents: number;
   customerPaymentsCashCents: number;
   customerPaymentsOtherCents: number;
