@@ -4,7 +4,7 @@ import { formatCents } from "../lib/money";
 import { calcProductPvpCents } from "../lib/pricing";
 import { parseTags } from "../lib/tags";
 import { resolveProductImageSrc, getDefaultProductImage } from "../lib/images";
-import type { Product, ProductTag, PinnedFilter } from "../types";
+import type { Product, ProductTag, PinnedFilter, CategoryDetailed } from "../types";
 
 interface SearchProductModalProps {
   isOpen: boolean;
@@ -54,7 +54,7 @@ export function SearchProductModal({
   const [loadingMore, setLoadingMore] = useState(false);
 
   const [dbTags, setDbTags] = useState<ProductTag[]>([]);
-  const [categories, setCategories] = useState<string[]>([]);
+  const [categoriesDetailed, setCategoriesDetailed] = useState<CategoryDetailed[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   // Filtros activos
@@ -96,8 +96,11 @@ export function SearchProductModal({
     inputRef.current?.focus();
   };
 
-  // Desplegables
+  // Desplegables y estado de navegación 100% por teclado en Categorías / Subcategorías
   const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
+  const [catNavColumn, setCatNavColumn] = useState<"root" | "sub">("root");
+  const [catRootIdx, setCatRootIdx] = useState(0);
+  const [catSubIdx, setCatSubIdx] = useState(0);
   const [isTagDropdownOpen, setIsTagDropdownOpen] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
@@ -225,17 +228,18 @@ export function SearchProductModal({
 
       Promise.all([
         api.tags.list().catch(() => []),
-        api.categories.list().catch(() => []),
+        api.categories.listDetailed().catch(() => [] as CategoryDetailed[]),
       ])
-        .then(([tags, cats]) => {
+        .then(([tags, catsDetailed]) => {
           setDbTags(tags);
-          setCategories(cats);
+          const activeCats = catsDetailed.filter((c) => c.active);
+          setCategoriesDetailed(activeCats);
 
           // Filtrar estrictamente los filtros frecuentes para que SOLO permanezcan categorías existentes en la BD
           setPinnedFilters((prev) => {
             const valid = prev.filter((f) => {
               if (f.type === "category") {
-                return cats.some((c) => c.toLowerCase() === f.value.toLowerCase());
+                return activeCats.some((c) => c.name.toLowerCase() === f.value.toLowerCase());
               }
               if (f.type === "tag") {
                 return tags.some((t) => t.name.toLowerCase() === f.value.toLowerCase());
@@ -282,16 +286,68 @@ export function SearchProductModal({
     return map;
   }, [dbTags]);
 
-  // Lista de categorías únicas disponibles
-  const availableCategories = useMemo(() => {
-    const set = new Set<string>(categories);
-    for (const p of products) {
-      if (p.categoryName && p.categoryName.trim()) {
-        set.add(p.categoryName.trim());
+  // Estructura jerárquica de Categorías (Nivel 1) y Subcategorías (Nivel 2)
+  const rootCategories = useMemo(() => {
+    const roots = categoriesDetailed
+      .filter((c) => !c.parentId)
+      .sort((a, b) => a.name.localeCompare(b.name, "es"));
+    const subsByParent = new Map<number, CategoryDetailed[]>();
+    for (const c of categoriesDetailed) {
+      if (!c.parentId) continue;
+      const list = subsByParent.get(c.parentId) ?? [];
+      list.push(c);
+      subsByParent.set(c.parentId, list);
+    }
+    return roots.map((r) => {
+      const subs = (subsByParent.get(r.id) ?? []).sort((a, b) => a.name.localeCompare(b.name, "es"));
+      const totalProducts = r.productCount + subs.reduce((acc, s) => acc + s.productCount, 0);
+      return { ...r, subs, totalProducts };
+    });
+  }, [categoriesDetailed]);
+
+  const categoryParentNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of categoriesDetailed) {
+      if (c.parentName) {
+        map.set(c.name.toLowerCase().trim(), c.parentName);
       }
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [categories, products]);
+    return map;
+  }, [categoriesDetailed]);
+
+  const activeRootCategory = rootCategories[catRootIdx] ?? null;
+
+  const openCategoryMenu = useCallback(() => {
+    setIsTagDropdownOpen(false);
+    setIsCategoryDropdownOpen(true);
+    setCatNavColumn("root");
+    if (selectedCategory && rootCategories.length > 0) {
+      const lowerSel = selectedCategory.toLowerCase();
+      const rootMatchIdx = rootCategories.findIndex(
+        (r) =>
+          r.name.toLowerCase() === lowerSel ||
+          r.subs.some((s) => s.name.toLowerCase() === lowerSel)
+      );
+      if (rootMatchIdx >= 0) {
+        setCatRootIdx(rootMatchIdx);
+        const subIdx = rootCategories[rootMatchIdx].subs.findIndex(
+          (s) => s.name.toLowerCase() === lowerSel
+        );
+        if (subIdx >= 0) {
+          setCatNavColumn("sub");
+          setCatSubIdx(subIdx + 1);
+          return;
+        }
+      }
+    }
+    setCatSubIdx(0);
+  }, [selectedCategory, rootCategories]);
+
+  useEffect(() => {
+    if (!isCategoryDropdownOpen) return;
+    const id = catNavColumn === "root" ? `cat-root-${catRootIdx}` : `cat-sub-${catSubIdx}`;
+    document.getElementById(id)?.scrollIntoView({ block: "nearest" });
+  }, [isCategoryDropdownOpen, catNavColumn, catRootIdx, catSubIdx]);
 
   // Lista de tags únicos disponibles
   const availableTags = useMemo(() => {
@@ -386,10 +442,105 @@ export function SearchProductModal({
     }
   };
 
-  // Atajos de teclado globales (Escape y Enter siempre activos)
+  // Atajos de teclado globales (F2 abre categorías; Escape y Enter respetan el panel de categorías abierto)
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "F2") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (isCategoryDropdownOpen) {
+          setIsCategoryDropdownOpen(false);
+          inputRef.current?.focus();
+        } else {
+          openCategoryMenu();
+        }
+        return;
+      }
+
+      // Navegación 100% por teclado dentro del panel de Categorías / Subcategorías
+      if (isCategoryDropdownOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setIsCategoryDropdownOpen(false);
+          inputRef.current?.focus();
+          return;
+        }
+        if (rootCategories.length === 0) return;
+
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (catNavColumn === "root") {
+            setCatRootIdx((prev) => (prev + 1) % rootCategories.length);
+            setCatSubIdx(0);
+          } else {
+            const subTotal = (activeRootCategory?.subs.length ?? 0) + 1;
+            setCatSubIdx((prev) => (prev + 1) % subTotal);
+          }
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (catNavColumn === "root") {
+            setCatRootIdx((prev) => (prev - 1 + rootCategories.length) % rootCategories.length);
+            setCatSubIdx(0);
+          } else {
+            const subTotal = (activeRootCategory?.subs.length ?? 0) + 1;
+            setCatSubIdx((prev) => (prev - 1 + subTotal) % subTotal);
+          }
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          if (catNavColumn === "root" && activeRootCategory && activeRootCategory.subs.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            setCatNavColumn("sub");
+            setCatSubIdx(0);
+          }
+          return;
+        }
+        if (e.key === "ArrowLeft") {
+          if (catNavColumn === "sub") {
+            e.preventDefault();
+            e.stopPropagation();
+            setCatNavColumn("root");
+          }
+          return;
+        }
+        if (e.key === "Enter") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (activeRootCategory) {
+            const targetName =
+              catNavColumn === "sub" && catSubIdx > 0
+                ? activeRootCategory.subs[catSubIdx - 1]?.name ?? activeRootCategory.name
+                : activeRootCategory.name;
+            setSelectedCategory((prev) =>
+              prev?.toLowerCase() === targetName.toLowerCase() ? null : targetName
+            );
+            setIsCategoryDropdownOpen(false);
+            inputRef.current?.focus();
+          }
+          return;
+        }
+        if (e.key.toLowerCase() === "p" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (activeRootCategory) {
+            e.preventDefault();
+            e.stopPropagation();
+            const targetName =
+              catNavColumn === "sub" && catSubIdx > 0
+                ? activeRootCategory.subs[catSubIdx - 1]?.name ?? activeRootCategory.name
+                : activeRootCategory.name;
+            togglePinFilter("category", targetName);
+          }
+          return;
+        }
+        return;
+      }
+
       if (e.key === "Escape") {
         e.preventDefault();
         if (hasActiveFilters) {
@@ -404,12 +555,26 @@ export function SearchProductModal({
         }
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [isOpen, hasActiveFilters, products, selectedIndex, onClose]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [
+    isOpen,
+    isCategoryDropdownOpen,
+    catNavColumn,
+    catRootIdx,
+    catSubIdx,
+    rootCategories,
+    activeRootCategory,
+    hasActiveFilters,
+    products,
+    selectedIndex,
+    onClose,
+    openCategoryMenu,
+  ]);
 
   // Manejo de atajos de teclado
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isCategoryDropdownOpen) return;
     if (viewMode === "cards") {
       if (e.key === "ArrowRight") {
         e.preventDefault();
@@ -667,77 +832,244 @@ export function SearchProductModal({
 
           {/* Botones de Categoría, Etiqueta y Limpiar */}
           <div className="flex items-center gap-2">
-            {/* Desplegable de Categoría */}
+            {/* Desplegable jerárquico de Categorías y Subcategorías (100% navegable por teclado con F2) */}
             <div className="relative" ref={categoryMenuRef}>
               <button
                 type="button"
                 onClick={() => {
-                  setIsCategoryDropdownOpen((prev) => !prev);
-                  setIsTagDropdownOpen(false);
+                  if (isCategoryDropdownOpen) {
+                    setIsCategoryDropdownOpen(false);
+                    inputRef.current?.focus();
+                  } else {
+                    openCategoryMenu();
+                  }
                 }}
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all shadow-xs cursor-pointer ${
                   selectedCategory
                     ? "bg-amber-50 dark:bg-amber-950/70 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300"
+                    : isCategoryDropdownOpen
+                    ? "bg-sky-50 dark:bg-sky-950/70 border-sky-400 dark:border-sky-600 text-sky-800 dark:text-sky-200"
                     : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                 }`}
               >
+                <kbd className="px-1 py-0.2 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded text-[9px] font-mono text-slate-500">
+                  F2
+                </kbd>
                 <span>{selectedCategory ? `📁 ${selectedCategory}` : "+ Categoría"}</span>
                 <span className="text-[9px] text-slate-400">▼</span>
               </button>
 
               {isCategoryDropdownOpen && (
-                <div className="absolute right-0 top-full mt-1.5 w-60 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl z-40 p-2 animate-in fade-in zoom-in-95">
-                  <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-2 py-1 border-b border-slate-100 dark:border-slate-800 mb-1">
-                    Filtrar por Categoría
-                  </div>
-                  <div className="max-h-52 overflow-y-auto space-y-0.5">
-                    {availableCategories.length === 0 ? (
-                      <div className="text-slate-400 text-xs italic p-3 text-center">
-                        Sin categorías registradas
-                      </div>
-                    ) : (
-                      availableCategories.map((cat) => {
-                        const isPinned = pinnedFilters.some(
-                          (f) => f.type === "category" && f.value.toLowerCase() === cat.toLowerCase()
-                        );
-                        const isSelected = selectedCategory?.toLowerCase() === cat.toLowerCase();
-                        return (
-                          <div
-                            key={cat}
-                            className={`flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition-colors ${
-                              isSelected
-                                ? "bg-amber-50 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 font-bold"
-                                : "hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-300"
-                            }`}
-                          >
-                            <span
-                              className="flex-1 truncate"
-                              onClick={() => {
-                                setSelectedCategory(isSelected ? null : cat);
-                                setIsCategoryDropdownOpen(false);
-                                inputRef.current?.focus();
-                              }}
-                            >
-                              📁 {cat}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                togglePinFilter("category", cat);
-                              }}
-                              className={`p-1 rounded-md text-xs cursor-pointer ${
-                                isPinned ? "text-amber-500" : "text-slate-300 hover:text-amber-500"
-                              }`}
-                              title={isPinned ? "Desanclar de frecuentes" : "Anclar a frecuentes"}
-                            >
-                              📌
-                            </button>
+                <div className="absolute right-0 top-full mt-1.5 w-[520px] max-w-[90vw] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl z-40 overflow-hidden animate-in fade-in zoom-in-95">
+                  {rootCategories.length === 0 ? (
+                    <div className="text-slate-400 text-xs italic p-6 text-center">
+                      Sin categorías registradas
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-12 divide-x divide-slate-100 dark:divide-slate-800">
+                        {/* Columna Izquierda: Categorías Principales */}
+                        <div className="col-span-5 p-2 bg-slate-50/40 dark:bg-slate-950/40">
+                          <div className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider px-2 py-1 mb-1 flex items-center justify-between">
+                            <span>Categorías</span>
+                            <span className="text-[9px] font-mono">{rootCategories.length}</span>
                           </div>
-                        );
-                      })
-                    )}
-                  </div>
+                          <div className="max-h-72 overflow-y-auto space-y-0.5 pr-0.5">
+                            {rootCategories.map((root, idx) => {
+                              const isHighlighted = idx === catRootIdx;
+                              const isFocusedCol = catNavColumn === "root" && isHighlighted;
+                              const isSelected =
+                                selectedCategory?.toLowerCase() === root.name.toLowerCase();
+                              const isPinned = pinnedFilters.some(
+                                (f) =>
+                                  f.type === "category" &&
+                                  f.value.toLowerCase() === root.name.toLowerCase()
+                              );
+                              return (
+                                <div
+                                  key={root.id}
+                                  id={`cat-root-${idx}`}
+                                  onMouseEnter={() => {
+                                    setCatRootIdx(idx);
+                                    setCatSubIdx(0);
+                                  }}
+                                  className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-xl text-xs cursor-pointer transition-colors ${
+                                    isFocusedCol
+                                      ? "bg-sky-100 dark:bg-sky-900/60 text-sky-950 dark:text-white font-bold ring-1 ring-sky-400/70"
+                                      : isHighlighted
+                                      ? "bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                                      : isSelected
+                                      ? "bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 font-bold"
+                                      : "text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 font-medium"
+                                  }`}
+                                >
+                                  <span
+                                    className="flex-1 truncate flex items-center gap-1.5"
+                                    onClick={() => {
+                                      setSelectedCategory(isSelected ? null : root.name);
+                                      setIsCategoryDropdownOpen(false);
+                                      inputRef.current?.focus();
+                                    }}
+                                  >
+                                    <span>📁</span>
+                                    <span className="truncate">{root.name}</span>
+                                  </span>
+                                  <div className="flex items-center gap-0.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        togglePinFilter("category", root.name);
+                                      }}
+                                      className={`p-0.5 rounded text-[11px] cursor-pointer ${
+                                        isPinned
+                                          ? "text-rose-500"
+                                          : "text-slate-300 hover:text-rose-500"
+                                      }`}
+                                      title={isPinned ? "Desanclar" : "Fijar en frecuentes (tecla P)"}
+                                    >
+                                      📌
+                                    </button>
+                                    {root.subs.length > 0 && (
+                                      <span className="text-[11px] text-slate-400 pl-0.5">›</span>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Columna Derecha: Subcategorías de la Categoría activa */}
+                        <div className="col-span-7 p-2 bg-white dark:bg-slate-900">
+                          <div className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider px-2 py-1 mb-1 truncate">
+                            {activeRootCategory
+                              ? `Subcategorías · ${activeRootCategory.name}`
+                              : "Subcategorías"}
+                          </div>
+                          {activeRootCategory && (
+                            <div className="max-h-72 overflow-y-auto space-y-0.5 pr-0.5">
+                              {/* Opción 0: Ver todo en la categoría principal */}
+                              <div
+                                id="cat-sub-0"
+                                onMouseEnter={() => {
+                                  setCatNavColumn("sub");
+                                  setCatSubIdx(0);
+                                }}
+                                onClick={() => {
+                                  const isSel =
+                                    selectedCategory?.toLowerCase() ===
+                                    activeRootCategory.name.toLowerCase();
+                                  setSelectedCategory(isSel ? null : activeRootCategory.name);
+                                  setIsCategoryDropdownOpen(false);
+                                  inputRef.current?.focus();
+                                }}
+                                className={`flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors mb-1 ${
+                                  catNavColumn === "sub" && catSubIdx === 0
+                                    ? "bg-emerald-100 dark:bg-emerald-900/60 text-emerald-900 dark:text-emerald-100 ring-1 ring-emerald-400"
+                                    : "bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/80"
+                                }`}
+                              >
+                                <span className="truncate">
+                                  Ver todo en {activeRootCategory.name}
+                                </span>
+                                <span className="font-mono text-[11px] opacity-80 shrink-0 ml-2">
+                                  ({activeRootCategory.totalProducts})
+                                </span>
+                              </div>
+
+                              {activeRootCategory.subs.length === 0 ? (
+                                <div className="text-slate-400 text-[11px] italic px-2.5 py-4 text-center">
+                                  Sin subcategorías · Presiona Enter para filtrar esta categoría
+                                </div>
+                              ) : (
+                                activeRootCategory.subs.map((sub, sIdx) => {
+                                  const navIdx = sIdx + 1;
+                                  const isFocusedSub = catNavColumn === "sub" && catSubIdx === navIdx;
+                                  const isSelected =
+                                    selectedCategory?.toLowerCase() === sub.name.toLowerCase();
+                                  const isPinned = pinnedFilters.some(
+                                    (f) =>
+                                      f.type === "category" &&
+                                      f.value.toLowerCase() === sub.name.toLowerCase()
+                                  );
+                                  return (
+                                    <div
+                                      key={sub.id}
+                                      id={`cat-sub-${navIdx}`}
+                                      onMouseEnter={() => {
+                                        setCatNavColumn("sub");
+                                        setCatSubIdx(navIdx);
+                                      }}
+                                      className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-xl text-xs cursor-pointer transition-colors ${
+                                        isFocusedSub
+                                          ? "bg-sky-100 dark:bg-sky-900/60 text-sky-950 dark:text-white font-bold ring-1 ring-sky-400/70"
+                                          : isSelected
+                                          ? "bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 font-bold"
+                                          : "text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 font-medium"
+                                      }`}
+                                    >
+                                      <span
+                                        className="flex-1 truncate flex items-center gap-1.5"
+                                        onClick={() => {
+                                          setSelectedCategory(isSelected ? null : sub.name);
+                                          setIsCategoryDropdownOpen(false);
+                                          inputRef.current?.focus();
+                                        }}
+                                      >
+                                        <span className="text-slate-400">↳</span>
+                                        <span className="truncate">{sub.name}</span>
+                                        <span className="text-[10px] text-slate-400 font-mono">
+                                          ({sub.productCount})
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          togglePinFilter("category", sub.name);
+                                        }}
+                                        className={`p-0.5 rounded text-[11px] cursor-pointer ${
+                                          isPinned
+                                            ? "text-rose-500"
+                                            : "text-slate-300 hover:text-rose-500"
+                                        }`}
+                                        title={isPinned ? "Desanclar" : "Fijar en frecuentes (tecla P)"}
+                                      >
+                                        📌
+                                      </button>
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Barra de atajos de teclado dentro del panel */}
+                      <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500 dark:text-slate-400 font-semibold">
+                        <span>
+                          <kbd className="px-1 py-0.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded font-mono">↑↓</kbd> Mover
+                        </span>
+                        <span>
+                          <kbd className="px-1 py-0.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded font-mono">→</kbd> Subcategorías
+                        </span>
+                        <span>
+                          <kbd className="px-1 py-0.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded font-mono">←</kbd> Categorías
+                        </span>
+                        <span>
+                          <kbd className="px-1 py-0.5 bg-emerald-50 dark:bg-emerald-950 border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 rounded font-mono">Enter</kbd> Filtrar
+                        </span>
+                        <span>
+                          <kbd className="px-1 py-0.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded font-mono">P</kbd> Fijar
+                        </span>
+                        <span>
+                          <kbd className="px-1 py-0.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded font-mono">Esc</kbd> Cerrar
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1244,9 +1576,29 @@ export function SearchProductModal({
                           )}
                         </td>
 
-                        {/* CATEGORÍA */}
+                        {/* CATEGORÍA / SUBCATEGORÍA */}
                         <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400 font-medium text-xs">
-                          {p.categoryName || "General"}
+                          {p.categoryName ? (
+                            (() => {
+                              const parent = categoryParentNameMap.get(
+                                p.categoryName.toLowerCase().trim()
+                              );
+                              return parent ? (
+                                <div className="leading-tight">
+                                  <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate max-w-[140px]">
+                                    {parent} ›
+                                  </div>
+                                  <div className="font-bold text-slate-800 dark:text-slate-200 truncate max-w-[140px]">
+                                    {p.categoryName}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span>{p.categoryName}</span>
+                              );
+                            })()
+                          ) : (
+                            "General"
+                          )}
                         </td>
 
                         {/* PRECIO VENTA */}
@@ -1333,6 +1685,13 @@ export function SearchProductModal({
               <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
                 Agregar
               </span>
+            </span>
+
+            <span className="flex items-center gap-1.5">
+              <kbd className="px-2 py-0.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded text-[11px] font-mono font-bold text-slate-700 dark:text-slate-300 shadow-2xs">
+                F2
+              </kbd>
+              <span>Categorías</span>
             </span>
 
             <span className="flex items-center gap-1.5">

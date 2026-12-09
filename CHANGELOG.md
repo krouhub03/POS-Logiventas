@@ -5,6 +5,12 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.5] - 2026-12-08
+### Agregado
+- **Selector de Categorías y Subcategorías 100% Navegable por Teclado en F10 (`SearchProductModal.tsx`)**: nuevo panel desplegable en 2 columnas (`Categorías` → `Subcategorías`) con atajo directo **`F2`**, navegación con flechas (`↑↓` para moverse, `→` para entrar a subcategorías, `←` para volver a categorías), `Enter` para filtrar, `P` para fijar en `Frecuentes` (`Alt+1..9`) y visualización jerárquica `Categoría › Subcategoría` en la tabla de productos.
+
+---
+
 ## [0.4.4] - 2026-12-08
 ### Corregido
 - **Limpieza Automática de Categorías Obsoletas (`catalog.rs`)**: al sincronizar el catálogo con Metahabi ERP, las categorías locales que fueron renombradas o eliminadas en el ERP ahora se desactivan automáticamente (`active = 0`) para reflejar fielmente la jerarquía oficial de Categorías y Subcategorías.
