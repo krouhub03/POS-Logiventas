@@ -130,6 +130,7 @@ pub struct SaleReceipt {
 #[serde(rename_all = "camelCase")]
 pub struct SaleSummaryItem {
     pub id: i64,
+    pub remote_id: Option<String>,
     pub folio: String,
     pub customer_id: Option<i64>,
     pub customer_name: Option<String>,
@@ -147,6 +148,14 @@ pub struct SaleSummaryItem {
     pub returned_cents: i64,
     pub payment_summary: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSalesPage {
+    pub items: Vec<SaleSummaryItem>,
+    pub has_more: bool,
+    pub next_offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

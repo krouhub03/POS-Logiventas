@@ -55,6 +55,20 @@ export function ReceiptModal({
     }
   }, [isOpen, loadPrinterSettings]);
 
+  // Atajo Esc para cerrar el visor de ticket sin cerrar modales subyacentes
+  useEffect(() => {
+    if (!isOpen || isConfigOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKey, { capture: true });
+    return () => window.removeEventListener("keydown", handleKey, { capture: true });
+  }, [isOpen, isConfigOpen, onClose]);
+
   // Mantener actualizado el recibo si cambia la prop
   if (initialReceipt && initialReceipt.id !== currentReceipt?.id) {
     setCurrentReceipt(initialReceipt);

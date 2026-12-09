@@ -41,6 +41,7 @@ export function isAdminUser(user: CashierUser | null): boolean {
   if (!user || !user.active) return false;
   const roleUpper = (user.role || "").toUpperCase();
   const erpRoleUpper = (user.erpRoleCode || "").toUpperCase();
+  const profileUpper = (user.profileName || "").trim().toUpperCase();
   return (
     roleUpper === "SUPERADMINSAAS" ||
     roleUpper === "SUPERADMIN" ||
@@ -51,7 +52,9 @@ export function isAdminUser(user: CashierUser | null): boolean {
     erpRoleUpper === "SUPERADMIN" ||
     erpRoleUpper === "ADMIN_EMPRESA" ||
     erpRoleUpper === "ADMIN" ||
-    erpRoleUpper === "ADMINISTRADOR"
+    erpRoleUpper === "ADMINISTRADOR" ||
+    profileUpper === "ADMINISTRADOR" ||
+    profileUpper === "ADMIN"
   );
 }
 
@@ -59,7 +62,7 @@ export function isAdminUser(user: CashierUser | null): boolean {
  * Valida si un cajero/usuario cuenta con el permiso requerido.
  * Refleja exactamente la lógica Zero-Trust:
  * 1. SUPERADMINSAAS posee pase maestro irrestricto (*).
- * 2. Administradores (ADMIN / ADMIN_EMPRESA) siempre tienen acceso a la configuración del POS (F7).
+ * 2. Administradores (ADMIN / ADMIN_EMPRESA / perfil Administrador) siempre tienen acceso a la configuración del POS (F7).
  * 3. Permisos granulares evaluados contra la matriz sincronizada.
  */
 export function hasPermission(user: CashierUser | null, permission: PosPermission): boolean {
@@ -77,13 +80,17 @@ export function hasPermission(user: CashierUser | null, permission: PosPermissio
     return true;
   }
 
-  // 2. Verificación estricta de permisos granulares sincronizados desde el ERP
+  // 2. Administradores (ADMIN / ADMIN_EMPRESA / perfil Administrador) siempre pueden ingresar a configuración del POS (F7)
+  if (permission === "pos:configuracion" && isAdminUser(user)) {
+    return true;
+  }
+
+  // 3. Verificación estricta de permisos granulares sincronizados desde el ERP
   //    (respeta denegaciones explícitas configuradas por membresía incluso en ADMIN_EMPRESA)
   if (Array.isArray(user.permissions) && user.permissions.length > 0) {
     if (user.permissions.includes("*") || user.permissions.includes(permission)) {
       return true;
     }
-    // Garantizar que un ADMIN_EMPRESA sin perfil restrictivo pueda acceder a configuración básica si tiene '*' o el permiso
     return false;
   }
 

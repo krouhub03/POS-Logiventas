@@ -41,6 +41,7 @@ import type {
   ReconnectTerminalInput,
   CreateSaleReturnInput,
   SaleReturnDto,
+  RemoteSalesPage,
   SaleReceipt,
   SaleSummaryItem,
   SaveProductComponentItem,
@@ -191,11 +192,15 @@ export const api = {
         statusFilter: params?.statusFilter,
         limit: params?.limit,
       }),
-    listRemote: (params?: { query?: string; limit?: number }) =>
-      invoke<SaleSummaryItem[]>("list_remote_sales", {
+    listRemote: (params?: { query?: string; limit?: number; offset?: number; cajaId?: string }) =>
+      invoke<RemoteSalesPage>("list_remote_sales", {
         query: params?.query,
         limit: params?.limit,
+        offset: params?.offset,
+        cajaId: params?.cajaId,
       }),
+    getRemoteDetail: (remoteId: string) =>
+      invoke<SaleReceipt>("get_remote_sale_detail", { remoteId }),
     getDetail: (saleId: number) =>
       invoke<SaleReceipt>("get_sale_detail", { saleId }),
     reprintSale: (saleId: number) =>

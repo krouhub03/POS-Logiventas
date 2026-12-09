@@ -5,8 +5,8 @@ use tauri::State;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::models::sale::{
-    CreateSaleInput, CreateSaleReturnInput, SaleItemDto, SalePaymentDto, SaleReceipt,
-    SaleReturnDto, SaleReturnItemDto, SaleSummaryItem, TodaySalesSummary,
+    CreateSaleInput, CreateSaleReturnInput, RemoteSalesPage, SaleItemDto, SalePaymentDto,
+    SaleReceipt, SaleReturnDto, SaleReturnItemDto, SaleSummaryItem, TodaySalesSummary,
 };
 
 pub fn format_payment_method_label(method: &str, custom_name: Option<String>) -> String {
@@ -1033,6 +1033,7 @@ pub fn list_recent_sales(
 
         Ok(SaleSummaryItem {
             id: r.get(0)?,
+            remote_id: None,
             folio: r.get(1)?,
             customer_id: r.get(2)?,
             customer_name: r.get(3)?,
@@ -1060,54 +1061,141 @@ pub fn list_recent_sales(
     Ok(list)
 }
 
+pub(crate) fn ensure_cloud_history_access(
+    conn: &Connection,
+) -> AppResult<crate::erp_client::ErpConfig> {
+    if !crate::commands::sync::is_cloud_sync_allowed(conn) {
+        return Err(AppError::Validation(
+            "CLOUD_REQUIRED: El historial de ventas de todas las cajas requiere un plan con acceso Cloud.".into(),
+        ));
+    }
+    let cfg = crate::erp_client::resolve_erp_config(conn);
+    if !cfg.has_token() {
+        return Err(AppError::Validation(
+            "UNPAIRED: Vincula esta terminal a tu cuenta Cloud para consultar ventas de otras cajas.".into(),
+        ));
+    }
+    Ok(cfg)
+}
+
+async fn send_cloud_get_with_retry(
+    db: &Db,
+    erp_client: &crate::erp_client::ErpClient,
+    url: &str,
+    token: &str,
+    query_params: &[(&str, &str)],
+) -> AppResult<reqwest::Response> {
+    let mut active_token = token.to_string();
+    let mut resp = erp_client
+        .client()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(8))
+        .header("Authorization", format!("Bearer {active_token}"))
+        .query(query_params)
+        .send()
+        .await
+        .map_err(|_| {
+            AppError::Validation(
+                "OFFLINE: No se pudo conectar con la nube. Verifica tu conexión a internet.".into(),
+            )
+        })?;
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if crate::commands::auth::try_silent_reconnect(db).await {
+            if let Ok(conn) = db.conn() {
+                active_token = crate::erp_client::resolve_erp_config(&conn).token;
+            }
+            if !active_token.is_empty() {
+                resp = erp_client
+                    .client()
+                    .get(url)
+                    .timeout(std::time::Duration::from_secs(8))
+                    .header("Authorization", format!("Bearer {active_token}"))
+                    .query(query_params)
+                    .send()
+                    .await
+                    .map_err(|_| {
+                        AppError::Validation(
+                            "OFFLINE: No se pudo conectar con la nube. Verifica tu conexión a internet.".into(),
+                        )
+                    })?;
+            }
+        }
+    }
+
+    if resp.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
+        crate::commands::sync::pause_cloud_sync_on_402(db);
+        return Err(AppError::Validation(
+            "CLOUD_REQUIRED: Tu plan actual no incluye acceso al historial de ventas en la nube.".into(),
+        ));
+    }
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(AppError::Auth(
+            "Sesión Cloud expirada. Reconecta la terminal para consultar otras cajas.".into(),
+        ));
+    }
+
+    if !resp.status().is_success() {
+        return Err(AppError::Validation(format!(
+            "CLOUD_ERROR: El servidor respondió con error HTTP {}.",
+            resp.status().as_u16()
+        )));
+    }
+
+    Ok(resp)
+}
+
 #[tauri::command]
 pub async fn list_remote_sales(
     db: State<'_, Db>,
     erp_client: State<'_, crate::erp_client::ErpClient>,
     query: Option<String>,
     limit: Option<i64>,
-) -> AppResult<Vec<SaleSummaryItem>> {
+    offset: Option<i64>,
+    caja_id: Option<String>,
+) -> AppResult<RemoteSalesPage> {
     let cfg = {
         let conn = db.conn()?;
-        crate::erp_client::resolve_erp_config(&conn)
+        ensure_cloud_history_access(&conn)?
     };
 
-    if !cfg.has_token() {
-        return Ok(Vec::new());
-    }
-
     let url = cfg.endpoint("/api/pos/v1/sync/ventas");
-    let max_rows = limit.unwrap_or(50).clamp(1, 100).to_string();
+    let max_rows = limit.unwrap_or(30).clamp(1, 50);
+    let offset_val = offset.unwrap_or(0).max(0);
+    let max_rows_str = max_rows.to_string();
+    let offset_str = offset_val.to_string();
     let q_str = query.unwrap_or_default();
-    let mut query_params = vec![("limit", max_rows.as_str())];
+    let caja_str = caja_id.unwrap_or_default();
+
+    let mut query_params = vec![
+        ("limit", max_rows_str.as_str()),
+        ("offset", offset_str.as_str()),
+    ];
     if !q_str.trim().is_empty() {
         query_params.push(("query", q_str.trim()));
     }
+    if !caja_str.trim().is_empty() {
+        query_params.push(("cajaId", caja_str.trim()));
+    }
 
-    let resp = match erp_client
-        .client()
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(8))
-        .header("Authorization", format!("Bearer {}", cfg.token))
-        .query(&query_params)
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Ok(Vec::new()),
-    };
+    let resp = send_cloud_get_with_retry(&db, &erp_client, &url, &cfg.token, &query_params).await?;
 
     #[derive(Deserialize)]
     struct RemoteResponse {
         data: Option<RemoteData>,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct RemoteData {
         ventas: Option<Vec<RemoteSaleDto>>,
+        has_more: Option<bool>,
+        next_offset: Option<i64>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct RemoteSaleDto {
+        id: Option<String>,
         folio: String,
         cashier_name: Option<String>,
         customer_name: Option<String>,
@@ -1126,16 +1214,24 @@ pub async fn list_remote_sales(
         created_at: Option<String>,
     }
 
-    let parsed: RemoteResponse = resp.json().await.unwrap_or(RemoteResponse { data: None });
+    let parsed: RemoteResponse = resp.json().await.map_err(|_| {
+        AppError::Validation("CLOUD_ERROR: Respuesta inválida del servidor Cloud.".into())
+    })?;
+
     let mut list = Vec::new();
+    let mut has_more = false;
+    let mut next_offset = None;
 
     if let Some(data) = parsed.data {
+        has_more = data.has_more.unwrap_or(false);
+        next_offset = data.next_offset;
         if let Some(ventas) = data.ventas {
             for (idx, v) in ventas.into_iter().enumerate() {
                 let total_cents = v.total_cents.unwrap_or(0);
                 let paid_cents = v.paid_cents.unwrap_or(total_cents);
                 list.push(SaleSummaryItem {
-                    id: 900_000_000 + idx as i64,
+                    id: 900_000_000 + offset_val + idx as i64,
+                    remote_id: v.id,
                     folio: v.folio,
                     customer_id: None,
                     customer_name: v.customer_name,
@@ -1158,7 +1254,156 @@ pub async fn list_remote_sales(
         }
     }
 
-    Ok(list)
+    Ok(RemoteSalesPage {
+        items: list,
+        has_more,
+        next_offset,
+    })
+}
+
+#[tauri::command]
+pub async fn get_remote_sale_detail(
+    db: State<'_, Db>,
+    erp_client: State<'_, crate::erp_client::ErpClient>,
+    remote_id: String,
+) -> AppResult<SaleReceipt> {
+    let trimmed_id = remote_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(AppError::Validation("Identificador de venta remoto inválido".into()));
+    }
+
+    let cfg = {
+        let conn = db.conn()?;
+        ensure_cloud_history_access(&conn)?
+    };
+
+    let url = cfg.endpoint(&format!("/api/pos/v1/sync/ventas/{trimmed_id}"));
+    let resp = send_cloud_get_with_retry(&db, &erp_client, &url, &cfg.token, &[]).await?;
+
+    #[derive(Deserialize)]
+    struct RemoteDetailResponse {
+        data: Option<RemoteDetailData>,
+    }
+    #[derive(Deserialize)]
+    struct RemoteDetailData {
+        venta: Option<RemoteSaleDetailDto>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RemoteSaleDetailItemDto {
+        description: Option<String>,
+        quantity: Option<f64>,
+        unit_price_cents: Option<i64>,
+        discount_cents: Option<i64>,
+        tax_cents: Option<i64>,
+        total_cents: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RemoteSaleDetailPaymentDto {
+        method: Option<String>,
+        method_name: Option<String>,
+        amount_cents: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RemoteSaleDetailDto {
+        folio: String,
+        cashier_name: Option<String>,
+        customer_name: Option<String>,
+        customer_tax_id: Option<String>,
+        subtotal_cents: Option<i64>,
+        discount_cents: Option<i64>,
+        tax_cents: Option<i64>,
+        total_cents: Option<i64>,
+        paid_cents: Option<i64>,
+        change_cents: Option<i64>,
+        reprint_count: Option<i64>,
+        return_status: Option<String>,
+        returned_cents: Option<i64>,
+        created_at: Option<String>,
+        items: Option<Vec<RemoteSaleDetailItemDto>>,
+        payments: Option<Vec<RemoteSaleDetailPaymentDto>>,
+    }
+
+    let parsed: RemoteDetailResponse = resp.json().await.map_err(|_| {
+        AppError::Validation("CLOUD_ERROR: Respuesta inválida al obtener el detalle de la venta.".into())
+    })?;
+
+    let venta = parsed
+        .data
+        .and_then(|d| d.venta)
+        .ok_or_else(|| AppError::Validation("Venta remota no encontrada en la nube.".into()))?;
+
+    let total_cents = venta.total_cents.unwrap_or(0);
+    let paid_cents = venta.paid_cents.unwrap_or(total_cents);
+
+    let items: Vec<SaleItemDto> = venta
+        .items
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, it)| SaleItemDto {
+            id: (i + 1) as i64,
+            product_id: None,
+            sku: None,
+            barcode: None,
+            unit: None,
+            description: it.description.unwrap_or_else(|| "Producto POS".into()),
+            quantity: it.quantity.unwrap_or(1.0),
+            returned_quantity: 0.0,
+            unit_price_cents: it.unit_price_cents.unwrap_or(0),
+            discount_cents: it.discount_cents.unwrap_or(0),
+            tax_cents: it.tax_cents.unwrap_or(0),
+            total_cents: it.total_cents.unwrap_or(0),
+            is_service: false,
+            is_bundle: false,
+        })
+        .collect();
+
+    let payments: Vec<SalePaymentDto> = venta
+        .payments
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let method = p.method.unwrap_or_else(|| "cash".into());
+            let method_name = p
+                .method_name
+                .unwrap_or_else(|| format_payment_method_label(&method, None));
+            SalePaymentDto {
+                id: (i + 1) as i64,
+                method,
+                method_name,
+                amount_cents: p.amount_cents.unwrap_or(0),
+                reference: None,
+            }
+        })
+        .collect();
+
+    Ok(SaleReceipt {
+        id: 900_000_000,
+        folio: venta.folio,
+        customer_id: None,
+        customer_name: venta.customer_name,
+        customer_tax_id: venta.customer_tax_id,
+        cashier_name: venta.cashier_name,
+        subtotal_cents: venta.subtotal_cents.unwrap_or(total_cents),
+        discount_cents: venta.discount_cents.unwrap_or(0),
+        tax_cents: venta.tax_cents.unwrap_or(0),
+        total_cents,
+        paid_cents,
+        change_cents: venta.change_cents.unwrap_or((paid_cents - total_cents).max(0)),
+        reprint_count: venta.reprint_count.unwrap_or(0),
+        last_reprinted_at: None,
+        return_status: venta.return_status.unwrap_or_else(|| "none".into()),
+        returned_cents: venta.returned_cents.unwrap_or(0),
+        items_count: items.len(),
+        items,
+        payments,
+        returns: Vec::new(),
+        created_at: venta.created_at.unwrap_or_default(),
+    })
 }
 
 #[tauri::command]
@@ -2591,5 +2836,27 @@ mod tests {
             },
         );
         assert!(err.is_err(), "Debe rechazar venta cuando no hay turno abierto");
+    }
+
+    #[test]
+    fn test_cloud_history_access_requires_cloud_plan_and_pairing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+
+        // 1. Sin token vinculado -> UNPAIRED
+        let err_unpaired = ensure_cloud_history_access(&conn).unwrap_err();
+        assert!(err_unpaired.to_string().contains("UNPAIRED"));
+
+        // 2. Con token pero plan sin Cloud (permite_sync_cloud = 0) -> CLOUD_REQUIRED
+        crate::erp_client::set_setting(&conn, "terminal_token", "tok_test_123").unwrap();
+        crate::erp_client::set_setting(&conn, "permite_sync_cloud", "0").unwrap();
+        let err_cloud = ensure_cloud_history_access(&conn).unwrap_err();
+        assert!(err_cloud.to_string().contains("CLOUD_REQUIRED"));
+
+        // 3. Con token y plan Cloud habilitado (permite_sync_cloud = 1) -> Ok
+        crate::erp_client::set_setting(&conn, "permite_sync_cloud", "1").unwrap();
+        let cfg = ensure_cloud_history_access(&conn).unwrap();
+        assert_eq!(cfg.token, "tok_test_123");
     }
 }

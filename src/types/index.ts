@@ -395,6 +395,7 @@ export interface SaleReceipt {
 
 export interface SaleSummaryItem {
   id: number;
+  remoteId?: string | null;
   folio: string;
   customerId?: number | null;
   customerName?: string | null;
@@ -412,6 +413,12 @@ export interface SaleSummaryItem {
   returnedCents: number;
   paymentSummary: string;
   createdAt: string;
+}
+
+export interface RemoteSalesPage {
+  items: SaleSummaryItem[];
+  hasMore: boolean;
+  nextOffset?: number | null;
 }
 
 export interface CreateSaleReturnItemInput {
@@ -776,6 +783,8 @@ export interface PlanInfo {
   plan_expiration?: string; // ISO‑8601 date string
   plan_code?: string; // legacy code
   version: string;
+  permite_sync_cloud: boolean;
+  is_paired: boolean;
 }
 
 // ---------- Importación / Exportación Excel (Eleventa & Metahabi) ----------

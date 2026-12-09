@@ -12,6 +12,8 @@ pub struct PlanInfo {
     pub plan_expiration: Option<String>, // ISO-8601 date string
     pub plan_code: Option<String>,       // legacy code (e.g., "POS_FREE")
     pub version: String,
+    pub permite_sync_cloud: bool,
+    pub is_paired: bool,
 }
 
 /// Obtiene la información de licencia/plan almacenada en `settings`.
@@ -22,12 +24,19 @@ pub fn get_plan_info(db: State<'_, Db>) -> AppResult<PlanInfo> {
     let plan_expiration = get_setting(&conn, "plan_expiration");
     let plan_code = get_setting(&conn, "plan_codigo");
     let version = env!("CARGO_PKG_VERSION").to_string();
+    let cfg = resolve_erp_config(&conn);
+    let is_paired = cfg.has_token()
+        && get_setting(&conn, "pairing_status").as_deref() == Some("linked");
+    let permite_sync_cloud =
+        is_paired && crate::commands::sync::is_cloud_sync_allowed(&conn);
 
     Ok(PlanInfo {
         plan_type,
         plan_expiration,
         plan_code,
         version,
+        permite_sync_cloud,
+        is_paired,
     })
 }
 
