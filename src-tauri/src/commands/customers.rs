@@ -122,6 +122,8 @@ pub struct RecordCustomerPaymentInput {
     pub amount_cents: i64,
     pub reference: Option<String>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub client_tx_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,12 +418,21 @@ pub async fn update_customer_credit(
     Ok(updated)
 }
 
+fn payment_serial_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tauri::command]
 pub async fn record_customer_payment(
     db: State<'_, Db>,
     erp_client: State<'_, crate::erp_client::ErpClient>,
     input: RecordCustomerPaymentInput,
 ) -> Result<CustomerPaymentDto, String> {
+    // Serializar llamadas concurrentes al registro de abonos para evitar condiciones de carrera
+    // durante las esperas de red previas a la transacción SQLite (hasta 8s).
+    let _guard = payment_serial_lock().lock().await;
+
     // 1. Empujar primero cualquier venta fiada o abono pendiente en el outbox local (timeout acotado)
     //    para que ventas recién hechas ya estén reflejadas en el ERP antes de consultar el saldo vivo.
     let _ = tokio::time::timeout(
@@ -567,6 +578,42 @@ fn infer_payment_method_type(code_or_id: Option<&str>, name: &str) -> String {
     }
 }
 
+fn load_customer_payment_by_id(
+    conn: &rusqlite::Connection,
+    payment_id: i64,
+) -> Result<CustomerPaymentDto, String> {
+    conn.query_row(
+        "SELECT cp.id, cp.folio, cp.customer_id, c.name, cp.session_id, cp.user_id, \
+                cp.payment_method_id, COALESCE(pm.name, cp.method_name, 'Efectivo'), cp.amount_cents, \
+                cp.previous_balance_cents, cp.new_balance_cents, cp.reference, cp.notes, \
+                COALESCE(datetime(cp.created_at, 'localtime'), cp.created_at) \
+         FROM customer_payments cp \
+         JOIN customers c ON c.id = cp.customer_id \
+         LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id \
+         WHERE cp.id = ?1",
+        params![payment_id],
+        |r| {
+            Ok(CustomerPaymentDto {
+                id: r.get(0)?,
+                folio: r.get(1)?,
+                customer_id: r.get(2)?,
+                customer_name: r.get(3)?,
+                session_id: r.get(4)?,
+                user_id: r.get(5)?,
+                payment_method_id: r.get(6)?,
+                method: r.get(7)?,
+                amount_cents: r.get(8)?,
+                previous_balance_cents: r.get(9)?,
+                new_balance_cents: r.get(10)?,
+                reference: r.get(11)?,
+                notes: r.get(12)?,
+                created_at: r.get(13)?,
+            })
+        },
+    )
+    .map_err(|e| format!("Error consultando recibo de abono existente {}: {}", payment_id, e))
+}
+
 pub fn record_customer_payment_in_conn(
     conn: &mut rusqlite::Connection,
     input: RecordCustomerPaymentInput,
@@ -575,7 +622,51 @@ pub fn record_customer_payment_in_conn(
         return Err("El monto del abono debe ser mayor a 0".into());
     }
 
+    let clean_client_tx_id: Option<String> = input
+        .client_tx_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    // 0. Idempotencia estricta por client_tx_id (anti-replay / reintentos)
+    if let Some(ref tx_id) = clean_client_tx_id {
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM customer_payments WHERE client_tx_id = ?1 LIMIT 1",
+                params![tx_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(eid) = existing_id {
+            eprintln!(
+                "[record_customer_payment] Idempotencia activada: abono existente id={} para client_tx_id={}",
+                eid, tx_id
+            );
+            return load_customer_payment_by_id(&tx, eid);
+        }
+    }
+
+    // 0.5 Protección anti-ráfaga: evitar doble registro idéntico del mismo cliente y monto en <= 10s
+    // cuando llega sin client_tx_id coincidente (ej. doble envío accidental o ráfaga de clicks)
+    let recent_dup_folio: Option<String> = tx
+        .query_row(
+            "SELECT folio FROM customer_payments \
+             WHERE customer_id = ?1 AND amount_cents = ?2 \
+               AND created_at >= datetime('now', '-10 seconds') \
+             ORDER BY id DESC LIMIT 1",
+            params![input.customer_id, input.amount_cents],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(dup_folio) = recent_dup_folio {
+        return Err(format!(
+            "Ya se registró un abono idéntico por este monto hace unos segundos (Recibo {}). Espere unos instantes antes de registrar otro abono igual.",
+            dup_folio
+        ));
+    }
 
     // 1. Obtener datos actuales del cliente y reconciliar contra mayor neto local/remoto
     let (customer_name, _raw_db_balance, customer_erp_id, customer_tax_id): (String, i64, Option<String>, Option<String>) = tx
@@ -714,13 +805,13 @@ pub fn record_customer_payment_in_conn(
         }
     };
 
-    // 5. Registrar en customer_payments con marca temporal UTC estándar (`datetime('now')`)
+    // 5. Registrar en customer_payments con marca temporal UTC estándar (`datetime('now')`) y client_tx_id único
     tx.execute(
         "INSERT INTO customer_payments (
             folio, customer_id, session_id, user_id, payment_method_id,
             method_name, method_type, amount_cents, previous_balance_cents,
-            new_balance_cents, reference, notes, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))",
+            new_balance_cents, reference, notes, client_tx_id, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'))",
         params![
             folio,
             input.customer_id,
@@ -734,6 +825,7 @@ pub fn record_customer_payment_in_conn(
             new_balance_cents,
             input.reference.as_deref().map(str::trim),
             input.notes.as_deref().map(str::trim),
+            clean_client_tx_id,
         ],
     )
     .map_err(|e| format!("Error guardando recibo de abono: {}", e))?;
@@ -763,6 +855,7 @@ pub fn record_customer_payment_in_conn(
     // 6. Encolar en sync_queue para reportar el ingreso a tesorería en el ERP
     let sync_payload = serde_json::json!({
         "localPaymentId": payment_id,
+        "clientTxId": clean_client_tx_id,
         "folio": folio,
         "customerId": input.customer_id,
         "customerErpId": customer_erp_id,
@@ -1420,6 +1513,7 @@ mod tests {
                 amount_cents: 1200000,
                 reference: Some("REC-01".into()),
                 notes: Some("Abono parcial".into()),
+                client_tx_id: None,
             },
         )
         .unwrap();
@@ -1439,6 +1533,7 @@ mod tests {
                 amount_cents: 1000000,
                 reference: None,
                 notes: None,
+                client_tx_id: None,
             },
         );
         assert!(
@@ -1559,6 +1654,7 @@ mod tests {
                 amount_cents: 1000000,
                 reference: Some("AUTH-99".into()),
                 notes: None,
+                client_tx_id: None,
             },
         )
         .unwrap();
@@ -1608,6 +1704,7 @@ mod tests {
                 amount_cents: 500000,
                 reference: None,
                 notes: None,
+                client_tx_id: None,
             },
         )
         .unwrap();
@@ -1626,6 +1723,7 @@ mod tests {
                 amount_cents: 250000,
                 reference: None,
                 notes: None,
+                client_tx_id: None,
             },
         )
         .unwrap();
@@ -1685,6 +1783,7 @@ mod tests {
                 amount_cents: 10000,
                 reference: None,
                 notes: None,
+                client_tx_id: None,
             },
         )
         .expect("Debe permitir abonar los $100.00 reconciliados aunque current_balance_cents local estuviera en 0");
@@ -1708,6 +1807,7 @@ mod tests {
                 amount_cents: 5000,
                 reference: None,
                 notes: None,
+                client_tx_id: None,
             },
         );
         assert!(second_attempt.is_err());
@@ -1782,6 +1882,7 @@ mod tests {
                 amount_cents: 50000,
                 reference: None,
                 notes: None,
+                client_tx_id: None,
             },
         )
         .expect("Debe permitir abonar los $500.00 vigentes aunque existan abonos históricos sobrantes");
@@ -1800,12 +1901,97 @@ mod tests {
                 amount_cents: 50000,
                 reference: None,
                 notes: None,
+                client_tx_id: None,
             },
         );
         assert!(
             double_charge.is_err(),
             "Jamás debe permitir un segundo cobro cuando el abono ya está pendiente en outbox"
         );
+    }
+
+    #[test]
+    fn test_record_payment_idempotency_by_client_tx_id_and_anti_burst_guard() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Uno', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO customers (id, name, tax_id, credit_limit_cents, current_balance_cents, active)
+             VALUES (77, 'Andres Pineda', '1033371194', 10000000, 5000000, 1)",
+            [],
+        )
+        .unwrap();
+
+        // 1. Primer abono con client_tx_id explícito
+        let first = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 77,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 1780000,
+                reference: None,
+                notes: None,
+                client_tx_id: Some("abono-tx-andres-001".into()),
+            },
+        )
+        .unwrap();
+
+        // 2. Reintento con el MISMO client_tx_id: retorna el mismo recibo sin duplicar ni descontar otra vez
+        let retry = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 77,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 1780000,
+                reference: None,
+                notes: None,
+                client_tx_id: Some("abono-tx-andres-001".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(retry.id, first.id);
+        assert_eq!(retry.folio, first.folio);
+
+        // 3. Ráfaga inmediata con OTRO client_tx_id pero mismo cliente y monto: debe rechazarse
+        let burst = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 77,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 1780000,
+                reference: None,
+                notes: None,
+                client_tx_id: Some("abono-tx-andres-002".into()),
+            },
+        );
+        assert!(burst.is_err(), "Debe bloquear ráfaga duplicada en <= 10s");
+
+        // Verificar que solo existe 1 recibo, 1 evento en sync_queue y el saldo se descontó 1 sola vez
+        let count_payments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM customer_payments WHERE customer_id = 77", [], |r| r.get(0))
+            .unwrap();
+        let count_queue: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_queue WHERE entity_type = 'customer_payment'", [], |r| r.get(0))
+            .unwrap();
+        let balance_after: i64 = conn
+            .query_row("SELECT current_balance_cents FROM customers WHERE id = 77", [], |r| r.get(0))
+            .unwrap();
+
+        assert_eq!(count_payments, 1);
+        assert_eq!(count_queue, 1);
+        assert_eq!(balance_after, 5000000 - 1780000);
     }
 }
 

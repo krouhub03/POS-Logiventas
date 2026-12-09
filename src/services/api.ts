@@ -163,9 +163,10 @@ export const api = {
   categories: {
     list: () => invoke<string[]>("list_categories"),
     listDetailed: () => invoke<CategoryDetailed[]>("list_categories_detailed"),
-    create: (name: string) => invoke<CategoryDetailed>("create_category", { name }),
-    update: (id: number, name: string, active: boolean) =>
-      invoke<CategoryDetailed>("update_category", { id, name, active }),
+    create: (name: string, parentId?: number | null) =>
+      invoke<CategoryDetailed>("create_category", { name, parentId: parentId ?? null }),
+    update: (id: number, name: string, active: boolean, parentId?: number | null) =>
+      invoke<CategoryDetailed>("update_category", { id, name, active, parentId: parentId ?? null }),
     delete: (id: number, reassignToId?: number | null) =>
       invoke<void>("delete_category", { id, reassignToId }),
   },

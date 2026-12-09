@@ -60,7 +60,10 @@ export interface PinnedFilter {
 /** Espejo de `models::product::CategoryDetailedDto` (Rust). */
 export interface CategoryDetailed {
   id: number;
+  erpId?: string | null;
   name: string;
+  parentId?: number | null;
+  parentName?: string | null;
   active: boolean;
   productCount: number;
 }
@@ -694,6 +697,7 @@ export interface RecordCustomerPaymentInput {
   amountCents: number;
   reference?: string | null;
   notes?: string | null;
+  clientTxId?: string;
 }
 
 export interface CustomerPayment {

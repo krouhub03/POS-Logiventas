@@ -173,37 +173,58 @@ pub fn list_categories(db: State<'_, Db>) -> AppResult<Vec<String>> {
     Ok(list)
 }
 
-/// Lista el maestro completo de categorías con su estado y total de productos asignados.
+/// Lista el maestro completo de categorías y subcategorías (2 niveles) con su estado y total de productos asignados.
 #[tauri::command]
 pub fn list_categories_detailed(db: State<'_, Db>) -> AppResult<Vec<CategoryDetailedDto>> {
     let conn = db.read_conn()?;
     let mut stmt = conn.prepare(
-        "SELECT c.id, c.name, c.active, \
+        "SELECT c.id, c.erp_id, c.name, c.parent_id, parent.name, c.active, \
                 (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.active = 1) AS p_count \
          FROM categories c \
-         ORDER BY c.name COLLATE NOCASE ASC"
+         LEFT JOIN categories parent ON parent.id = c.parent_id \
+         ORDER BY CASE WHEN c.parent_id IS NULL THEN 0 ELSE 1 END ASC, c.name COLLATE NOCASE ASC"
     )?;
     let rows = stmt.query_map([], |r| {
-        let active_int: i64 = r.get(2)?;
+        let active_int: i64 = r.get(5)?;
         Ok(CategoryDetailedDto {
             id: r.get(0)?,
-            name: r.get(1)?,
+            erp_id: r.get(1)?,
+            name: r.get(2)?,
+            parent_id: r.get(3)?,
+            parent_name: r.get(4)?,
             active: active_int != 0,
-            product_count: r.get(3)?,
+            product_count: r.get(6)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Crea una nueva categoría maestra en la base de datos local.
+/// Crea una nueva categoría principal o subcategoría (máximo 2 niveles) en la base de datos local.
 #[tauri::command]
-pub fn create_category(db: State<'_, Db>, name: String) -> AppResult<CategoryDetailedDto> {
+pub fn create_category(db: State<'_, Db>, name: String, parent_id: Option<i64>) -> AppResult<CategoryDetailedDto> {
     let name_clean = name.trim();
     if name_clean.is_empty() {
         return Err(AppError::Validation("El nombre de la categoría es obligatorio".into()));
     }
     let mut conn = db.conn()?;
     let tx = conn.transaction()?;
+
+    let mut parent_name: Option<String> = None;
+    if let Some(pid) = parent_id {
+        let (p_name, p_parent): (String, Option<i64>) = tx
+            .query_row(
+                "SELECT name, parent_id FROM categories WHERE id = ?1",
+                params![pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| AppError::Validation("La categoría padre seleccionada no existe".into()))?;
+        if p_parent.is_some() {
+            return Err(AppError::Validation(
+                "Solo se permiten 2 niveles: Categoría principal y Subcategoría".into(),
+            ));
+        }
+        parent_name = Some(p_name);
+    }
 
     let exists: i64 = tx.query_row(
         "SELECT COUNT(*) FROM categories WHERE name = ?1 COLLATE NOCASE",
@@ -216,29 +237,66 @@ pub fn create_category(db: State<'_, Db>, name: String) -> AppResult<CategoryDet
     }
 
     tx.execute(
-        "INSERT INTO categories (name, active) VALUES (?1, 1)",
-        params![name_clean],
+        "INSERT INTO categories (name, parent_id, active) VALUES (?1, ?2, 1)",
+        params![name_clean, parent_id],
     )?;
     let id = tx.last_insert_rowid();
     tx.commit()?;
 
     Ok(CategoryDetailedDto {
         id,
+        erp_id: None,
         name: name_clean.to_string(),
+        parent_id,
+        parent_name,
         active: true,
         product_count: 0,
     })
 }
 
-/// Actualiza o renombra una categoría maestra existente.
+/// Actualiza o renombra una categoría maestra existente (soporta mover a subcategoría en 2 niveles).
 #[tauri::command]
-pub fn update_category(db: State<'_, Db>, id: i64, name: String, active: bool) -> AppResult<CategoryDetailedDto> {
+pub fn update_category(
+    db: State<'_, Db>,
+    id: i64,
+    name: String,
+    active: bool,
+    parent_id: Option<i64>,
+) -> AppResult<CategoryDetailedDto> {
     let name_clean = name.trim();
     if name_clean.is_empty() {
         return Err(AppError::Validation("El nombre de la categoría es obligatorio".into()));
     }
     let mut conn = db.conn()?;
     let tx = conn.transaction()?;
+
+    let mut parent_name: Option<String> = None;
+    if let Some(pid) = parent_id {
+        if pid == id {
+            return Err(AppError::Validation("Una categoría no puede ser subcategoría de sí misma".into()));
+        }
+        let child_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM categories WHERE parent_id = ?1", params![id], |r| r.get(0))
+            .unwrap_or(0);
+        if child_count > 0 {
+            return Err(AppError::Validation(
+                "No se puede convertir en subcategoría porque ya tiene subcategorías hijas".into(),
+            ));
+        }
+        let (p_name, p_parent): (String, Option<i64>) = tx
+            .query_row(
+                "SELECT name, parent_id FROM categories WHERE id = ?1",
+                params![pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| AppError::Validation("La categoría padre seleccionada no existe".into()))?;
+        if p_parent.is_some() {
+            return Err(AppError::Validation(
+                "Solo se permiten 2 niveles: Categoría principal y Subcategoría".into(),
+            ));
+        }
+        parent_name = Some(p_name);
+    }
 
     let exists_duplicate: i64 = tx.query_row(
         "SELECT COUNT(*) FROM categories WHERE name = ?1 COLLATE NOCASE AND id != ?2",
@@ -252,35 +310,48 @@ pub fn update_category(db: State<'_, Db>, id: i64, name: String, active: bool) -
 
     let active_int = if active { 1 } else { 0 };
     let affected = tx.execute(
-        "UPDATE categories SET name = ?1, active = ?2 WHERE id = ?3",
-        params![name_clean, active_int, id],
+        "UPDATE categories SET name = ?1, active = ?2, parent_id = ?3 WHERE id = ?4",
+        params![name_clean, active_int, parent_id, id],
     )?;
 
     if affected == 0 {
         return Err(AppError::Validation("Categoría no encontrada".into()));
     }
 
-    let p_count: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM products WHERE category_id = ?1 AND active = 1",
+    let (erp_id, p_count): (Option<String>, i64) = tx.query_row(
+        "SELECT erp_id, (SELECT COUNT(*) FROM products WHERE category_id = ?1 AND active = 1) FROM categories WHERE id = ?1",
         params![id],
-        |r| r.get(0),
-    ).unwrap_or(0);
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap_or((None, 0));
 
     tx.commit()?;
 
     Ok(CategoryDetailedDto {
         id,
+        erp_id,
         name: name_clean.to_string(),
+        parent_id,
+        parent_name,
         active,
         product_count: p_count,
     })
 }
 
-/// Elimina o desactiva una categoría protegiendo la integridad de los productos asignados.
+/// Elimina o desactiva una categoría protegiendo la integridad de los productos y subcategorías asignados.
 #[tauri::command]
 pub fn delete_category(db: State<'_, Db>, id: i64, reassign_to_id: Option<i64>) -> AppResult<()> {
     let mut conn = db.conn()?;
     let tx = conn.transaction()?;
+
+    let sub_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM categories WHERE parent_id = ?1", params![id], |r| r.get(0))
+        .unwrap_or(0);
+    if sub_count > 0 {
+        return Err(AppError::Validation(format!(
+            "No se puede eliminar la categoría porque tiene {} subcategoría(s) asociada(s). Elimínalas o muévelas primero.",
+            sub_count
+        )));
+    }
 
     let p_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM products WHERE category_id = ?1 AND active = 1",
@@ -390,12 +461,16 @@ pub fn search_products_paged(
         }
     }
 
-    // Filtro por categoría (insensible a mayúsculas/minúsculas y acentos)
+    // Filtro por categoría (insensible a mayúsculas/minúsculas y acentos; al elegir categoría padre incluye sus subcategorías)
     if let Some(ref cat) = input.category {
         let cat_trimmed = cat.trim();
         if !cat_trimmed.is_empty() && cat_trimmed != "all" {
             let norm_cat = crate::db::normalize_search_text(cat_trimmed);
-            base_conditions.push("(pos_norm(c.name) = ? OR c.name = ? COLLATE NOCASE)".to_string());
+            base_conditions.push(
+                "(pos_norm(c.name) = ? OR c.name = ? COLLATE NOCASE OR c.parent_id IN (SELECT id FROM categories WHERE pos_norm(name) = ? OR name = ? COLLATE NOCASE))".to_string(),
+            );
+            base_params.push(norm_cat.clone().into());
+            base_params.push(cat_trimmed.to_string().into());
             base_params.push(norm_cat.into());
             base_params.push(cat_trimmed.to_string().into());
         }

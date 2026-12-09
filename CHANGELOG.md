@@ -5,6 +5,16 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.3] - 2026-12-08
+### Agregado
+- **Categorías y Subcategorías en 2 Niveles (`0052_categories_subcategories.sql` / `catalog.rs` / `products.rs`)**: sincronización jerárquica en 2 pasadas desde Metahabi ERP (categorías principales y subcategorías), preservando todas las categorías actuales intactas. Al filtrar por una categoría principal en catálogo/búsqueda, el POS incluye automáticamente los productos de sus subcategorías.
+
+### Corregido
+- **Protección Anti-Duplicados en Abonos de Cartera (`0051_customer_payments_client_tx_id.sql` / `customers.rs` / `CustomerModal.tsx`)**: cada intento de abono ahora utiliza una clave de idempotencia única (`client_tx_id`), bloqueo serializado en Rust y protección anti-ráfaga de 10 segundos para impedir que un mismo abono se registre más de una vez.
+- **Idempotencia Estable en Ventas y Compras a Crédito (`SalesStationPage.tsx`)**: el identificador de transacción (`clientTxId`) ahora permanece estable por huella de ticket/cobro ante reintentos, reforzando la prevención de cobros duplicados.
+
+---
+
 ## [0.4.2] - 2026-12-07
 ### Agregado
 - **Pantalla Completa de Transición al Iniciar Turno (`ShiftStartOverlay.tsx`)**: nueva animación de bienvenida a pantalla completa con el emblema de Metahabi POS en anillo orbital, folio de turno, base inicial, barra de progreso secuencial y cierre instantáneo con tecla o clic.

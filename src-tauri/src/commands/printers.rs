@@ -1843,6 +1843,7 @@ mod tests {
                 amount_cents: 2000000,
                 reference: Some("M12345".into()),
                 notes: Some("Abono quincenal".into()),
+                client_tx_id: None,
             },
         )
         .unwrap();

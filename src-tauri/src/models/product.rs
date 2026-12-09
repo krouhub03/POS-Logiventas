@@ -161,7 +161,10 @@ pub struct InventoryMovementDto {
 #[serde(rename_all = "camelCase")]
 pub struct CategoryDetailedDto {
     pub id: i64,
+    pub erp_id: Option<String>,
     pub name: String,
+    pub parent_id: Option<i64>,
+    pub parent_name: Option<String>,
     pub active: bool,
     pub product_count: i64,
 }

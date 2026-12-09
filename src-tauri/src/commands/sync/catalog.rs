@@ -53,6 +53,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         tags: String,
         is_bundle: i64,
         category_name: String,
+        category_erp_id: Option<String>,
         active: i64,
         updated_at: Option<String>,
     }
@@ -61,7 +62,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         let conn = db.conn()?;
         let mut stmt = conn.prepare(
             "SELECT p.id, p.erp_id, p.sku, p.barcode, p.name, p.unit, p.is_service, p.price_cents, p.cost_cents, \
-                    p.tax_rate_bp, COALESCE(p.tax_fixed_cents, 0), p.stock, p.min_stock, p.tags, p.is_bundle, COALESCE(c.name, 'General'), p.active, p.updated_at \
+                    p.tax_rate_bp, COALESCE(p.tax_fixed_cents, 0), p.stock, p.min_stock, p.tags, p.is_bundle, COALESCE(c.name, 'General'), c.erp_id, p.active, p.updated_at \
              FROM products p \
              LEFT JOIN categories c ON c.id = p.category_id \
              WHERE p.needs_erp_upload = 1",
@@ -85,8 +86,9 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     tags: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
                     is_bundle: r.get::<_, i64>(14).unwrap_or(0),
                     category_name: r.get::<_, String>(15).unwrap_or_else(|_| "General".to_string()),
-                    active: r.get::<_, i64>(16).unwrap_or(1),
-                    updated_at: r.get(17)?,
+                    category_erp_id: r.get(16)?,
+                    active: r.get::<_, i64>(17).unwrap_or(1),
+                    updated_at: r.get(18)?,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -116,6 +118,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 "barcode": row.barcode,
                 "name": row.name,
                 "category": row.category_name,
+                "categoryErpId": row.category_erp_id,
                 "unit": row.unit,
                 "is_service": row.is_service,
                 "is_bundle": row.is_bundle,
@@ -241,6 +244,72 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         let tx = conn.transaction()?;
         let mut total_synced = 0;
 
+        // 2.5 Sincronizar jerarquía de categorías (2 pasadas: primero principales padreId=null, luego subcategorías)
+        if let Some(categories_array) = json["data"]["categories"].as_array() {
+            for pass in 0..2 {
+                for c in categories_array {
+                    let c_erp_id = c["id"].as_str().unwrap_or_default().trim();
+                    let c_name = c["nombre"].as_str().unwrap_or_default().trim();
+                    let c_padre_erp_id = c["padreId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+                    if c_erp_id.is_empty() || c_name.is_empty() {
+                        continue;
+                    }
+                    if pass == 0 && c_padre_erp_id.is_some() {
+                        continue;
+                    }
+                    if pass == 1 && c_padre_erp_id.is_none() {
+                        continue;
+                    }
+
+                    let parent_local_id: Option<i64> = if let Some(p_erp) = c_padre_erp_id {
+                        tx.query_row(
+                            "SELECT id FROM categories WHERE erp_id = ?1 LIMIT 1",
+                            params![p_erp],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+
+                    let existing_by_erp: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM categories WHERE erp_id = ?1 LIMIT 1",
+                            params![c_erp_id],
+                            |r| r.get(0),
+                        )
+                        .ok();
+
+                    if let Some(cid) = existing_by_erp {
+                        let _ = tx.execute(
+                            "UPDATE categories SET name = ?1, parent_id = ?2, active = 1 WHERE id = ?3",
+                            params![c_name, parent_local_id, cid],
+                        );
+                    } else {
+                        let existing_by_name: Option<i64> = tx
+                            .query_row(
+                                "SELECT id FROM categories WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+                                params![c_name],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        if let Some(cid) = existing_by_name {
+                            let _ = tx.execute(
+                                "UPDATE categories SET erp_id = ?1, parent_id = ?2, active = 1 WHERE id = ?3",
+                                params![c_erp_id, parent_local_id, cid],
+                            );
+                        } else {
+                            let _ = tx.execute(
+                                "INSERT INTO categories (erp_id, name, parent_id, active) VALUES (?1, ?2, ?3, 1)",
+                                params![c_erp_id, c_name, parent_local_id],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let mut sorted_products = products_array.clone();
     sorted_products.sort_by_key(|p| if p["active"].as_i64().unwrap_or(1) == 1 { 0 } else { 1 });
 
@@ -340,20 +409,34 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
             (stock + pending_net_delta).max(0.0)
         };
 
+        let category_erp_id_str = p["category_erp_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
         let category_str = p["category"].as_str().unwrap_or("General").trim();
-        let erp_category_id: Option<i64> = if !category_str.is_empty() && !category_str.eq_ignore_ascii_case("General") {
-            let _ = tx.execute(
-                "INSERT INTO categories (name, active) VALUES (?1, 1) ON CONFLICT(name) DO NOTHING",
-                params![category_str],
-            );
+        let erp_category_id: Option<i64> = if let Some(c_erp) = category_erp_id_str {
             tx.query_row(
-                "SELECT id FROM categories WHERE name = ?1",
-                params![category_str],
+                "SELECT id FROM categories WHERE erp_id = ?1 LIMIT 1",
+                params![c_erp],
                 |r| r.get(0),
-            ).ok()
+            )
+            .ok()
         } else {
             None
-        };
+        }
+        .or_else(|| {
+            if !category_str.is_empty() && !category_str.eq_ignore_ascii_case("General") {
+                let _ = tx.execute(
+                    "INSERT INTO categories (name, active) VALUES (?1, 1) ON CONFLICT(name) DO NOTHING",
+                    params![category_str],
+                );
+                tx.query_row(
+                    "SELECT id FROM categories WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+                    params![category_str],
+                    |r| r.get(0),
+                )
+                .ok()
+            } else {
+                None
+            }
+        });
 
         // Si el ERP devuelve "General" pero el producto local ya tenía un Departamento específico (ej. importado de Eleventa), preservar el local
         let category_id: Option<i64> = if erp_category_id.is_some() {

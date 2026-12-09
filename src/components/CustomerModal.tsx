@@ -95,6 +95,7 @@ export function CustomerModal({
   const paymentNotesInputRef = useRef<HTMLInputElement>(null);
   const paymentGridRef = useRef<HTMLDivElement>(null);
   const isSubmittingPaymentRef = useRef(false);
+  const paymentClientTxIdRef = useRef<{ key: string; txId: string } | null>(null);
   const customerRowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const isKeyboardNavRef = useRef(false);
   const paymentReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -618,6 +619,7 @@ export function CustomerModal({
     if (e) e.stopPropagation();
     clearPaymentReturnTimer();
     isSubmittingPaymentRef.current = false;
+    paymentClientTxIdRef.current = null;
     setPaymentCustomer(customer);
     setPaymentAmountStr("");
     setPaymentReceivedStr("");
@@ -716,6 +718,13 @@ export function CustomerModal({
     setError(null);
 
     const selectedMethodObj = availableMethods.find((m) => m.id === selectedMethodId);
+    const paymentKey = `${paymentCustomer.id}|${amountCents}|${selectedMethodObj?.id || selectedMethodId || "cash"}|${paymentRef.trim()}`;
+    if (!paymentClientTxIdRef.current || paymentClientTxIdRef.current.key !== paymentKey) {
+      paymentClientTxIdRef.current = {
+        key: paymentKey,
+        txId: `abono-${currentUserId || 1}-${paymentCustomer.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      };
+    }
 
     try {
       const input: RecordCustomerPaymentInput = {
@@ -726,9 +735,11 @@ export function CustomerModal({
         amountCents,
         reference: paymentRef.trim() || undefined,
         notes: paymentNotes.trim() || undefined,
+        clientTxId: paymentClientTxIdRef.current.txId,
       };
 
       const receipt = await api.customers.recordPayment(input);
+      paymentClientTxIdRef.current = null;
       playScanSuccess();
 
       const updatedCustomer: Customer = {

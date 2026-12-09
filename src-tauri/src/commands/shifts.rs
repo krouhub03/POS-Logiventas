@@ -1301,6 +1301,7 @@ mod tests {
                 amount_cents: 1500000,
                 reference: None,
                 notes: Some("Abono en efectivo".into()),
+                client_tx_id: None,
             },
         )
         .unwrap();
@@ -1393,6 +1394,7 @@ mod tests {
                 amount_cents: 1200000, // $12.000
                 reference: Some("TRF-001".into()),
                 notes: None,
+                client_tx_id: None,
             },
         )
         .unwrap();
@@ -1408,6 +1410,7 @@ mod tests {
                 amount_cents: 800000, // $8.000
                 reference: Some("AUTH-44".into()),
                 notes: None,
+                client_tx_id: None,
             },
         )
         .unwrap();

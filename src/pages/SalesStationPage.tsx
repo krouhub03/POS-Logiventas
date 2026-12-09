@@ -399,6 +399,7 @@ export function SalesStationPage({
 
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isCobroOpen, setIsCobroOpen] = useState(false);
+  const checkoutClientTxIdRef = useRef<{ fingerprint: string; txId: string } | null>(null);
   const [isVariosOpen, setIsVariosOpen] = useState(false);
   const [isCustomerModalOpen, setIsCustomerModalOpen] = useState(false);
   const [isRecentSalesOpen, setIsRecentSalesOpen] = useState(false);
@@ -1301,7 +1302,19 @@ export function SalesStationPage({
     }));
 
     try {
-      const clientTxId = `pos-${cashier.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const checkoutFingerprint = `${activeTicketId}|${finalCustomerId ?? 0}|${items
+        .map((it) => `${it.productId ?? 0}:${it.quantity}:${it.unitPriceCents}:${it.discountCents ?? 0}`)
+        .join(",")}|${payments.map((p) => `${p.method}:${p.amountCents}`).join(",")}`;
+      if (
+        !checkoutClientTxIdRef.current ||
+        checkoutClientTxIdRef.current.fingerprint !== checkoutFingerprint
+      ) {
+        checkoutClientTxIdRef.current = {
+          fingerprint: checkoutFingerprint,
+          txId: `pos-${cashier.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        };
+      }
+      const clientTxId = checkoutClientTxIdRef.current.txId;
       const receipt = await api.sales.create({
         userId: cashier.id,
         customerId: finalCustomerId,
@@ -1309,6 +1322,7 @@ export function SalesStationPage({
         payments,
         clientTxId,
       });
+      checkoutClientTxIdRef.current = null;
 
       // Gestión de tickets tras cerrar la venta:
       // Si hay más de un ticket:
