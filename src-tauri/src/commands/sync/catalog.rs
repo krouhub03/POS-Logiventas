@@ -246,6 +246,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
 
         // 2.5 Sincronizar jerarquía de categorías (2 pasadas: primero principales padreId=null, luego subcategorías)
         if let Some(categories_array) = json["data"]["categories"].as_array() {
+            let mut active_erp_cat_ids = std::collections::HashSet::<String>::new();
             for pass in 0..2 {
                 for c in categories_array {
                     let c_erp_id = c["id"].as_str().unwrap_or_default().trim();
@@ -255,6 +256,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     if c_erp_id.is_empty() || c_name.is_empty() {
                         continue;
                     }
+                    active_erp_cat_ids.insert(c_erp_id.to_string());
                     if pass == 0 && c_padre_erp_id.is_some() {
                         continue;
                     }
@@ -305,6 +307,30 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                                 params![c_erp_id, c_name, parent_local_id],
                             );
                         }
+                    }
+                }
+            }
+
+            // Desactivar categorías locales obsoletas que ya no existen activas en el ERP
+            if !active_erp_cat_ids.is_empty() {
+                let local_cats: Vec<(i64, Option<String>)> = tx
+                    .prepare("SELECT id, erp_id FROM categories WHERE active = 1")
+                    .and_then(|mut st| {
+                        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .map(|rows| rows.filter_map(|x| x.ok()).collect())
+                    })
+                    .unwrap_or_default();
+
+                for (local_cid, local_erp_id) in local_cats {
+                    let is_active_in_erp = local_erp_id
+                        .as_deref()
+                        .map(|eid| active_erp_cat_ids.contains(eid))
+                        .unwrap_or(false);
+                    if !is_active_in_erp {
+                        let _ = tx.execute(
+                            "UPDATE categories SET active = 0 WHERE id = ?1",
+                            params![local_cid],
+                        );
                     }
                 }
             }

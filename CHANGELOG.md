@@ -5,6 +5,12 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.4] - 2026-12-08
+### Corregido
+- **Limpieza Automática de Categorías Obsoletas (`catalog.rs`)**: al sincronizar el catálogo con Metahabi ERP, las categorías locales que fueron renombradas o eliminadas en el ERP ahora se desactivan automáticamente (`active = 0`) para reflejar fielmente la jerarquía oficial de Categorías y Subcategorías.
+
+---
+
 ## [0.4.3] - 2026-12-08
 ### Agregado
 - **Categorías y Subcategorías en 2 Niveles (`0052_categories_subcategories.sql` / `catalog.rs` / `products.rs`)**: sincronización jerárquica en 2 pasadas desde Metahabi ERP (categorías principales y subcategorías), preservando todas las categorías actuales intactas. Al filtrar por una categoría principal en catálogo/búsqueda, el POS incluye automáticamente los productos de sus subcategorías.
