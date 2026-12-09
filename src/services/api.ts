@@ -37,6 +37,8 @@ import type {
   ProductSearchPagedResult,
   ProductComponent,
   ProductTag,
+  ContextualTagFacet,
+  ContextualTagsInput,
   RecordCustomerPaymentInput,
   ReconnectTerminalInput,
   CreateSaleReturnInput,
@@ -164,16 +166,34 @@ export const api = {
   categories: {
     list: () => invoke<string[]>("list_categories"),
     listDetailed: () => invoke<CategoryDetailed[]>("list_categories_detailed"),
-    create: (name: string, parentId?: number | null) =>
-      invoke<CategoryDetailed>("create_category", { name, parentId: parentId ?? null }),
-    update: (id: number, name: string, active: boolean, parentId?: number | null) =>
-      invoke<CategoryDetailed>("update_category", { id, name, active, parentId: parentId ?? null }),
+    create: (name: string, parentId?: number | null, suggestedTags?: string | null) =>
+      invoke<CategoryDetailed>("create_category", {
+        name,
+        parentId: parentId ?? null,
+        suggestedTags: suggestedTags ?? null,
+      }),
+    update: (
+      id: number,
+      name: string,
+      active: boolean,
+      parentId?: number | null,
+      suggestedTags?: string | null
+    ) =>
+      invoke<CategoryDetailed>("update_category", {
+        id,
+        name,
+        active,
+        parentId: parentId ?? null,
+        suggestedTags: suggestedTags ?? null,
+      }),
     delete: (id: number, reassignToId?: number | null) =>
       invoke<void>("delete_category", { id, reassignToId }),
   },
 
   tags: {
     list: () => invoke<ProductTag[]>("list_product_tags"),
+    listContextual: (input: ContextualTagsInput) =>
+      invoke<ContextualTagFacet[]>("list_contextual_tags", { input }),
     create: (name: string, colorHex: string) =>
       invoke<ProductTag>("create_product_tag", { name, colorHex }),
     update: (id: number, name: string, colorHex: string) =>

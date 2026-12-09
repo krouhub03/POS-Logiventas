@@ -5,6 +5,20 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.7] - 2026-12-09
+### Agregado
+- **Búsqueda Facetada Contextual de Etiquetas en F10 (`SearchProductModal.tsx`, `products.rs`)**: al seleccionar una categoría o subcategoría (ej. `Despensa y Mercado › Panadería`), el filtro de etiquetas y la nueva barra de chips rápidos muestran **únicamente las etiquetas disponibles en los productos de esa categoría** con su conteo real, facilitando la búsqueda en mostrador sin conocimientos técnicos.
+- **Etiquetas Sugeridas de 1 Clic por Categoría y Subcategoría (`0053_category_suggested_tags.sql`, `catalog.rs`, `ProductsPage.tsx`, `TaxonomyManagementModal.tsx`)**: sincronización offline-first de `etiquetasSugeridas` desde Metahabi ERP y chips de 1 clic al editar productos para agilizar la clasificación sin errores de digitación.
+
+### Corregido
+- **Coincidencia Exacta de Etiquetas (`pos_has_tag` en `db/mod.rs`)**: el filtro por etiqueta ahora compara por token exacto (insensible a tildes y mayúsculas), eliminando falsos positivos de subcadenas (ej. filtrar `Pan` ya no retorna productos etiquetados como `Empanada`).
+- **Auto-limpieza de Etiqueta Contextual (`SearchProductModal.tsx`)**: al cambiar de categoría, si la etiqueta activa no existe en el nuevo contexto, se limpia automáticamente para evitar pantallas vacías accidentales.
+
+### Seguridad
+- **Endurecimiento Local de Terminal (`security.rs`, `auth.rs`, `license.rs`, `shifts.rs`, `erp_client.rs`)**: cifrado de credenciales locales con DPAPI en Windows, bloqueo progresivo ante intentos fallidos de PIN, política estricta HTTPS en producción y control de vigencia offline al abrir turnos.
+
+---
+
 ## [0.4.6] - 2026-12-08
 ### Agregado
 - **Historial Multi-Caja 100% Cloud Bajo Demanda (`RecentSalesModal.tsx`, `sales.rs`)**: la pestaña **"Todas las Cajas"** ahora consulta directamente la API de Metahabi ERP sin descargar ni almacenar ventas de otras terminales en SQLite local, con paginación incremental (**Cargar más**), debounce de búsqueda (300 ms) y carga bajo demanda de los productos reales de cada venta para vista previa y reimpresión fiel.

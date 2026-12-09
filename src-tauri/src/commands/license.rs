@@ -119,6 +119,7 @@ pub async fn validate_license(
         if status.is_success() {
             if let Ok(body) = resp.json::<serde_json::Value>().await {
                 if let Ok(conn) = db.conn() {
+                    crate::security::record_erp_contact(&conn);
                     let is_active = apply_license_response_in_conn(&conn, &body);
                     return Ok(is_active);
                 }

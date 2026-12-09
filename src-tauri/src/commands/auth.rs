@@ -293,7 +293,7 @@ pub fn sanitize_erp_url(raw_url: &str) -> String {
     if trimmed.is_empty() {
         return "https://metahabi.com".to_string();
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else if trimmed.starts_with("localhost")
         || trimmed.starts_with("127.0.0.1")
@@ -304,7 +304,8 @@ pub fn sanitize_erp_url(raw_url: &str) -> String {
         format!("http://{}", trimmed)
     } else {
         format!("https://{}", trimmed)
-    }
+    };
+    crate::security::enforce_erp_url_policy(&normalized, cfg!(not(debug_assertions)))
 }
 
 #[tauri::command]
@@ -631,8 +632,9 @@ pub async fn login_cashier_user_pin(db: State<'_, Db>, user_id: i64, pin: String
             Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
         }).map_err(|_| AppError::Auth("Usuario no encontrado, inactivo o con rol CLIENTE no autorizado".into()))?;
 
-        let erp_url = get_setting(&conn, "erp_url");
-        let token = get_setting(&conn, "terminal_token");
+        let cfg = resolve_erp_config(&conn);
+        let token = if !cfg.token.is_empty() { Some(cfg.token) } else { None };
+        let erp_url = Some(cfg.base_url);
         (row.0, row.1, erp_url, token)
     };
 
@@ -685,6 +687,7 @@ pub async fn login_cashier_user_pin(db: State<'_, Db>, user_id: i64, pin: String
                         };
 
                         let conn = db.conn()?;
+                        crate::security::record_erp_contact(&conn);
                         if let Err(err) = conn.execute(
                             "UPDATE users SET 
                                 role = ?1,
@@ -710,6 +713,7 @@ pub async fn login_cashier_user_pin(db: State<'_, Db>, user_id: i64, pin: String
 
     // 3. Validación de PIN contra SQLite local con protección Rate-Limiting contra fuerza bruta
     let conn = db.conn()?;
+    crate::security::check_global_pin_lockout(&conn).map_err(AppError::Auth)?;
     let mut stmt = conn.prepare(
         "SELECT id, erp_user_id, username, full_name, email, role, active, pin_hash, permissions, erp_profile_name, login_count, erp_role_code, failed_pin_attempts, locked_until
          FROM users WHERE id = ?1 AND active = 1 AND (erp_role_code IS NULL OR erp_role_code != 'CLIENTE') AND role != 'customer'",
@@ -775,15 +779,15 @@ pub async fn login_cashier_user_pin(db: State<'_, Db>, user_id: i64, pin: String
         Ok(cashier_user)
     } else {
         let new_failed = failed_attempts + 1;
-        if new_failed >= 5 {
-            // Bloqueo temporal de 60 segundos tras 5 intentos erróneos
+        if let Some(lock_secs) = crate::security::progressive_lockout_seconds(new_failed) {
+            let modifier = format!("+{lock_secs} seconds");
             let _ = conn.execute(
-                "UPDATE users SET failed_pin_attempts = ?1, locked_until = datetime('now', '+60 seconds') WHERE id = ?2",
-                params![new_failed, user_id],
+                "UPDATE users SET failed_pin_attempts = ?1, locked_until = datetime('now', ?2) WHERE id = ?3",
+                params![new_failed, modifier, user_id],
             );
             Err(AppError::Auth(format!(
-                "⛔ PIN incorrecto. Has superado 5 intentos. El usuario '{}' ha sido bloqueado por 60 segundos por seguridad.",
-                cashier_user.full_name
+                "⛔ PIN incorrecto. Has superado {} intentos. El usuario '{}' ha sido bloqueado por {} segundos por seguridad.",
+                new_failed, cashier_user.full_name, lock_secs
             )))
         } else {
             let _ = conn.execute(
@@ -807,6 +811,7 @@ pub fn login_cashier_pin(db: State<'_, Db>, pin: String) -> AppResult<CashierUse
     }
 
     let conn = db.conn()?;
+    crate::security::check_global_pin_lockout(&conn).map_err(AppError::Auth)?;
     let mut stmt = conn.prepare(
         "SELECT id, erp_user_id, username, full_name, email, role, active, pin_hash, permissions, erp_profile_name, login_count, erp_role_code, failed_pin_attempts, locked_until
          FROM users WHERE active = 1 AND pin_hash IS NOT NULL AND (erp_role_code IS NULL OR erp_role_code != 'CLIENTE') AND role != 'customer'",
@@ -833,6 +838,7 @@ pub fn login_cashier_pin(db: State<'_, Db>, pin: String) -> AppResult<CashierUse
 
         let pin_hash: String = r.get(7)?;
         if bcrypt::verify(trimmed_pin, &pin_hash).unwrap_or(false) {
+            crate::security::clear_global_pin_failures(&conn);
             let _ = conn.execute(
                 "UPDATE users SET login_count = COALESCE(login_count, 0) + 1, last_login_at = datetime('now'), failed_pin_attempts = 0, locked_until = NULL WHERE id = ?1",
                 params![user_id],
@@ -859,7 +865,10 @@ pub fn login_cashier_pin(db: State<'_, Db>, pin: String) -> AppResult<CashierUse
         }
     }
 
-    Err(AppError::Auth("PIN incorrecto o usuario no autorizado".into()))
+    drop(rows);
+    drop(stmt);
+    let err_msg = crate::security::record_global_pin_failure(&conn);
+    Err(AppError::Auth(err_msg))
 }
 
 #[tauri::command]
@@ -1252,6 +1261,9 @@ pub async fn validate_terminal_session(
                     }
                 }
             } else if status_code.is_success() {
+                if let Ok(conn) = db.conn() {
+                    crate::security::record_erp_contact(&conn);
+                }
                 if let Ok(json) = res.json::<Value>().await {
                     let is_active = json["data"]["activo"].as_bool().unwrap_or(true);
                     let caja_estado = json["data"]["caja"]["estado"].as_str().unwrap_or("ACTIVA");
@@ -1345,8 +1357,9 @@ pub async fn change_cashier_pin(
             ))
         }).map_err(|_| AppError::Auth("Usuario no encontrado o inactivo".into()))?;
 
-        let erp_url = get_setting(&conn, "erp_url");
-        let token = get_setting(&conn, "terminal_token");
+        let cfg = resolve_erp_config(&conn);
+        let token = if !cfg.token.is_empty() { Some(cfg.token) } else { None };
+        let erp_url = Some(cfg.base_url);
         (row.0, row.1, erp_url, token)
     };
 

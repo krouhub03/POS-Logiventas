@@ -16,6 +16,7 @@ import { useModals } from "../contexts/ModalContext";
 import type {
   Product,
   ProductTag,
+  CategoryDetailed,
   NewProduct,
   SaveProductComponentItem,
   UpdateProductInput,
@@ -46,6 +47,7 @@ const PRESET_TAG_COLORS = [
 ];
 
 import { parseTags } from "../lib/tags";
+import { getFallbackSuggestedTags } from "../lib/categoryTagPresets";
 import { toAssetUrl, resolveProductImageSrc, getDefaultProductImage } from "../lib/images";
 import { ImageLightboxModal } from "../components/ImageLightboxModal";
 import { ProductImportExportModal } from "../components/products/ProductImportExportModal";
@@ -170,6 +172,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const [excelModalTab, setExcelModalTab] = useState<"import" | "export">("import");
   const [categoriesList, setCategoriesList] = useState<string[]>([]);
+  const [categoriesDetailed, setCategoriesDetailed] = useState<CategoryDetailed[]>([]);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [adjustingProduct, setAdjustingProduct] = useState<Product | null>(null);
 
@@ -600,12 +603,14 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     try {
       setLoading(true);
       const query = typeof overrideSearch === "string" ? overrideSearch : search;
-      const [data, cats] = await Promise.all([
+      const [data, cats, catsDetailed] = await Promise.all([
         api.products.list(query),
         api.categories.list().catch(() => [] as string[]),
+        api.categories.listDetailed().catch(() => [] as CategoryDetailed[]),
       ]);
       setProducts(data);
       setCategoriesList(cats);
+      setCategoriesDetailed(catsDetailed);
       setError(null);
     } catch (e: unknown) {
       setError(String(e));
@@ -4008,6 +4013,69 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           <span>⚙️ Gestionar Categorías y Etiquetas</span>
                         </button>
                       </div>
+
+                      {/* Etiquetas sugeridas por la categoría/subcategoría del producto (1 clic) */}
+                      {(() => {
+                        const catObj = editingProduct?.categoryId
+                          ? categoriesDetailed.find((c) => c.id === editingProduct.categoryId)
+                          : editingProduct?.categoryName
+                          ? categoriesDetailed.find(
+                              (c) =>
+                                c.name.toLowerCase() ===
+                                editingProduct.categoryName?.toLowerCase()
+                            )
+                          : undefined;
+                        const parentObj = catObj?.parentId
+                          ? categoriesDetailed.find((c) => c.id === catObj.parentId)
+                          : undefined;
+                        const catSuggested =
+                          catObj?.suggestedTags?.trim() ||
+                          getFallbackSuggestedTags(catObj?.name ?? editingProduct?.categoryName);
+                        const parentSuggested =
+                          parentObj?.suggestedTags?.trim() ||
+                          getFallbackSuggestedTags(parentObj?.name);
+                        const rawSuggested = [catSuggested, parentSuggested]
+                          .filter(Boolean)
+                          .join(",");
+                        const seenSuggested = new Set<string>();
+                        const suggested = parseTags(rawSuggested, dbTags).filter((t) => {
+                          const key = t.toLowerCase();
+                          if (seenSuggested.has(key)) return false;
+                          seenSuggested.add(key);
+                          return true;
+                        });
+                        if (suggested.length === 0) return null;
+
+                        const activeLower = parseTags(formTags, dbTags).map((x) =>
+                          x.toLowerCase()
+                        );
+                        return (
+                          <div className="p-2.5 rounded-xl bg-cyan-50/60 dark:bg-cyan-950/30 border border-cyan-200/70 dark:border-cyan-800/50 space-y-1.5">
+                            <div className="text-[11px] font-bold text-cyan-800 dark:text-cyan-300">
+                              ✨ Sugeridas para {catObj?.name} (1 clic):
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {suggested.map((tag) => {
+                                const isSel = activeLower.includes(tag.toLowerCase());
+                                return (
+                                  <button
+                                    key={tag}
+                                    type="button"
+                                    onClick={() => toggleFormTag(tag)}
+                                    className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-all cursor-pointer ${
+                                      isSel
+                                        ? "bg-cyan-600 text-white border-cyan-600 shadow-xs"
+                                        : "bg-white dark:bg-slate-900 text-cyan-900 dark:text-cyan-200 border-cyan-300 dark:border-cyan-700 hover:border-cyan-500"
+                                    }`}
+                                  >
+                                    {isSel ? `✓ ${tag}` : `+ ${tag}`}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {/* Chips seleccionables de dbTags */}
                       {dbTags.length > 0 ? (

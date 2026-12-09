@@ -4,7 +4,13 @@ import { formatCents } from "../lib/money";
 import { calcProductPvpCents } from "../lib/pricing";
 import { parseTags } from "../lib/tags";
 import { resolveProductImageSrc, getDefaultProductImage } from "../lib/images";
-import type { Product, ProductTag, PinnedFilter, CategoryDetailed } from "../types";
+import type {
+  Product,
+  ProductTag,
+  ContextualTagFacet,
+  PinnedFilter,
+  CategoryDetailed,
+} from "../types";
 
 interface SearchProductModalProps {
   isOpen: boolean;
@@ -54,6 +60,7 @@ export function SearchProductModal({
   const [loadingMore, setLoadingMore] = useState(false);
 
   const [dbTags, setDbTags] = useState<ProductTag[]>([]);
+  const [contextualTags, setContextualTags] = useState<ContextualTagFacet[]>([]);
   const [categoriesDetailed, setCategoriesDetailed] = useState<CategoryDetailed[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
 
@@ -86,7 +93,7 @@ export function SearchProductModal({
     }
   });
 
-  const handleSetViewMode = (mode: "cards" | "table") => {
+  const handleSetViewMode = useCallback((mode: "cards" | "table") => {
     setViewMode(mode);
     try {
       localStorage.setItem(STORAGE_VIEW_MODE_KEY, mode);
@@ -94,7 +101,20 @@ export function SearchProductModal({
       // ignore
     }
     inputRef.current?.focus();
-  };
+  }, []);
+
+  const handleToggleViewMode = useCallback(() => {
+    setViewMode((prev) => {
+      const next = prev === "cards" ? "table" : "cards";
+      try {
+        localStorage.setItem(STORAGE_VIEW_MODE_KEY, next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    inputRef.current?.focus();
+  }, []);
 
   // Desplegables y estado de navegación 100% por teclado en Categorías / Subcategorías
   const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
@@ -109,6 +129,7 @@ export function SearchProductModal({
   const categoryMenuRef = useRef<HTMLDivElement>(null);
   const tagMenuRef = useRef<HTMLDivElement>(null);
   const latestRequestId = useRef(0);
+  const latestTagsRequestId = useRef(0);
 
   // Guardar filtros anclados en localStorage
   const savePinnedFilters = (newPinned: PinnedFilter[]) => {
@@ -349,15 +370,33 @@ export function SearchProductModal({
     document.getElementById(id)?.scrollIntoView({ block: "nearest" });
   }, [isCategoryDropdownOpen, catNavColumn, catRootIdx, catSubIdx]);
 
-  // Lista de tags únicos disponibles
-  const availableTags = useMemo(() => {
-    const set = new Set<string>();
-    for (const t of dbTags) set.add(t.name);
-    for (const p of products) {
-      parseTags(p.tags, dbTags).forEach((t) => set.add(t));
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [dbTags, products]);
+  // Cargar facetas de etiquetas contextuales según la categoría, tipo y búsqueda activos
+  // (solo muestra las etiquetas presentes en los productos disponibles en el contexto actual)
+  useEffect(() => {
+    if (!isOpen) return;
+    const reqId = ++latestTagsRequestId.current;
+    api.tags
+      .listContextual({
+        query: debouncedSearch.trim() || undefined,
+        typeFilter,
+        category: selectedCategory || undefined,
+      })
+      .then((facets) => {
+        if (reqId !== latestTagsRequestId.current) return;
+        setContextualTags(facets);
+        // Si la etiqueta activa ya no existe en la categoría/contexto actual, limpiarla automáticamente
+        setSelectedTag((prev) => {
+          if (!prev) return null;
+          const stillExists = facets.some(
+            (f) => f.name.toLowerCase() === prev.toLowerCase()
+          );
+          return stillExists ? prev : null;
+        });
+      })
+      .catch((err) => {
+        console.error("Error al cargar etiquetas contextuales:", err);
+      });
+  }, [isOpen, debouncedSearch, typeFilter, selectedCategory]);
 
   // Conteo de productos por tipo
   const counts = useMemo(() => {
@@ -541,6 +580,25 @@ export function SearchProductModal({
         return;
       }
 
+      if (
+        (e.code === "Space" || e.key === " ") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !isTagDropdownOpen
+      ) {
+        const isInputFocused = document.activeElement === inputRef.current;
+        if (!isInputFocused || search.length === 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) {
+            handleToggleViewMode();
+          }
+          return;
+        }
+      }
+
       if (e.key === "Escape") {
         e.preventDefault();
         if (hasActiveFilters) {
@@ -560,6 +618,7 @@ export function SearchProductModal({
   }, [
     isOpen,
     isCategoryDropdownOpen,
+    isTagDropdownOpen,
     catNavColumn,
     catRootIdx,
     catSubIdx,
@@ -568,8 +627,10 @@ export function SearchProductModal({
     hasActiveFilters,
     products,
     selectedIndex,
+    search,
     onClose,
     openCategoryMenu,
+    handleToggleViewMode,
   ]);
 
   // Manejo de atajos de teclado
@@ -691,7 +752,7 @@ export function SearchProductModal({
                     ? "bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-2xs font-bold"
                     : "text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                 }`}
-                title="Modo Tarjetas POS"
+                title="Modo Tarjetas POS (Espacio)"
               >
                 <ViewCardsIcon />
               </button>
@@ -703,7 +764,7 @@ export function SearchProductModal({
                     ? "bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-2xs font-bold"
                     : "text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                 }`}
-                title="Modo Tabla / Filas"
+                title="Modo Tabla / Filas (Espacio)"
               >
                 <ViewTableIcon />
               </button>
@@ -741,7 +802,7 @@ export function SearchProductModal({
               autoCapitalize="off"
               spellCheck={false}
               className="w-full bg-white dark:bg-slate-950 border-2 border-sky-400 dark:border-sky-500/80 rounded-2xl pl-11 pr-24 py-2.5 text-slate-900 dark:text-white font-medium text-sm focus:outline-none focus:ring-4 focus:ring-sky-500/20 shadow-xs placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-all"
-              placeholder="Escribe nombre, SKU, código de barras o #etiqueta... (Usa ↑ ↓ para navegar)"
+              placeholder="Escribe nombre, SKU, código de barras o etiqueta... (Usa ↑ ↓ para navegar)"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -1074,7 +1135,7 @@ export function SearchProductModal({
               )}
             </div>
 
-            {/* Desplegable de Etiqueta */}
+            {/* Desplegable Contextual de Etiquetas (solo etiquetas disponibles en la categoría/búsqueda actual) */}
             <div className="relative" ref={tagMenuRef}>
               <button
                 type="button"
@@ -1085,33 +1146,55 @@ export function SearchProductModal({
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all shadow-xs cursor-pointer ${
                   selectedTag
                     ? "bg-cyan-50 dark:bg-cyan-950/70 border-cyan-300 dark:border-cyan-700 text-cyan-800 dark:text-cyan-300"
+                    : contextualTags.length === 0
+                    ? "bg-white/70 dark:bg-slate-900/70 border-slate-200 dark:border-slate-800 text-slate-400 dark:text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800"
                     : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                 }`}
+                title={
+                  selectedCategory
+                    ? `Etiquetas disponibles en ${selectedCategory}`
+                    : "Filtrar por etiqueta disponible"
+                }
               >
-                <span>{selectedTag ? `🏷️ #${selectedTag}` : "+ Etiqueta"}</span>
+                <span>{selectedTag ? `🏷️ ${selectedTag}` : "🏷️ Etiquetas"}</span>
+                {!selectedTag && contextualTags.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-cyan-100 dark:bg-cyan-900/60 text-cyan-700 dark:text-cyan-300 text-[10px] font-mono font-bold">
+                    {contextualTags.length}
+                  </span>
+                )}
                 <span className="text-[9px] text-slate-400">▼</span>
               </button>
 
               {isTagDropdownOpen && (
-                <div className="absolute right-0 top-full mt-1.5 w-60 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl z-40 p-2 animate-in fade-in zoom-in-95">
-                  <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-2 py-1 border-b border-slate-100 dark:border-slate-800 mb-1">
-                    Filtrar por Etiqueta
+                <div className="absolute right-0 top-full mt-1.5 w-68 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl z-40 p-2 animate-in fade-in zoom-in-95">
+                  <div className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider px-2 py-1 border-b border-slate-100 dark:border-slate-800 mb-1 flex items-center justify-between gap-2">
+                    <span className="truncate">
+                      {selectedCategory
+                        ? `Etiquetas en ${selectedCategory}`
+                        : "Etiquetas disponibles"}
+                    </span>
+                    <span className="font-mono text-[10px] shrink-0">
+                      {contextualTags.length}
+                    </span>
                   </div>
-                  <div className="max-h-52 overflow-y-auto space-y-0.5">
-                    {availableTags.length === 0 ? (
+                  <div className="max-h-56 overflow-y-auto space-y-0.5">
+                    {contextualTags.length === 0 ? (
                       <div className="text-slate-400 text-xs italic p-3 text-center">
-                        Sin etiquetas registradas
+                        {selectedCategory
+                          ? `Sin etiquetas en "${selectedCategory}"`
+                          : "Sin etiquetas disponibles"}
                       </div>
                     ) : (
-                      availableTags.map((tag) => {
+                      contextualTags.map((facet) => {
                         const isPinned = pinnedFilters.some(
-                          (f) => f.type === "tag" && f.value.toLowerCase() === tag.toLowerCase()
+                          (f) => f.type === "tag" && f.value.toLowerCase() === facet.name.toLowerCase()
                         );
-                        const isSelected = selectedTag?.toLowerCase() === tag.toLowerCase();
-                        const tagColor = tagColorMap.get(tag.toLowerCase()) || "#3b82f6";
+                        const isSelected = selectedTag?.toLowerCase() === facet.name.toLowerCase();
+                        const tagColor =
+                          facet.colorHex || tagColorMap.get(facet.name.toLowerCase()) || "#3b82f6";
                         return (
                           <div
-                            key={tag}
+                            key={facet.name}
                             className={`flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition-colors ${
                               isSelected
                                 ? "bg-cyan-50 dark:bg-cyan-950/70 text-cyan-900 dark:text-cyan-200 font-bold"
@@ -1119,9 +1202,9 @@ export function SearchProductModal({
                             }`}
                           >
                             <div
-                              className="flex items-center gap-2 flex-1 truncate"
+                              className="flex items-center gap-2 flex-1 min-w-0"
                               onClick={() => {
-                                setSelectedTag(isSelected ? null : tag);
+                                setSelectedTag(isSelected ? null : facet.name);
                                 setIsTagDropdownOpen(false);
                                 inputRef.current?.focus();
                               }}
@@ -1130,15 +1213,18 @@ export function SearchProductModal({
                                 className="w-2.5 h-2.5 rounded-full shrink-0 shadow-xs"
                                 style={{ backgroundColor: tagColor }}
                               />
-                              <span className="truncate font-mono">#{tag}</span>
+                              <span className="truncate">{facet.name}</span>
+                              <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                                ({facet.count})
+                              </span>
                             </div>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                togglePinFilter("tag", tag);
+                                togglePinFilter("tag", facet.name);
                               }}
-                              className={`p-1 rounded-md text-xs cursor-pointer ${
+                              className={`p-1 rounded-md text-xs cursor-pointer shrink-0 ${
                                 isPinned ? "text-cyan-500" : "text-slate-300 hover:text-cyan-500"
                               }`}
                               title={isPinned ? "Desanclar de frecuentes" : "Anclar a frecuentes"}
@@ -1197,7 +1283,7 @@ export function SearchProductModal({
                         backgroundColor: isActive ? `${f.color}25` : undefined,
                         borderColor: isActive ? f.color : undefined,
                       }}
-                      className={`flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 rounded-full border text-xs font-semibold transition-all cursor-pointer shadow-2xs ${
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition-all cursor-pointer shadow-2xs ${
                         isActive
                           ? "ring-2 font-bold shadow-xs scale-102"
                           : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-300 hover:border-slate-300 hover:scale-102"
@@ -1215,19 +1301,6 @@ export function SearchProductModal({
                           {shortcut}
                         </span>
                       )}
-                      {/* Botón directo para desanclar */}
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          togglePinFilter(f.type, f.value);
-                        }}
-                        title={`Desanclar "${f.value}" de frecuentes`}
-                        className="ml-1 w-4 h-4 rounded-full flex items-center justify-center text-slate-400 hover:text-rose-500 hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors text-[10px] cursor-pointer"
-                      >
-                        ✕
-                      </span>
                     </button>
                   </div>
                 );
@@ -1235,6 +1308,85 @@ export function SearchProductModal({
             )}
           </div>
         </div>
+
+        {/* ====================================================================
+            4.5. CHIPS CONTEXTUALES DE ETIQUETAS (BÚSQUEDA FACETADA CONTEXTUAL)
+            Solo se muestra cuando hay una categoría activa con etiquetas reales.
+            ==================================================================== */}
+        {selectedCategory && contextualTags.length > 0 && (
+          <div className="px-6 py-2 bg-cyan-50/40 dark:bg-cyan-950/20 border-b border-cyan-200/60 dark:border-cyan-900/40 flex items-center gap-2 overflow-x-auto text-xs">
+            <div className="flex items-center gap-1.5 font-bold text-cyan-800 dark:text-cyan-300 shrink-0">
+              <span>🏷️</span>
+              <span>
+                {categoryParentNameMap.get(selectedCategory.toLowerCase().trim())
+                  ? `${categoryParentNameMap.get(selectedCategory.toLowerCase().trim())} › ${selectedCategory}:`
+                  : `${selectedCategory}:`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedTag(null);
+                  inputRef.current?.focus();
+                }}
+                className={`px-2.5 py-1 rounded-full border text-xs font-semibold transition-all cursor-pointer ${
+                  !selectedTag
+                    ? "bg-cyan-600 text-white border-cyan-600 shadow-xs font-bold"
+                    : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-cyan-400"
+                }`}
+              >
+                Todos
+              </button>
+
+              {contextualTags.slice(0, 8).map((facet) => {
+                const isSelected = selectedTag?.toLowerCase() === facet.name.toLowerCase();
+                const chipColor =
+                  facet.colorHex || tagColorMap.get(facet.name.toLowerCase()) || "#0891b2";
+                return (
+                  <button
+                    key={facet.name}
+                    type="button"
+                    onClick={() => {
+                      setSelectedTag(isSelected ? null : facet.name);
+                      inputRef.current?.focus();
+                    }}
+                    style={{
+                      backgroundColor: isSelected ? `${chipColor}22` : undefined,
+                      borderColor: isSelected ? chipColor : undefined,
+                    }}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs transition-all cursor-pointer ${
+                      isSelected
+                        ? "ring-2 font-bold shadow-xs text-slate-900 dark:text-white"
+                        : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-cyan-400 font-medium"
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: chipColor }}
+                    />
+                    <span>{facet.name}</span>
+                    <span className="text-[10px] text-slate-400 font-mono">({facet.count})</span>
+                  </button>
+                );
+              })}
+
+              {contextualTags.length > 8 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTagDropdownOpen(true);
+                    setIsCategoryDropdownOpen(false);
+                  }}
+                  className="px-2.5 py-1 rounded-full border border-dashed border-cyan-400/70 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-100/60 dark:hover:bg-cyan-900/40 text-xs font-semibold cursor-pointer transition-colors"
+                >
+                  +{contextualTags.length - 8} más
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* ====================================================================
             5. RESULTADOS DE PRODUCTOS (MODO CARDS O MODO TABLA)
@@ -1699,6 +1851,13 @@ export function SearchProductModal({
                 Tab
               </kbd>
               <span>Cambiar Tipo</span>
+            </span>
+
+            <span className="flex items-center gap-1.5">
+              <kbd className="px-2 py-0.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded text-[11px] font-mono font-bold text-slate-700 dark:text-slate-300 shadow-2xs">
+                Espacio
+              </kbd>
+              <span>{viewMode === "cards" ? "Vista Tabla" : "Vista Tarjetas"}</span>
             </span>
 
             <span className="flex items-center gap-1.5">

@@ -64,6 +64,7 @@ export interface CategoryDetailed {
   name: string;
   parentId?: number | null;
   parentName?: string | null;
+  suggestedTags?: string | null;
   active: boolean;
   productCount: number;
 }
@@ -74,6 +75,20 @@ export interface ProductTag {
   name: string;
   colorHex: string;
   active: boolean;
+}
+
+/** Parámetros para calcular facetas de etiquetas contextuales (Búsqueda Facetada Contextual). */
+export interface ContextualTagsInput {
+  query?: string;
+  typeFilter?: "all" | "products" | "services" | "bundles";
+  category?: string | null;
+}
+
+/** Faceta contextual de etiqueta con conteo real de productos en la vista/categoría actual. */
+export interface ContextualTagFacet {
+  name: string;
+  colorHex: string;
+  count: number;
 }
 
 /** Espejo de `models::product::NewProduct` (Rust). */

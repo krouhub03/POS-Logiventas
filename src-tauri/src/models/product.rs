@@ -165,6 +165,7 @@ pub struct CategoryDetailedDto {
     pub name: String,
     pub parent_id: Option<i64>,
     pub parent_name: Option<String>,
+    pub suggested_tags: Option<String>,
     pub active: bool,
     pub product_count: i64,
 }
@@ -223,5 +224,21 @@ pub struct ProductSearchPagedResult {
     pub services_count: i64,
     pub bundles_count: i64,
     pub has_more: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextualTagsInput {
+    pub query: Option<String>,
+    pub type_filter: Option<String>,
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextualTagFacet {
+    pub name: String,
+    pub color_hex: String,
+    pub count: i64,
 }
 

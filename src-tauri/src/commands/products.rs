@@ -4,9 +4,9 @@ use tauri::State;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::models::product::{
-    CategoryDetailedDto, InventoryMovementDto, NewProduct, Product, ProductComponentDto,
-    ProductSearchPagedInput, ProductSearchPagedResult, ProductTag, SaveProductComponentItem,
-    StockAdjustmentInput, UpdateProductInput,
+    CategoryDetailedDto, ContextualTagFacet, ContextualTagsInput, InventoryMovementDto, NewProduct,
+    Product, ProductComponentDto, ProductSearchPagedInput, ProductSearchPagedResult, ProductTag,
+    SaveProductComponentItem, StockAdjustmentInput, UpdateProductInput,
 };
 
 const PRODUCT_COLUMNS: &str = "p.id, p.sku, p.barcode, p.name, p.category_id, p.unit, p.price_cents, p.cost_cents, \
@@ -173,27 +173,46 @@ pub fn list_categories(db: State<'_, Db>) -> AppResult<Vec<String>> {
     Ok(list)
 }
 
+fn normalize_suggested_tags(raw: Option<String>) -> Option<String> {
+    let text = raw?;
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut cleaned = Vec::<String>::new();
+    for tok in crate::db::split_tag_tokens(&text) {
+        let key = crate::db::normalize_search_text(&tok);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        cleaned.push(tok);
+    }
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.join(", "))
+    }
+}
+
 /// Lista el maestro completo de categorías y subcategorías (2 niveles) con su estado y total de productos asignados.
 #[tauri::command]
 pub fn list_categories_detailed(db: State<'_, Db>) -> AppResult<Vec<CategoryDetailedDto>> {
     let conn = db.read_conn()?;
     let mut stmt = conn.prepare(
-        "SELECT c.id, c.erp_id, c.name, c.parent_id, parent.name, c.active, \
+        "SELECT c.id, c.erp_id, c.name, c.parent_id, parent.name, c.suggested_tags, c.active, \
                 (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.active = 1) AS p_count \
          FROM categories c \
          LEFT JOIN categories parent ON parent.id = c.parent_id \
          ORDER BY CASE WHEN c.parent_id IS NULL THEN 0 ELSE 1 END ASC, c.name COLLATE NOCASE ASC"
     )?;
     let rows = stmt.query_map([], |r| {
-        let active_int: i64 = r.get(5)?;
+        let active_int: i64 = r.get(6)?;
         Ok(CategoryDetailedDto {
             id: r.get(0)?,
             erp_id: r.get(1)?,
             name: r.get(2)?,
             parent_id: r.get(3)?,
             parent_name: r.get(4)?,
+            suggested_tags: r.get(5)?,
             active: active_int != 0,
-            product_count: r.get(6)?,
+            product_count: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -201,11 +220,17 @@ pub fn list_categories_detailed(db: State<'_, Db>) -> AppResult<Vec<CategoryDeta
 
 /// Crea una nueva categoría principal o subcategoría (máximo 2 niveles) en la base de datos local.
 #[tauri::command]
-pub fn create_category(db: State<'_, Db>, name: String, parent_id: Option<i64>) -> AppResult<CategoryDetailedDto> {
+pub fn create_category(
+    db: State<'_, Db>,
+    name: String,
+    parent_id: Option<i64>,
+    suggested_tags: Option<String>,
+) -> AppResult<CategoryDetailedDto> {
     let name_clean = name.trim();
     if name_clean.is_empty() {
         return Err(AppError::Validation("El nombre de la categoría es obligatorio".into()));
     }
+    let clean_suggested = normalize_suggested_tags(suggested_tags);
     let mut conn = db.conn()?;
     let tx = conn.transaction()?;
 
@@ -237,8 +262,8 @@ pub fn create_category(db: State<'_, Db>, name: String, parent_id: Option<i64>) 
     }
 
     tx.execute(
-        "INSERT INTO categories (name, parent_id, active) VALUES (?1, ?2, 1)",
-        params![name_clean, parent_id],
+        "INSERT INTO categories (name, parent_id, suggested_tags, active) VALUES (?1, ?2, ?3, 1)",
+        params![name_clean, parent_id, clean_suggested],
     )?;
     let id = tx.last_insert_rowid();
     tx.commit()?;
@@ -249,6 +274,7 @@ pub fn create_category(db: State<'_, Db>, name: String, parent_id: Option<i64>) 
         name: name_clean.to_string(),
         parent_id,
         parent_name,
+        suggested_tags: clean_suggested,
         active: true,
         product_count: 0,
     })
@@ -262,11 +288,13 @@ pub fn update_category(
     name: String,
     active: bool,
     parent_id: Option<i64>,
+    suggested_tags: Option<String>,
 ) -> AppResult<CategoryDetailedDto> {
     let name_clean = name.trim();
     if name_clean.is_empty() {
         return Err(AppError::Validation("El nombre de la categoría es obligatorio".into()));
     }
+    let clean_suggested = normalize_suggested_tags(suggested_tags);
     let mut conn = db.conn()?;
     let tx = conn.transaction()?;
 
@@ -310,8 +338,8 @@ pub fn update_category(
 
     let active_int = if active { 1 } else { 0 };
     let affected = tx.execute(
-        "UPDATE categories SET name = ?1, active = ?2, parent_id = ?3 WHERE id = ?4",
-        params![name_clean, active_int, parent_id, id],
+        "UPDATE categories SET name = ?1, active = ?2, parent_id = ?3, suggested_tags = ?4 WHERE id = ?5",
+        params![name_clean, active_int, parent_id, clean_suggested, id],
     )?;
 
     if affected == 0 {
@@ -332,6 +360,7 @@ pub fn update_category(
         name: name_clean.to_string(),
         parent_id,
         parent_name,
+        suggested_tags: clean_suggested,
         active,
         product_count: p_count,
     })
@@ -476,15 +505,12 @@ pub fn search_products_paged(
         }
     }
 
-    // Filtro por etiqueta
+    // Filtro por etiqueta (coincidencia exacta por token, insensible a tildes/mayúsculas y sin falsos positivos)
     if let Some(ref tag) = input.tag {
-        let tag_clean = tag.trim().trim_start_matches('#');
+        let tag_clean = tag.trim().trim_start_matches('#').trim();
         if !tag_clean.is_empty() && tag_clean != "all" {
-            let norm_tag = format!("%{}%", crate::db::normalize_search_text(tag_clean));
-            let raw_tag = format!("%{}%", tag_clean);
-            base_conditions.push("(pos_norm(p.tags) LIKE ? OR p.tags LIKE ? COLLATE NOCASE)".to_string());
-            base_params.push(norm_tag.into());
-            base_params.push(raw_tag.into());
+            base_conditions.push("pos_has_tag(p.tags, ?) = 1".to_string());
+            base_params.push(tag_clean.to_string().into());
         }
     }
 
@@ -1336,6 +1362,143 @@ pub fn list_product_tags(db: State<'_, Db>) -> AppResult<Vec<ProductTag>> {
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Calcula las facetas de etiquetas contextuales para los productos que coinciden con
+/// la categoría/subcategoría, tipo y texto de búsqueda activos (Búsqueda Facetada Contextual).
+/// Solo retorna etiquetas que existen realmente en esos productos, ordenadas por frecuencia.
+pub(crate) fn list_contextual_tags_in_conn(
+    conn: &rusqlite::Connection,
+    input: ContextualTagsInput,
+) -> AppResult<Vec<ContextualTagFacet>> {
+    use std::collections::{HashMap, HashSet};
+
+    // 1. Cargar mapa de etiquetas maestras para preservar nombre canónico y color
+    let mut master_tags: HashMap<String, (String, String)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT name, color_hex FROM product_tags WHERE active = 1",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows.flatten() {
+            let clean = row.0.trim().trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                let norm = crate::db::normalize_search_text(clean);
+                master_tags.insert(norm, (clean.to_string(), row.1));
+            }
+        }
+    }
+
+    // 2. Construir condiciones WHERE espejo de `search_products_paged` (sin filtro de tag)
+    let mut conditions = vec![
+        "p.active = 1".to_string(),
+        "p.tags IS NOT NULL".to_string(),
+        "TRIM(p.tags) != ''".to_string(),
+    ];
+    let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(ref q) = input.query {
+        let q_trimmed = q.trim();
+        if !q_trimmed.is_empty() {
+            let norm_pattern = format!("%{}%", crate::db::normalize_search_text(q_trimmed));
+            let raw_pattern = format!("%{}%", q_trimmed);
+            conditions.push(
+                "(\
+                    pos_norm(p.name) LIKE ? OR pos_norm(p.sku) LIKE ? OR pos_norm(p.barcode) LIKE ? OR pos_norm(p.tags) LIKE ? OR pos_norm(c.name) LIKE ? \
+                    OR p.name LIKE ? COLLATE NOCASE OR p.sku LIKE ? COLLATE NOCASE OR p.barcode LIKE ? COLLATE NOCASE OR p.tags LIKE ? COLLATE NOCASE OR c.name LIKE ? COLLATE NOCASE\
+                )".to_string(),
+            );
+            params_vec.push(norm_pattern.clone().into());
+            params_vec.push(norm_pattern.clone().into());
+            params_vec.push(norm_pattern.clone().into());
+            params_vec.push(norm_pattern.clone().into());
+            params_vec.push(norm_pattern.into());
+            params_vec.push(raw_pattern.clone().into());
+            params_vec.push(raw_pattern.clone().into());
+            params_vec.push(raw_pattern.clone().into());
+            params_vec.push(raw_pattern.clone().into());
+            params_vec.push(raw_pattern.into());
+        }
+    }
+
+    if let Some(ref cat) = input.category {
+        let cat_trimmed = cat.trim();
+        if !cat_trimmed.is_empty() && cat_trimmed != "all" {
+            let norm_cat = crate::db::normalize_search_text(cat_trimmed);
+            conditions.push(
+                "(pos_norm(c.name) = ? OR c.name = ? COLLATE NOCASE OR c.parent_id IN (SELECT id FROM categories WHERE pos_norm(name) = ? OR name = ? COLLATE NOCASE))".to_string(),
+            );
+            params_vec.push(norm_cat.clone().into());
+            params_vec.push(cat_trimmed.to_string().into());
+            params_vec.push(norm_cat.into());
+            params_vec.push(cat_trimmed.to_string().into());
+        }
+    }
+
+    match input.type_filter.as_deref().unwrap_or("all") {
+        "products" => conditions.push("p.is_service = 0 AND p.is_bundle = 0".to_string()),
+        "services" => conditions.push("p.is_service = 1".to_string()),
+        "bundles" => conditions.push("p.is_bundle = 1".to_string()),
+        _ => {}
+    }
+
+    let where_sql = conditions.join(" AND ");
+    let sql = format!("SELECT p.tags FROM {PRODUCT_FROM} WHERE {where_sql}");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+        r.get::<_, String>(0)
+    })?;
+
+    // 3. Contar productos únicos por etiqueta normalizada
+    let mut counts: HashMap<String, (String, String, i64)> = HashMap::new();
+    for raw_tags in rows.flatten() {
+        let tokens = crate::db::split_tag_tokens(&raw_tags);
+        let mut seen_in_product: HashSet<String> = HashSet::new();
+        for tok in tokens {
+            let norm = crate::db::normalize_search_text(&tok);
+            if norm.is_empty() || !seen_in_product.insert(norm.clone()) {
+                continue;
+            }
+            let entry = counts.entry(norm.clone()).or_insert_with(|| {
+                if let Some((canonical_name, color_hex)) = master_tags.get(&norm) {
+                    (canonical_name.clone(), color_hex.clone(), 0)
+                } else {
+                    (tok.clone(), "#3b82f6".to_string(), 0)
+                }
+            });
+            entry.2 += 1;
+        }
+    }
+
+    let mut facets: Vec<ContextualTagFacet> = counts
+        .into_values()
+        .map(|(name, color_hex, count)| ContextualTagFacet {
+            name,
+            color_hex,
+            count,
+        })
+        .collect();
+
+    facets.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(facets)
+}
+
+/// Comando IPC: Lista las etiquetas contextuales disponibles para la búsqueda/categoría actual.
+#[tauri::command]
+pub fn list_contextual_tags(
+    db: State<'_, Db>,
+    input: ContextualTagsInput,
+) -> AppResult<Vec<ContextualTagFacet>> {
+    let conn = db.read_conn()?;
+    list_contextual_tags_in_conn(&conn, input)
+}
+
 /// Crea una nueva etiqueta maestra.
 #[tauri::command]
 pub fn create_product_tag(db: State<'_, Db>, name: String, color_hex: String) -> AppResult<ProductTag> {
@@ -1631,6 +1794,96 @@ mod tests {
         assert_eq!(norm_search("CAFÉ"), vec![102]);
         assert_eq!(norm_search("CAFE"), vec![102]);
         assert_eq!(norm_search("sello"), vec![102]);
+    }
+
+    #[test]
+    fn test_contextual_tags_filter_by_category_and_exact_tag_match() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::register_custom_functions(&conn).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+
+        // Categorías: Despensa (padre) -> Panadería (hija), y Bebidas (padre)
+        conn.execute("INSERT INTO categories (id, name, parent_id, active) VALUES (1, 'Despensa y Mercado', NULL, 1)", []).unwrap();
+        conn.execute("INSERT INTO categories (id, name, parent_id, active) VALUES (2, 'Panadería', 1, 1)", []).unwrap();
+        conn.execute("INSERT INTO categories (id, name, parent_id, active) VALUES (3, 'Lácteos', 1, 1)", []).unwrap();
+        conn.execute("INSERT INTO categories (id, name, parent_id, active) VALUES (4, 'Bebidas', NULL, 1)", []).unwrap();
+
+        // Etiquetas maestras
+        conn.execute("INSERT INTO product_tags (name, color_hex, active) VALUES ('Alfajor', '#f59e0b', 1)", []).unwrap();
+        conn.execute("INSERT INTO product_tags (name, color_hex, active) VALUES ('Pan', '#10b981', 1)", []).unwrap();
+        conn.execute("INSERT INTO product_tags (name, color_hex, active) VALUES ('Fría', '#06b6d4', 1)", []).unwrap();
+
+        // Productos en Panadería
+        conn.execute(
+            "INSERT INTO products (id, sku, name, category_id, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active, tags)
+             VALUES (10, 'PAN-1', 'ALFAJOR DEL CERRO 85G', 2, 'pza', 480000, 300000, 12.0, 0, 0, 1, 1, 'Alfajor, Dulce')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO products (id, sku, name, category_id, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active, tags)
+             VALUES (11, 'PAN-2', 'ALFAJOR BLANCO 40G', 2, 'pza', 300000, 200000, 9.0, 0, 0, 1, 1, '#alfajor; #pan')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO products (id, sku, name, category_id, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active, tags)
+             VALUES (12, 'PAN-3', 'EMPANADA DE POLLO', 2, 'pza', 250000, 150000, 5.0, 0, 0, 1, 1, 'Empanada')",
+            [],
+        ).unwrap();
+        // Producto en Lácteos (hermana dentro de Despensa)
+        conn.execute(
+            "INSERT INTO products (id, sku, name, category_id, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active, tags)
+             VALUES (13, 'LAC-1', 'LECHE ENTERA', 3, 'pza', 450000, 350000, 10.0, 0, 0, 1, 1, 'Deslactosada')",
+            [],
+        ).unwrap();
+        // Producto en Bebidas (otra categoría)
+        conn.execute(
+            "INSERT INTO products (id, sku, name, category_id, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active, tags)
+             VALUES (14, 'BEB-1', 'GASEOSA 400ML', 4, 'pza', 350000, 250000, 20.0, 0, 0, 1, 1, 'Fría')",
+            [],
+        ).unwrap();
+
+        // 1. Al filtrar por Panadería, solo deben aparecer etiquetas de Panadería (NO Fría ni Deslactosada)
+        let panaderia_facets = list_contextual_tags_in_conn(
+            &conn,
+            ContextualTagsInput {
+                category: Some("Panadería".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(panaderia_facets.len(), 4);
+        assert_eq!(panaderia_facets[0].name, "Alfajor");
+        assert_eq!(panaderia_facets[0].count, 2);
+        assert_eq!(panaderia_facets[0].color_hex, "#f59e0b");
+        assert!(!panaderia_facets.iter().any(|f| f.name == "Fría"));
+        assert!(!panaderia_facets.iter().any(|f| f.name == "Deslactosada"));
+
+        // 2. Al filtrar por categoría padre Despensa y Mercado, incluye Panadería + Lácteos, pero NO Bebidas
+        let despensa_facets = list_contextual_tags_in_conn(
+            &conn,
+            ContextualTagsInput {
+                category: Some("Despensa y Mercado".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(despensa_facets.iter().any(|f| f.name == "Alfajor" && f.count == 2));
+        assert!(despensa_facets.iter().any(|f| f.name == "Deslactosada" && f.count == 1));
+        assert!(!despensa_facets.iter().any(|f| f.name == "Fría"));
+
+        // 3. pos_has_tag debe evitar falsos positivos ('Pan' NO debe coincidir con 'Empanada')
+        let matched_ids: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM products WHERE pos_has_tag(tags, 'Pan') = 1 ORDER BY id ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        };
+        assert_eq!(matched_ids, vec![11], "Solo PAN-2 tiene la etiqueta exacta Pan; PAN-3 (Empanada) no debe coincidir");
     }
 }
 

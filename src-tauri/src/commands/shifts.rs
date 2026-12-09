@@ -141,6 +141,8 @@ pub async fn open_shift(
 ) -> AppResult<CashShift> {
     let (mut shift, cfg, erp_user_id) = {
         let conn = db.conn()?;
+        crate::security::check_offline_ttl_for_new_shift(&conn, crate::security::now_unix_secs())
+            .map_err(AppError::Auth)?;
         let created = open_shift_in_conn(&conn, user_id, &input)?;
         let cfg = resolve_erp_config(&conn);
         let erp_uid: Option<String> = conn
@@ -175,6 +177,9 @@ pub async fn open_shift(
                 .await
             {
                 if res.status().is_success() {
+                    if let Ok(conn) = db.conn() {
+                        crate::security::record_erp_contact(&conn);
+                    }
                     if let Ok(json_res) = res.json::<serde_json::Value>().await {
                         match crate::commands::sync::extract_matching_erp_turno_id(&shift.folio, &json_res) {
                             Ok(Some(tid)) => {

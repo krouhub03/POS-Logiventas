@@ -30,6 +30,30 @@ pub fn normalize_search_text(text: &str) -> String {
     out
 }
 
+/// Divide una cadena de etiquetas separada por comas o punto y coma en tokens limpios
+/// (sin espacios sobrantes ni prefijo `#`).
+pub fn split_tag_tokens(tags_str: &str) -> Vec<String> {
+    tags_str
+        .split(|c| c == ',' || c == ';')
+        .map(|token| token.trim().trim_start_matches('#').trim())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_string())
+        .collect()
+}
+
+/// Verifica si una cadena de etiquetas contiene exactamente el token `target_tag`
+/// (insensible a mayúsculas, minúsculas, tildes y prefijo `#`), evitando falsos positivos
+/// de subcadenas como `"pan"` coincidiendo con `"empanada"`.
+pub fn tags_contain_exact(tags_str: &str, target_tag: &str) -> bool {
+    let target_norm = normalize_search_text(target_tag.trim().trim_start_matches('#').trim());
+    if target_norm.is_empty() {
+        return false;
+    }
+    split_tag_tokens(tags_str)
+        .into_iter()
+        .any(|tok| normalize_search_text(&tok) == target_norm)
+}
+
 /// Registra funciones escalares personalizadas en SQLite (ej. normalización Unicode).
 pub fn register_custom_functions(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function(
@@ -39,6 +63,20 @@ pub fn register_custom_functions(conn: &Connection) -> rusqlite::Result<()> {
         |ctx| {
             let val: Option<String> = ctx.get(0)?;
             Ok(val.map(|s| normalize_search_text(&s)).unwrap_or_default())
+        },
+    )?;
+    conn.create_scalar_function(
+        "pos_has_tag",
+        2,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let tags_val: Option<String> = ctx.get(0)?;
+            let target_val: Option<String> = ctx.get(1)?;
+            let matched = match (tags_val, target_val) {
+                (Some(tags), Some(target)) => tags_contain_exact(&tags, &target),
+                _ => false,
+            };
+            Ok(if matched { 1i64 } else { 0i64 })
         },
     )?;
     Ok(())

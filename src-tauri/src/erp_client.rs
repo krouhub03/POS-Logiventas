@@ -64,30 +64,45 @@ impl Default for ErpClient {
 }
 
 /// Lee un parámetro no vacío desde la tabla `settings`.
+/// Para secretos sensibles (`terminal_token`, `erp_api_token`), descifra transparentemente DPAPI.
 pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = ?1",
-        params![key],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .filter(|s| !s.is_empty())
+    let raw = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.is_empty())?;
+
+    if crate::security::is_secret_setting_key(key) {
+        crate::security::unprotect_secret(&raw)
+    } else {
+        Some(raw)
+    }
 }
 
 /// Guarda o actualiza un parámetro en la tabla `settings`.
+/// Para secretos sensibles (`terminal_token`, `erp_api_token`), cifra automáticamente con DPAPI.
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    let stored = if crate::security::is_secret_setting_key(key) && !value.is_empty() {
+        crate::security::protect_secret(value)
+    } else {
+        value.to_string()
+    };
+
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
-        params![key, value],
+        params![key, stored],
     )?;
     Ok(())
 }
 
 /// Resuelve la configuración del ERP de forma determinista:
-/// - URL: `erp_url` -> `erp_api_url` -> `"https://metahabi.com"`
-/// - Token: `terminal_token` -> `erp_api_token` -> `""`
+/// - URL: `erp_url` -> `erp_api_url` -> `"https://metahabi.com"` (con política estricta HTTPS/dominio en producción)
+/// - Token: `terminal_token` -> `erp_api_token` -> `""` (descifrado vía DPAPI)
 pub fn resolve_erp_config(conn: &Connection) -> ErpConfig {
-    let base_url = get_setting(conn, "erp_url")
+    let raw_base_url = get_setting(conn, "erp_url")
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -96,6 +111,8 @@ pub fn resolve_erp_config(conn: &Connection) -> ErpConfig {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| DEFAULT_ERP_URL.to_string());
+
+    let base_url = crate::security::enforce_erp_url_policy(&raw_base_url, cfg!(not(debug_assertions)));
 
     let token = get_setting(conn, "terminal_token")
         .map(|s| s.trim().to_string())

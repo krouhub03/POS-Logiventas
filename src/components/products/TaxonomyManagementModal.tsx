@@ -55,6 +55,8 @@ export function TaxonomyManagementModal({
   const [isEditingCategory, setIsEditingCategory] = useState(false);
   const [categoryFormId, setCategoryFormId] = useState<number | null>(null);
   const [categoryFormName, setCategoryFormName] = useState("");
+  const [categoryFormParentId, setCategoryFormParentId] = useState<number | null>(null);
+  const [categoryFormSuggestedTags, setCategoryFormSuggestedTags] = useState("");
   const [categoryFormActive, setCategoryFormActive] = useState(true);
   const [categorySubmitting, setCategorySubmitting] = useState(false);
 
@@ -147,12 +149,24 @@ export function TaxonomyManagementModal({
     try {
       setCategorySubmitting(true);
       if (categoryFormId) {
-        await api.categories.update(categoryFormId, cleanName, categoryFormActive);
+        await api.categories.update(
+          categoryFormId,
+          cleanName,
+          categoryFormActive,
+          categoryFormParentId,
+          categoryFormSuggestedTags.trim() || null
+        );
       } else {
-        await api.categories.create(cleanName);
+        await api.categories.create(
+          cleanName,
+          categoryFormParentId,
+          categoryFormSuggestedTags.trim() || null
+        );
       }
       setCategoryFormId(null);
       setCategoryFormName("");
+      setCategoryFormParentId(null);
+      setCategoryFormSuggestedTags("");
       setCategoryFormActive(true);
       setIsEditingCategory(false);
       await loadCategories();
@@ -175,6 +189,8 @@ export function TaxonomyManagementModal({
     }
     setCategoryFormId(c.id);
     setCategoryFormName(c.name);
+    setCategoryFormParentId(c.parentId ?? null);
+    setCategoryFormSuggestedTags(c.suggestedTags ?? "");
     setCategoryFormActive(c.active);
     setIsEditingCategory(true);
   };
@@ -431,6 +447,19 @@ export function TaxonomyManagementModal({
                       onChange={(e) => setCategoryFormName(e.target.value)}
                       placeholder="Ej: Licores, Bebidas, Abarrotes, Snacks..."
                       className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+
+                  <div className="flex-1 min-w-[220px]">
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                      Etiquetas sugeridas (opcional, separadas por coma):
+                    </label>
+                    <input
+                      type="text"
+                      value={categoryFormSuggestedTags}
+                      onChange={(e) => setCategoryFormSuggestedTags(e.target.value)}
+                      placeholder="Ej: Alfajor, Ponqué, Sin Azúcar..."
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-amber-500"
                     />
                   </div>
 

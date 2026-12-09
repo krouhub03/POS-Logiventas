@@ -252,6 +252,10 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     let c_erp_id = c["id"].as_str().unwrap_or_default().trim();
                     let c_name = c["nombre"].as_str().unwrap_or_default().trim();
                     let c_padre_erp_id = c["padreId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                    let c_suggested_tags = c["etiquetasSugeridas"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
 
                     if c_erp_id.is_empty() || c_name.is_empty() {
                         continue;
@@ -285,8 +289,8 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
 
                     if let Some(cid) = existing_by_erp {
                         let _ = tx.execute(
-                            "UPDATE categories SET name = ?1, parent_id = ?2, active = 1 WHERE id = ?3",
-                            params![c_name, parent_local_id, cid],
+                            "UPDATE categories SET name = ?1, parent_id = ?2, suggested_tags = ?3, active = 1 WHERE id = ?4",
+                            params![c_name, parent_local_id, c_suggested_tags, cid],
                         );
                     } else {
                         let existing_by_name: Option<i64> = tx
@@ -298,13 +302,13 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                             .ok();
                         if let Some(cid) = existing_by_name {
                             let _ = tx.execute(
-                                "UPDATE categories SET erp_id = ?1, parent_id = ?2, active = 1 WHERE id = ?3",
-                                params![c_erp_id, parent_local_id, cid],
+                                "UPDATE categories SET erp_id = ?1, parent_id = ?2, suggested_tags = ?3, active = 1 WHERE id = ?4",
+                                params![c_erp_id, parent_local_id, c_suggested_tags, cid],
                             );
                         } else {
                             let _ = tx.execute(
-                                "INSERT INTO categories (erp_id, name, parent_id, active) VALUES (?1, ?2, ?3, 1)",
-                                params![c_erp_id, c_name, parent_local_id],
+                                "INSERT INTO categories (erp_id, name, parent_id, suggested_tags, active) VALUES (?1, ?2, ?3, ?4, 1)",
+                                params![c_erp_id, c_name, parent_local_id, c_suggested_tags],
                             );
                         }
                     }

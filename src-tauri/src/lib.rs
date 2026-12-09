@@ -3,6 +3,7 @@ mod db;
 mod erp_client;
 mod error;
 mod models;
+pub mod security;
 
 use tauri::{Emitter, Manager};
 
@@ -92,6 +93,7 @@ pub fn run() {
             commands::products::list_pos_terminals,
             commands::products::list_inventory_movements,
             commands::products::list_product_tags,
+            commands::products::list_contextual_tags,
             commands::products::create_product_tag,
             commands::products::update_product_tag,
             commands::products::delete_product_tag,
