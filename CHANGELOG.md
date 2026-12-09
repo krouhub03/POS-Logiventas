@@ -5,6 +5,18 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.6] - 2026-12-08
+### Agregado
+- **Historial Multi-Caja 100% Cloud Bajo Demanda (`RecentSalesModal.tsx`, `sales.rs`)**: la pestaña **"Todas las Cajas"** ahora consulta directamente la API de Metahabi ERP sin descargar ni almacenar ventas de otras terminales en SQLite local, con paginación incremental (**Cargar más**), debounce de búsqueda (300 ms) y carga bajo demanda de los productos reales de cada venta para vista previa y reimpresión fiel.
+
+### Cambiado
+- **Estados claros de conectividad y licencia Cloud (`RecentSalesModal.tsx`, `license.rs`)**: se diferencian explícitamente los estados de *Sin plan Cloud*, *Terminal sin vincular* y *Sin conexión a la nube* (con botón **Reintentar** y regreso directo a *Esta Caja*).
+
+### Seguridad
+- **Triple cerrojo de acceso Cloud (`permite_sync_cloud`)**: bloqueo preventivo en UI y backend Rust (`list_remote_sales`, `get_remote_sale_detail`) respaldado por validación HTTP `402` en el ERP, impidiendo consultas multi-caja en planes sin acceso Cloud.
+
+---
+
 ## [0.4.5] - 2026-12-08
 ### Agregado
 - **Selector de Categorías y Subcategorías 100% Navegable por Teclado en F10 (`SearchProductModal.tsx`)**: nuevo panel desplegable en 2 columnas (`Categorías` → `Subcategorías`) con atajo directo **`F2`**, navegación con flechas (`↑↓` para moverse, `→` para entrar a subcategorías, `←` para volver a categorías), `Enter` para filtrar, `P` para fijar en `Frecuentes` (`Alt+1..9`) y visualización jerárquica `Categoría › Subcategoría` en la tabla de productos.
