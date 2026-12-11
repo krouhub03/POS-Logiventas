@@ -177,48 +177,95 @@ pub fn unprotect_secret(stored: &str) -> Option<String> {
     }
 }
 
-/// Aplica política estricta de URL del ERP en builds de producción:
+/// Valida la política estricta de URL del ERP en builds de producción:
 /// - Exige esquema `https://`
-/// - Restringe el host a `metahabi.com` y sus subdominios oficiales (`*.metahabi.com`)
-/// - Rechaza credenciales embebidas (`@`) o dominios arbitrarios inyectados en SQLite.
-pub fn enforce_erp_url_policy(raw_url: &str, strict_prod: bool) -> String {
+/// - Permite cualquier dominio público HTTPS válido (soporta dominios propios registrados en Metahabi,
+///   subdominios `*.metahabi.com` y `metahabi.com`)
+/// - Rechaza credenciales embebidas (`@`), parámetros/fragmentos (`?`, `#`), IPs literales y hosts locales/privados.
+pub fn validate_erp_url(raw_url: &str, strict_prod: bool) -> Result<String, String> {
     let trimmed = raw_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return DEFAULT_ERP_URL.to_string();
+        return Ok(DEFAULT_ERP_URL.to_string());
     }
 
     if !strict_prod {
-        return trimmed.to_string();
+        return Ok(trimmed.to_string());
     }
 
     let Some(rest) = trimmed.strip_prefix("https://") else {
-        eprintln!(
-            "[security] URL ERP rechazada en producción (se requiere HTTPS): '{}'. Usando '{}'.",
-            trimmed, DEFAULT_ERP_URL
+        return Err(
+            "La dirección del servidor ERP debe usar HTTPS (ej. https://tu-dominio.com).".into(),
         );
-        return DEFAULT_ERP_URL.to_string();
     };
+
+    if rest.contains('?') || rest.contains('#') || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("La dirección del servidor ERP contiene caracteres no permitidos.".into());
+    }
 
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        eprintln!(
-            "[security] Autoridad URL ERP inválida en producción: '{}'. Usando '{}'.",
-            trimmed, DEFAULT_ERP_URL
-        );
-        return DEFAULT_ERP_URL.to_string();
+        return Err("La dirección del servidor ERP es inválida o contiene credenciales embebidas.".into());
     }
 
-    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
-    let allowed = host == "metahabi.com" || host.ends_with(".metahabi.com");
-    if !allowed {
-        eprintln!(
-            "[security] Dominio ERP no autorizado en producción: '{}'. Usando '{}'.",
-            host, DEFAULT_ERP_URL
-        );
-        return DEFAULT_ERP_URL.to_string();
+    if authority.starts_with('[') || authority.contains(']') {
+        return Err("En producción debes ingresar un dominio HTTPS público válido (no direcciones IP).".into());
     }
 
-    trimmed.to_string()
+    let mut authority_parts = authority.split(':');
+    let raw_host = authority_parts.next().unwrap_or("");
+    if let Some(port) = authority_parts.next() {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) || authority_parts.next().is_some() {
+            return Err("El puerto indicado en la URL del servidor ERP no es válido.".into());
+        }
+    }
+
+    let host = raw_host.to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+    {
+        return Err(format!("El dominio '{}' no es un dominio HTTPS público válido.", raw_host));
+    }
+
+    // Rechazar IPs literales (evita SSRF hacia 127.0.0.1, 10.x, 172.16-31.x, 192.168.x, 169.254.x)
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Err("En producción debes ingresar un dominio HTTPS público válido (no direcciones IP).".into());
+    }
+
+    // Rechazar dominios reservados/locales y etiquetas DNS malformadas
+    const RESERVED_LOCAL_TLDS: &[&str] = &["local", "localhost", "internal", "lan", "home", "arpa", "localdomain"];
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-')) {
+        return Err(format!("El dominio '{}' tiene un formato DNS inválido.", raw_host));
+    }
+    let tld = *labels.last().unwrap_or(&"");
+    let valid_tld = (tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_lowercase()))
+        || (tld.starts_with("xn--") && tld.len() > 4);
+    if !valid_tld || RESERVED_LOCAL_TLDS.contains(&tld) {
+        return Err(format!("El dominio '{}' no corresponde a un dominio público válido.", raw_host));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Aplica política estricta de URL del ERP en lecturas de configuración almacenada:
+/// si una URL guardada viola la política en producción, registra el evento y usa `DEFAULT_ERP_URL`.
+pub fn enforce_erp_url_policy(raw_url: &str, strict_prod: bool) -> String {
+    match validate_erp_url(raw_url, strict_prod) {
+        Ok(valid_url) => valid_url,
+        Err(reason) => {
+            eprintln!(
+                "[security] URL ERP rechazada en producción ('{}'): {}. Usando '{}'.",
+                raw_url.trim(),
+                reason,
+                DEFAULT_ERP_URL
+            );
+            DEFAULT_ERP_URL.to_string()
+        }
+    }
 }
 
 /// Calcula el tiempo de bloqueo progresivo en segundos ante intentos fallidos de PIN.
@@ -378,7 +425,8 @@ mod tests {
     }
 
     #[test]
-    fn prod_url_policy_blocks_http_and_external_domains() {
+    fn prod_url_policy_allows_public_https_domains_and_blocks_unsafe_urls() {
+        // Dominios oficiales y dominios personalizados registrados en Metahabi
         assert_eq!(
             enforce_erp_url_policy("https://metahabi.com/", true),
             "https://metahabi.com"
@@ -388,17 +436,47 @@ mod tests {
             "https://api.metahabi.com"
         );
         assert_eq!(
+            enforce_erp_url_policy("https://cmegalider.com/", true),
+            "https://cmegalider.com"
+        );
+        assert_eq!(
+            enforce_erp_url_policy("https://ferreteria-norte.com.co/", true),
+            "https://ferreteria-norte.com.co"
+        );
+        assert_eq!(
+            enforce_erp_url_policy("https://pos.mi-negocio.net", true),
+            "https://pos.mi-negocio.net"
+        );
+
+        // Bloquea HTTP sin cifrar en producción
+        assert_eq!(
             enforce_erp_url_policy("http://metahabi.com", true),
             DEFAULT_ERP_URL
         );
         assert_eq!(
-            enforce_erp_url_policy("https://evil-attacker.com", true),
+            enforce_erp_url_policy("http://cmegalider.com", true),
             DEFAULT_ERP_URL
         );
+
+        // Bloquea credenciales embebidas, IPs literales, localhost y TLDs locales (anti-SSRF)
+        assert!(validate_erp_url("https://metahabi.com@evil.com", true).is_err());
+        assert!(validate_erp_url("https://127.0.0.1", true).is_err());
+        assert!(validate_erp_url("https://192.168.1.50", true).is_err());
+        assert!(validate_erp_url("https://169.254.169.254", true).is_err());
+        assert!(validate_erp_url("https://[::1]", true).is_err());
+        assert!(validate_erp_url("https://localhost", true).is_err());
+        assert!(validate_erp_url("https://intranet.local", true).is_err());
+        assert!(validate_erp_url("https://cmegalider.com?foo=bar", true).is_err());
+
         assert_eq!(
             enforce_erp_url_policy("https://metahabi.com@evil.com", true),
             DEFAULT_ERP_URL
         );
+        assert_eq!(
+            enforce_erp_url_policy("https://192.168.1.10", true),
+            DEFAULT_ERP_URL
+        );
+
         // En desarrollo permite localhost HTTP
         assert_eq!(
             enforce_erp_url_policy("http://localhost:3000", false),

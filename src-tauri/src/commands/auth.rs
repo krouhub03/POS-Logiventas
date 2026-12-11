@@ -288,12 +288,12 @@ fn save_synced_users(conn: &rusqlite::Connection, json: &Value) -> AppResult<Vec
     Ok(result)
 }
 
-pub fn sanitize_erp_url(raw_url: &str) -> String {
+fn normalize_raw_erp_url(raw_url: &str) -> String {
     let trimmed = raw_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return "https://metahabi.com".to_string();
     }
-    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else if trimmed.starts_with("localhost")
         || trimmed.starts_with("127.0.0.1")
@@ -304,8 +304,18 @@ pub fn sanitize_erp_url(raw_url: &str) -> String {
         format!("http://{}", trimmed)
     } else {
         format!("https://{}", trimmed)
-    };
+    }
+}
+
+pub fn sanitize_erp_url(raw_url: &str) -> String {
+    let normalized = normalize_raw_erp_url(raw_url);
     crate::security::enforce_erp_url_policy(&normalized, cfg!(not(debug_assertions)))
+}
+
+pub fn validate_and_sanitize_erp_url(raw_url: &str) -> AppResult<String> {
+    let normalized = normalize_raw_erp_url(raw_url);
+    crate::security::validate_erp_url(&normalized, cfg!(not(debug_assertions)))
+        .map_err(AppError::Auth)
 }
 
 #[tauri::command]
@@ -357,7 +367,7 @@ pub async fn pair_terminal_code(
     erp_client: State<'_, ErpClient>,
     input: PairCodeInput,
 ) -> AppResult<TerminalStatus> {
-    let clean_url = sanitize_erp_url(&input.erp_url);
+    let clean_url = validate_and_sanitize_erp_url(&input.erp_url)?;
     let url = format!("{}/api/pos/v1/terminal/vincular", clean_url);
 
     let sanitized_code = input.code.replace(' ', "").trim().to_uppercase();
@@ -441,7 +451,7 @@ pub async fn pair_terminal_login(
     erp_client: State<'_, ErpClient>,
     input: PairLoginInput,
 ) -> AppResult<PairLoginResult> {
-    let clean_url = sanitize_erp_url(&input.erp_url);
+    let clean_url = validate_and_sanitize_erp_url(&input.erp_url)?;
     let url = format!("{}/api/pos/v1/terminal/login-setup", clean_url);
 
     let mut payload = serde_json::json!({
@@ -949,7 +959,7 @@ pub async fn reconnect_terminal(
             .or_else(|| get_setting(&conn, "erp_url"))
             .or_else(|| get_setting(&conn, "erp_api_url"))
             .unwrap_or_else(|| DEFAULT_ERP_URL.to_string());
-        let url = sanitize_erp_url(&raw_url);
+        let url = validate_and_sanitize_erp_url(&raw_url)?;
 
         let cid = input
             .caja_id

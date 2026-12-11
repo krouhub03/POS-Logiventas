@@ -22,7 +22,7 @@ export function PairingScreen({
 
   const [tab, setTab] = useState<"code" | "login">("code");
   const [erpUrl, setErpUrl] = useState(
-    terminalStatus?.erpUrl && !terminalStatus.erpUrl.includes("localhost") && !terminalStatus.erpUrl.includes("cmegalider.com")
+    terminalStatus?.erpUrl && !terminalStatus.erpUrl.includes("localhost")
       ? terminalStatus.erpUrl
       : initialErpUrl
   );

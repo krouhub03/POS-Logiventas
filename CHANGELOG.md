@@ -5,6 +5,17 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.8] - 2026-12-10
+### Corregido
+- **Soporte Multi-Tenant para Todos los Dominios Personalizados en Metahabi (`security.rs`, `auth.rs`, `PairingScreen.tsx`)**: la política de URL en producción (`validate_erp_url` / `enforce_erp_url_policy`) ahora permite cualquier dominio público HTTPS válido registrado en Metahabi (como `cmegalider.com` y cualquier dominio propio de cliente), evitando redirecciones silenciosas a `metahabi.com` y desconexiones inesperadas de cajas vinculadas.
+- **Errores Explícitos al Vincular URLs Inválidas (`auth.rs`)**: `pair_terminal_code`, `pair_terminal_login` y `reconnect_terminal` ahora devuelven un mensaje claro si la URL incumple HTTPS o usa hosts no válidos, en lugar de redirigir en silencio.
+- **Persistencia de URL en Pantalla de Vinculación (`PairingScreen.tsx`)**: la pantalla de vinculación ahora conserva correctamente el dominio personalizado cuando la terminal estuvo vinculada previamente.
+
+### Seguridad
+- **Política HTTPS Anti-SSRF (`security.rs`)**: se mantiene el bloqueo estricto en producción contra HTTP sin cifrar, credenciales embebidas (`@`), parámetros/fragmentos (`?`, `#`), direcciones IP literales (IPv4/IPv6) y dominios locales/reservados (`localhost`, `.local`, `.internal`, `.lan`).
+
+---
+
 ## [0.4.7] - 2026-12-09
 ### Agregado
 - **Búsqueda Facetada Contextual de Etiquetas en F10 (`SearchProductModal.tsx`, `products.rs`)**: al seleccionar una categoría o subcategoría (ej. `Despensa y Mercado › Panadería`), el filtro de etiquetas y la nueva barra de chips rápidos muestran **únicamente las etiquetas disponibles en los productos de esa categoría** con su conteo real, facilitando la búsqueda en mostrador sin conocimientos técnicos.
