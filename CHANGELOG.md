@@ -5,6 +5,12 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.9] - 2026-12-10
+### Cambiado
+- **Rediseño de Tarjetas de Productos en Búsqueda F10 (`SearchProductModal.tsx`)**: imágenes protagonistas mucho más grandes y de borde a borde (`h-44 sm:h-48`) para identificar artículos al instante en mostrador, badge flotante de categoría/tipo, indicador `Enter Agregar` en la tarjeta activa, metadatos compactos (`SKU` + etiquetas) y pie de tarjeta limpio con **PVP + impuesto** a la izquierda y **cantidad existente** con semáforo de stock (`• X UND`, `⚠ X UND`, `AGOTADO`) a la derecha, 100% adaptable a modo día y noche.
+
+---
+
 ## [0.4.8] - 2026-12-10
 ### Corregido
 - **Soporte Multi-Tenant para Todos los Dominios Personalizados en Metahabi (`security.rs`, `auth.rs`, `PairingScreen.tsx`)**: la política de URL en producción (`validate_erp_url` / `enforce_erp_url_policy`) ahora permite cualquier dominio público HTTPS válido registrado en Metahabi (como `cmegalider.com` y cualquier dominio propio de cliente), evitando redirecciones silenciosas a `metahabi.com` y desconexiones inesperadas de cajas vinculadas.

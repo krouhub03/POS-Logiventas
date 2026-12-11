@@ -1424,11 +1424,12 @@ export function SearchProductModal({
               {/* =============================================================
                   VISTA EN MODO CARDS (POS TOUCH & VISUAL)
                   ============================================================= */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
                 {products.map((p, idx) => {
                   const isSelected = idx === selectedIndex;
                   const itemTags = parseTags(p.tags, dbTags);
-                  const isLowStock = p.controlsStock && p.stock <= p.minStock;
+                  const isOutOfStock = !p.isService && p.controlsStock && p.stock <= 0;
+                  const isLowStock = !isOutOfStock && p.controlsStock && p.stock <= p.minStock;
                   const kind = p.isBundle ? "bundle" : p.isService ? "service" : "product";
                   const imgSrc = resolveProductImageSrc(p.imageLocalPath, p.imageUrl, kind);
                   const pvpCents = calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents);
@@ -1439,80 +1440,109 @@ export function SearchProductModal({
                       key={`${p.id}-${idx}`}
                       id={`search-row-${idx}`}
                       onClick={() => handleSelectProduct(p)}
-                      className={`group relative p-3 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between select-none ${
+                      className={`group relative rounded-2xl border overflow-hidden transition-all cursor-pointer flex flex-col select-none ${
                         isSelected
-                          ? "bg-sky-200/80 dark:bg-sky-950/40 border-sky-600 dark:border-sky-400 ring-2 ring-sky-600/40 shadow-md scale-[1.01]"
-                          : "bg-white dark:bg-slate-900 border-slate-200/90 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-sm"
+                          ? "bg-white dark:bg-slate-900 border-sky-500 dark:border-sky-400 ring-2 ring-sky-500/40 dark:ring-sky-400/40 shadow-lg shadow-sky-500/15 dark:shadow-sky-500/20 scale-[1.01]"
+                          : isOutOfStock
+                          ? "bg-white/90 dark:bg-slate-900/80 border-slate-200/80 dark:border-slate-800/80 opacity-80 hover:opacity-100 hover:border-slate-300 dark:hover:border-slate-700"
+                          : "bg-white dark:bg-slate-900 border-slate-200/90 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-md dark:hover:shadow-lg dark:hover:shadow-black/30"
                       }`}
                     >
-                      {/* FOTO / MINIATURA DEL PRODUCTO */}
+                      {/* FOTO PROTAGONISTA DE BORDE A BORDE */}
                       {showProductImages ? (
-                        <div className="relative w-full h-32 bg-slate-100 dark:bg-slate-800/80 rounded-xl overflow-hidden mb-2.5 flex items-center justify-center border border-slate-200/60 dark:border-slate-800 shrink-0">
+                        <div
+                          className={`relative w-full h-44 sm:h-48 overflow-hidden flex items-center justify-center shrink-0 border-b border-slate-200/80 dark:border-slate-800/80 ${
+                            isSelected
+                              ? "bg-gradient-to-b from-sky-100/90 via-sky-50/70 to-white dark:from-sky-100 dark:via-slate-100 dark:to-slate-200"
+                              : isOutOfStock
+                              ? "bg-gradient-to-b from-slate-100 to-slate-200/85 dark:from-slate-300 dark:to-slate-400/85"
+                              : "bg-gradient-to-b from-slate-50 via-white to-slate-100/90 dark:from-slate-100 dark:via-white dark:to-slate-200/95"
+                          }`}
+                        >
                           <img
                             src={imgSrc}
                             alt={p.name}
-                            className="w-full h-full object-contain p-2 group-hover:scale-105 transition-transform duration-200"
+                            className={`w-full h-full object-contain p-2.5 group-hover:scale-105 transition-transform duration-200 ${
+                              isOutOfStock && !isSelected ? "grayscale-[25%] opacity-85" : ""
+                            }`}
                             onError={(e) => {
                               (e.currentTarget as HTMLImageElement).src = getDefaultProductImage(kind);
                             }}
                           />
 
-                          {/* Badge de tipo de producto */}
+                          {/* Badge flotante superior izquierdo: Tipo o Categoría */}
                           {p.isBundle ? (
-                            <span className="absolute top-2 left-2 bg-amber-500/95 text-white text-[10px] font-black px-2 py-0.5 rounded-lg shadow-sm flex items-center gap-1 backdrop-blur-xs">
+                            <span className="absolute top-2.5 left-2.5 bg-amber-500 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1">
                               🎁 COMBO
                             </span>
                           ) : p.isService ? (
-                            <span className="absolute top-2 left-2 bg-purple-600/95 text-white text-[10px] font-black px-2 py-0.5 rounded-lg shadow-sm flex items-center gap-1 backdrop-blur-xs">
+                            <span className="absolute top-2.5 left-2.5 bg-purple-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1">
                               🛠️ SERVICIO
+                            </span>
+                          ) : p.categoryName ? (
+                            <span
+                              className="absolute top-2.5 left-2.5 bg-sky-600/95 text-white text-[10px] font-bold px-2.5 py-0.5 rounded-full shadow-sm max-w-[75%] truncate"
+                              title={p.categoryName}
+                            >
+                              {p.categoryName}
                             </span>
                           ) : null}
 
-                          {/* Indicador de selección activa */}
+                          {/* Indicador de selección activa en esquina inferior derecha */}
                           {isSelected && (
-                            <span className="absolute top-2 right-2 bg-sky-500 text-white text-[10px] font-bold px-2 py-0.5 rounded-lg shadow-md animate-in fade-in">
-                              [Enter] Agregar
+                            <span className="absolute bottom-2.5 right-2.5 bg-sky-500 text-white text-[10px] font-bold pl-1.5 pr-2.5 py-1 rounded-lg shadow-md flex items-center gap-1.5 animate-in fade-in">
+                              <kbd className="px-1.5 py-0.2 rounded bg-sky-600/90 border border-sky-300/50 font-mono text-[9px] font-bold">
+                                Enter
+                              </kbd>
+                              <span>Agregar</span>
                             </span>
                           )}
                         </div>
                       ) : (
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-sm shadow-2xs">
-                            {p.isBundle ? "🎁" : p.isService ? "🛠️" : "📦"}
+                        <div className="px-3.5 pt-3 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-sm shrink-0">
+                              {p.isBundle ? "🎁" : p.isService ? "🛠️" : "📦"}
+                            </div>
+                            {p.categoryName && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 truncate">
+                                {p.categoryName}
+                              </span>
+                            )}
                           </div>
                           {isSelected && (
-                            <span className="bg-sky-500 text-white text-[10px] font-bold px-2 py-0.5 rounded-lg shadow-xs">
+                            <span className="bg-sky-500 text-white text-[10px] font-bold px-2 py-0.5 rounded-lg shadow-xs shrink-0">
                               [Enter] Agregar
                             </span>
                           )}
                         </div>
                       )}
 
-                      {/* DATOS DEL PRODUCTO */}
-                      <div className="flex-1 flex flex-col justify-start">
-                        {/* Nombre del producto */}
-                        <h3
-                          className="font-bold text-slate-900 dark:text-white text-xs leading-snug line-clamp-2 min-h-[2.2rem]"
-                          title={p.name}
-                        >
-                          {p.name}
-                        </h3>
+                      {/* CUERPO DE DATOS DEL PRODUCTO */}
+                      <div className="p-3.5 flex-1 flex flex-col justify-between gap-2.5">
+                        <div className="min-w-0">
+                          {/* Nombre del producto */}
+                          <h3
+                            className={`font-bold text-[13px] sm:text-sm leading-snug line-clamp-2 min-h-[2.35rem] ${
+                              isOutOfStock && !isSelected
+                                ? "text-slate-600 dark:text-slate-400"
+                                : "text-slate-900 dark:text-white"
+                            }`}
+                            title={p.name}
+                          >
+                            {p.name}
+                          </h3>
 
-                        {/* SKU / Código de barras & Categoría */}
-                        <div className="flex items-center gap-1.5 mt-1 text-[11px] font-mono">
-                          <span className="font-bold text-slate-500 dark:text-slate-400 truncate">
-                            {p.barcode || p.sku}
-                          </span>
-                          {p.categoryName && (
-                            <span className="text-[10px] font-sans font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 truncate max-w-[100px]">
-                              {p.categoryName}
+                          {/* Fila compacta de metadatos: SKU / Código de barras + Etiquetas */}
+                          <div className="flex items-center flex-wrap gap-1.5 mt-1.5">
+                            <span
+                              className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[160px]"
+                              title={p.barcode || p.sku}
+                            >
+                              <span className="text-slate-400 dark:text-slate-500">SKU:</span>{" "}
+                              {p.barcode || p.sku}
                             </span>
-                          )}
-                        </div>
 
-                        {/* Etiquetas */}
-                        {itemTags.length > 0 && (
-                          <div className="flex flex-wrap gap-1 mt-1.5">
                             {itemTags.slice(0, 2).map((tag) => {
                               const tagColor = tagColorMap.get(tag.toLowerCase().trim()) || "#3b82f6";
                               return (
@@ -1523,62 +1553,73 @@ export function SearchProductModal({
                                     borderColor: `${tagColor}40`,
                                     color: tagColor,
                                   }}
-                                  className="text-[9px] font-mono font-bold px-1.5 py-0.2 rounded border"
+                                  className="text-[10px] font-medium px-2 py-0.2 rounded-full border truncate max-w-[95px]"
                                 >
                                   #{tag}
                                 </span>
                               );
                             })}
                             {itemTags.length > 2 && (
-                              <span className="text-[9px] text-slate-400 font-mono">
+                              <span className="text-[10px] text-slate-400 dark:text-slate-500 font-mono">
                                 +{itemTags.length - 2}
                               </span>
                             )}
                           </div>
-                        )}
-                      </div>
-
-                      {/* PRECIO Y EXISTENCIA */}
-                      <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2">
-                        <div
-                          className="min-w-0"
-                          title={
-                            hasTax
-                              ? `PVP con impuestos: ${formatCents(pvpCents)} (Base: ${formatCents(p.priceCents)}${p.taxRateBp > 0 ? ` + IVA ${Number((p.taxRateBp / 100).toFixed(2))}%` : ""}${(p.taxFixedCents ?? 0) > 0 ? ` + Imp. fijo ${formatCents(p.taxFixedCents ?? 0)}` : ""})`
-                              : undefined
-                          }
-                        >
-                          <div className="font-black text-sm text-emerald-600 dark:text-emerald-400 font-mono truncate">
-                            {formatCents(pvpCents)}
-                          </div>
-                          {hasTax && (
-                            <div className="text-[9px] font-medium text-slate-400 dark:text-slate-500 truncate">
-                              {p.taxRateBp > 0
-                                ? `IVA ${Number((p.taxRateBp / 100).toFixed(2))}% incl.`
-                                : "Imp. incl."}
-                            </div>
-                          )}
                         </div>
-                        <div className="shrink-0 text-right">
-                          {p.isService || !p.controlsStock ? (
-                            <span className="text-slate-400 dark:text-slate-500 text-[10px] font-medium italic">
-                              Servicio
-                            </span>
-                          ) : p.stock <= 0 ? (
-                            <span className="inline-block text-[10px] font-bold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/80 px-2 py-0.5 rounded-md border border-rose-200 dark:border-rose-900/50 uppercase tracking-wider">
-                              Agotado
-                            </span>
-                          ) : (
+
+                        {/* PIE: PRECIO PVP + IMPUESTO Y CANTIDAD EXISTENTE */}
+                        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800/90 flex items-center justify-between gap-2">
+                          <div
+                            className="min-w-0 flex items-baseline gap-1.5 flex-wrap"
+                            title={
+                              hasTax
+                                ? `PVP con impuestos: ${formatCents(pvpCents)} (Base: ${formatCents(p.priceCents)}${p.taxRateBp > 0 ? ` + IVA ${Number((p.taxRateBp / 100).toFixed(2))}%` : ""}${(p.taxFixedCents ?? 0) > 0 ? ` + Imp. fijo ${formatCents(p.taxFixedCents ?? 0)}` : ""})`
+                                : undefined
+                            }
+                          >
                             <span
-                              className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-md ${
-                                isLowStock
-                                  ? "bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-800"
-                                  : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
+                              className={`font-black text-base font-mono tracking-tight leading-none ${
+                                isOutOfStock
+                                  ? "text-slate-500 dark:text-slate-400"
+                                  : "text-emerald-600 dark:text-emerald-400"
                               }`}
                             >
-                              {p.stock} {p.unit}
+                              {formatCents(pvpCents)}
                             </span>
-                          )}
+                            {hasTax && (
+                              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                                {p.taxRateBp > 0
+                                  ? `IVA ${Number((p.taxRateBp / 100).toFixed(2))}% incl.`
+                                  : "Imp. incl."}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="shrink-0">
+                            {p.isService || !p.controlsStock ? (
+                              <span className="inline-flex items-center text-[10px] font-semibold px-2.5 py-1 rounded-full bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/60">
+                                Servicio
+                              </span>
+                            ) : isOutOfStock ? (
+                              <span className="inline-flex items-center text-[10px] font-extrabold px-2.5 py-1 rounded-full bg-rose-100 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800/70 uppercase tracking-wider">
+                                Agotado
+                              </span>
+                            ) : isLowStock ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-bold px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/60">
+                                <span aria-hidden="true">⚠</span>
+                                <span>
+                                  {p.stock} {p.unit}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-bold px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 shrink-0" />
+                                <span>
+                                  {p.stock} {p.unit}
+                                </span>
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
                     </div>
