@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { api } from "../services/api";
 import { formatCents } from "../lib/money";
+import { useModals } from "../contexts/ModalContext";
 import type { CashMovement, CashShift, ShiftPaymentBreakdown, ShiftSummary } from "../types";
 
 interface CloseShiftModalProps {
@@ -164,6 +165,7 @@ function getPaymentTheme(method: ShiftPaymentBreakdown): PaymentTheme {
 }
 
 export function CloseShiftModal({ onShiftClosed, onCancel }: CloseShiftModalProps) {
+  const { alert: modalAlert } = useModals();
   const [summary, setSummary] = useState<ShiftSummary | null>(null);
   const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
   const [showMovementsDetail, setShowMovementsDetail] = useState<boolean>(false);
@@ -326,9 +328,17 @@ export function CloseShiftModal({ onShiftClosed, onCancel }: CloseShiftModalProp
 
       // Imprimir comprobante Z real del turno cerrado si el cajero eligió la opción
       if (printReceipt) {
-        api.printers.printShiftTicket(closedShift.id).catch((printErr) => {
+        try {
+          await api.printers.printShiftTicket(closedShift.id, true);
+        } catch (printErr) {
           console.warn("No se pudo imprimir el comprobante Z de cierre:", printErr);
-        });
+          await modalAlert({
+            title: "Turno Cerrado — Aviso de Impresión",
+            message: `El turno se cerró correctamente, pero no se pudo imprimir el comprobante Z:\n\n${String(printErr)}`,
+            confirmText: "Continuar",
+            variant: "warning",
+          });
+        }
       }
 
       onShiftClosed(closedShift);

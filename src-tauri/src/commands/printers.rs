@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use rusqlite::params;
+use std::io::Write;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+use rusqlite::{params, Connection};
 use tauri::State;
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
+use crate::models::sale::SaleReceipt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,6 +17,168 @@ pub struct SystemPrinter {
     pub driver: Option<String>,
     pub is_default: bool,
     pub is_likely_pos: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PrinterConfig {
+    enabled: bool,
+    printer_type: String,
+    target: String,
+    paper_width: String,
+    col_width: usize,
+    auto_cut: bool,
+    drawer_enabled: bool,
+    drawer_on_print: bool,
+    empresa_nombre: String,
+    empresa_nit: String,
+    empresa_regimen: String,
+    empresa_direccion: String,
+    empresa_telefono: String,
+    empresa_ciudad: String,
+    caja_codigo: String,
+    header_text: String,
+    footer_text: String,
+}
+
+fn get_non_empty_setting(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty())
+}
+
+fn is_legacy_placeholder_header(header: &str, empresa_nombre: &str, empresa_nit: &str) -> bool {
+    let lower = header.to_lowercase();
+    let is_dummy_seed = lower.contains("901.234.567-1") && lower.contains("555-0123");
+    if !is_dummy_seed {
+        return false;
+    }
+    let has_real_business = !empresa_nit.is_empty()
+        || (!empresa_nombre.is_empty() && !empresa_nombre.eq_ignore_ascii_case("MI NEGOCIO POS") && !empresa_nombre.eq_ignore_ascii_case("METAHABI POS"));
+    has_real_business
+}
+
+fn load_printer_config(conn: &Connection) -> PrinterConfig {
+    let enabled = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_enabled'", [], |r| r.get::<_, String>(0))
+        .map(|v| v.trim() != "false")
+        .unwrap_or(true);
+
+    let printer_type = get_non_empty_setting(conn, "printer_type")
+        .unwrap_or_else(|| "system".into())
+        .to_lowercase();
+
+    let mut target = get_non_empty_setting(conn, "printer_target").unwrap_or_default();
+    if target.is_empty() && printer_type == "system" {
+        // Fallback automático a la primera impresora POS o predeterminada de Windows
+        let detected = list_system_printers_windows();
+        if let Some(best) = detected
+            .iter()
+            .find(|p| p.is_likely_pos)
+            .or_else(|| detected.iter().find(|p| p.is_default))
+            .or_else(|| detected.first())
+        {
+            target = best.name.clone();
+        }
+    }
+
+    let paper_width = get_non_empty_setting(conn, "printer_paper_width").unwrap_or_else(|| "58mm".into());
+    let col_width = if paper_width.contains("80") { 48 } else { 32 };
+
+    let auto_cut = conn
+        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
+        .map(|v| v.trim() != "false")
+        .unwrap_or(true);
+
+    let drawer_enabled = conn
+        .query_row("SELECT value FROM settings WHERE key = 'drawer_enabled'", [], |r| r.get::<_, String>(0))
+        .map(|v| v.trim() != "false")
+        .unwrap_or(true);
+
+    let drawer_on_print = conn
+        .query_row("SELECT value FROM settings WHERE key = 'drawer_open_on_print'", [], |r| r.get::<_, String>(0))
+        .or_else(|_| conn.query_row("SELECT value FROM settings WHERE key = 'drawer_open_on_sale'", [], |r| r.get::<_, String>(0)))
+        .map(|v| v.trim() != "false")
+        .unwrap_or(true);
+
+    let empresa_nombre = get_non_empty_setting(conn, "empresa_nombre")
+        .or_else(|| get_non_empty_setting(conn, "business_name"))
+        .unwrap_or_else(|| "METAHABI POS".into());
+
+    let empresa_nit = get_non_empty_setting(conn, "empresa_nit").unwrap_or_default();
+    let empresa_regimen = get_non_empty_setting(conn, "empresa_regimen").unwrap_or_default();
+    let empresa_direccion = get_non_empty_setting(conn, "empresa_direccion").unwrap_or_default();
+    let empresa_telefono = get_non_empty_setting(conn, "empresa_telefono").unwrap_or_default();
+    let empresa_ciudad = get_non_empty_setting(conn, "empresa_ciudad").unwrap_or_default();
+    let caja_codigo = get_non_empty_setting(conn, "caja_codigo").unwrap_or_else(|| "CAJA-01".into());
+
+    let raw_header = get_non_empty_setting(conn, "printer_header_text")
+        .unwrap_or_default()
+        .replace("\\n", "\n");
+    let header_text = if is_legacy_placeholder_header(&raw_header, &empresa_nombre, &empresa_nit) {
+        String::new()
+    } else {
+        raw_header
+    };
+
+    let footer_text = get_non_empty_setting(conn, "printer_footer_text")
+        .map(|s| s.replace("\\n", "\n"))
+        .unwrap_or_else(|| "¡Gracias por su compra!\nConserve este ticket como comprobante.".into());
+
+    PrinterConfig {
+        enabled,
+        printer_type,
+        target,
+        paper_width,
+        col_width,
+        auto_cut,
+        drawer_enabled,
+        drawer_on_print,
+        empresa_nombre,
+        empresa_nit,
+        empresa_regimen,
+        empresa_direccion,
+        empresa_telefono,
+        empresa_ciudad,
+        caja_codigo,
+        header_text,
+        footer_text,
+    }
+}
+
+fn ensure_printer_ready(cfg: &PrinterConfig, require_enabled: bool) -> AppResult<()> {
+    if require_enabled && !cfg.enabled {
+        return Err(AppError::Validation(
+            "La impresión de tickets está deshabilitada en la configuración del POS.".into(),
+        ));
+    }
+    if cfg.target.trim().is_empty() {
+        return Err(AppError::Validation(
+            "No hay ninguna impresora configurada. Selecciona una impresora en Configuración (F7) → Impresora.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Inicializa la impresora ESC/POS: ESC @ (reset), FS . (desactiva multibyte chino), ESC t 2 (CP850)
+fn append_escpos_init(payload: &mut Vec<u8>) {
+    payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
+}
+
+/// Pulso RJ11 estándar de cajón monedero (Pin 2 y Pin 5)
+fn append_drawer_pulse(payload: &mut Vec<u8>) {
+    payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
+    payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
+}
+
+/// Avance estándar de papel + corte ESC/POS unificado (GS V A 0)
+fn append_feed_and_cut(payload: &mut Vec<u8>, auto_cut: bool) {
+    payload.extend_from_slice(b"\n\n\n\n\n");
+    if auto_cut {
+        payload.extend_from_slice(b"\x1D\x56\x41\x00");
+    }
 }
 
 /// Identifica si el nombre, puerto o driver corresponden a una impresora de tickets térmicos
@@ -240,109 +406,114 @@ pub fn send_raw_to_printer_spooler(_printer_name: &str, _raw_data: &[u8], _doc_t
     Ok(())
 }
 
+/// Envía bytes ESC/POS a una impresora de red Ethernet/WiFi por socket TCP (puerto 9100 por defecto)
+pub fn send_raw_to_network_printer(target: &str, raw_data: &[u8]) -> Result<(), String> {
+    let trimmed = target.trim();
+    let addr_str = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{}:9100", trimmed)
+    };
+
+    let sock_addr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("Dirección de impresora de red inválida '{}': {}", addr_str, e))?
+        .next()
+        .ok_or_else(|| format!("No se pudo resolver la dirección de red '{}'", addr_str))?;
+
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(4))
+        .map_err(|e| format!("No se pudo conectar a la impresora de red '{}' (timeout 4s): {}", addr_str, e))?;
+
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream
+        .write_all(raw_data)
+        .map_err(|e| format!("Error enviando datos a la impresora de red '{}': {}", addr_str, e))?;
+    stream
+        .flush()
+        .map_err(|e| format!("Error confirmando transmisión a la impresora de red '{}': {}", addr_str, e))?;
+    Ok(())
+}
+
+/// Envía bytes ESC/POS a un puerto serial COM (ej. COM3 -> \\.\COM3 en Windows)
+pub fn send_raw_to_serial_port(target: &str, raw_data: &[u8]) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Puerto serial vacío. Configura un puerto como COM3.".into());
+    }
+
+    #[cfg(windows)]
+    let device_path = if trimmed.starts_with(r"\\.\") {
+        trimmed.to_string()
+    } else {
+        format!(r"\\.\{}", trimmed.to_uppercase())
+    };
+    #[cfg(not(windows))]
+    let device_path = trimmed.to_string();
+
+    let mut port = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&device_path)
+        .map_err(|e| format!("No se pudo abrir el puerto serial '{}': {}", trimmed, e))?;
+
+    port.write_all(raw_data)
+        .map_err(|e| format!("Error escribiendo en el puerto serial '{}': {}", trimmed, e))?;
+    port.flush()
+        .map_err(|e| format!("Error vaciando búfer en el puerto serial '{}': {}", trimmed, e))?;
+    Ok(())
+}
+
+/// Despacha un payload ESC/POS según `printer_type` (system WinSpool, network TCP 9100 o serial COM)
+fn dispatch_escpos_payload(cfg: &PrinterConfig, raw_data: &[u8], doc_title: &str) -> AppResult<()> {
+    let res = match cfg.printer_type.as_str() {
+        "network" => send_raw_to_network_printer(&cfg.target, raw_data),
+        "serial" => send_raw_to_serial_port(&cfg.target, raw_data),
+        _ => send_raw_to_printer_spooler(&cfg.target, raw_data, doc_title),
+    };
+    res.map_err(AppError::Validation)
+}
+
 /// Envía un ticket de prueba formateado en ESC/POS con corte de papel y pulso de cajón si está configurado
 #[tauri::command]
 pub fn test_print_ticket(db: State<'_, Db>) -> AppResult<String> {
     let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, false)?;
 
-    let printer_target: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "POS-58".into());
-
-    let paper_width: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_paper_width'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "58mm".into());
-
-    let auto_cut = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let drawer_on_print = conn
-        .query_row("SELECT value FROM settings WHERE key = 'drawer_open_on_print'", [], |r| r.get::<_, String>(0))
-        .or_else(|_| conn.query_row("SELECT value FROM settings WHERE key = 'drawer_open_on_sale'", [], |r| r.get::<_, String>(0)))
-        .map(|v| v != "false")
-        .unwrap_or(true);
-
-    let drawer_enabled = conn
-        .query_row("SELECT value FROM settings WHERE key = 'drawer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let empresa_nombre: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nombre'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "MI NEGOCIO POS".into());
-
-    let empresa_nit: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nit'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_regimen: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_regimen'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_direccion: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_direccion'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_telefono: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_telefono'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_ciudad: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_ciudad'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let header_text: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_header_text'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let footer_text: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_footer_text'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "¡Gracias por su compra!\nConserve su ticket.".into());
-
-    let col_width = if paper_width.contains("80") { 48 } else { 32 };
+    let col_width = cfg.col_width;
     let separator = "-".repeat(col_width);
 
-    // Construcción del payload binario ESC/POS
     let mut payload = Vec::new();
+    append_escpos_init(&mut payload);
 
-    // 1. Inicializar impresora (ESC @), desactivar modo multibyte chino (FS .) y seleccionar tabla CP850/CP437 (ESC t 2)
-    payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
-
-    // 2. Si el cajón está configurado para abrir al imprimir, enviar pulso eléctrico RJ11
-    if drawer_enabled && drawer_on_print {
-        // Pulso Pin 2 y Pin 5 (ESC p 0 25 250)
-        payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
-        payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
+    if cfg.drawer_enabled && cfg.drawer_on_print {
+        append_drawer_pulse(&mut payload);
     }
 
-    // 3. Encabezado centrado con negrita + doble altura (ESC a 1, ESC ! 0x18) sin deformar el ancho
     payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado
     payload.extend_from_slice(b"\x1B\x45\x01"); // Negrita ON
     payload.extend_from_slice(&encode_escpos_text("*** TICKET DE PRUEBA ***\n"));
-    payload.extend_from_slice(b"\x1B\x21\x18"); // Doble altura + Negrita (1x ancho para no estirar letras)
-    payload.extend_from_slice(&encode_escpos_text(empresa_nombre.trim()));
+    payload.extend_from_slice(b"\x1B\x21\x18"); // Doble altura + Negrita
+    payload.extend_from_slice(&encode_escpos_text(cfg.empresa_nombre.trim()));
     payload.push(b'\n');
     payload.extend_from_slice(b"\x1B\x21\x00\x1B\x45\x00"); // Normal
 
-    if !empresa_nit.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("NIT/RUT: {}\n", empresa_nit.trim())));
+    if !cfg.empresa_nit.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("NIT/RUT: {}\n", cfg.empresa_nit)));
     }
-    if !empresa_regimen.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_regimen.trim())));
+    if !cfg.empresa_regimen.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_regimen)));
     }
-    if !empresa_direccion.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_direccion.trim())));
+    if !cfg.empresa_direccion.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_direccion)));
     }
-    if !empresa_telefono.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", empresa_telefono.trim())));
+    if !cfg.empresa_telefono.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", cfg.empresa_telefono)));
     }
-    if !empresa_ciudad.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_ciudad.trim())));
+    if !cfg.empresa_ciudad.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_ciudad)));
     }
 
-    for line in header_text.split('\n') {
+    for line in cfg.header_text.split('\n') {
         let clean = line.trim();
         if !clean.is_empty() {
             payload.extend_from_slice(&encode_escpos_text(clean));
@@ -350,7 +521,6 @@ pub fn test_print_ticket(db: State<'_, Db>) -> AppResult<String> {
         }
     }
 
-    // 4. Cuerpo de prueba alineado a la izquierda
     payload.extend_from_slice(b"\x1B\x61\x00"); // Izquierda
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
@@ -359,49 +529,36 @@ pub fn test_print_ticket(db: State<'_, Db>) -> AppResult<String> {
         .query_row("SELECT datetime('now', 'localtime')", [], |r| r.get(0))
         .unwrap_or_else(|_| chrono_or_fallback_time());
     payload.extend_from_slice(&encode_escpos_text(&format!("Fecha: {}\n", now_str)));
-    payload.extend_from_slice(&encode_escpos_text(&format!("Impresora: {}\n", printer_target)));
-    payload.extend_from_slice(&encode_escpos_text(&format!("Ancho papel: {} ({} col)\n", paper_width, col_width)));
-    payload.extend_from_slice(&encode_escpos_text(&format!("Corte automático: {}\n", if auto_cut { "SÍ" } else { "NO" })));
-    payload.extend_from_slice(&encode_escpos_text(&format!("Apertura de cajón: {}\n", if drawer_enabled && drawer_on_print { "SÍ (Pulso RJ11)" } else { "NO" })));
+    payload.extend_from_slice(&encode_escpos_text(&format!("Modo: {} | {}\n", cfg.printer_type.to_uppercase(), cfg.target)));
+    payload.extend_from_slice(&encode_escpos_text(&format!("Ancho papel: {} ({} col)\n", cfg.paper_width, col_width)));
+    payload.extend_from_slice(&encode_escpos_text(&format!("Corte automático: {}\n", if cfg.auto_cut { "SÍ" } else { "NO" })));
+    payload.extend_from_slice(&encode_escpos_text(&format!("Apertura de cajón: {}\n", if cfg.drawer_enabled && cfg.drawer_on_print { "SÍ (Pulso RJ11)" } else { "NO" })));
 
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("1x PRODUCTO DEMO", "$10,000.00", col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Subtotal:", "$10,000.00", col_width))));
-    payload.extend_from_slice(b"\x1B\x21\x18"); // Doble altura + Negrita (misma línea)
+    payload.extend_from_slice(b"\x1B\x21\x18");
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("TOTAL:", "$10,000.00", col_width))));
-    payload.extend_from_slice(b"\x1B\x21\x00"); // Normal
+    payload.extend_from_slice(b"\x1B\x21\x00");
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
-    // 5. Pie de página centrado
-    payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado
-    for line in footer_text.split('\n') {
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    for line in cfg.footer_text.split('\n') {
         let clean = line.trim();
         if !clean.is_empty() {
             payload.extend_from_slice(&encode_escpos_text(clean));
             payload.push(b'\n');
         }
     }
-    payload.extend_from_slice(b"\x1B\x61\x00"); // Restaurar izquierda
+    payload.extend_from_slice(b"\x1B\x61\x00");
 
-    // 6. Avance de papel para salida (Feed 5 líneas)
-    payload.extend_from_slice(b"\n\n\n\n\n");
+    append_feed_and_cut(&mut payload, cfg.auto_cut);
+    dispatch_escpos_payload(&cfg, &payload, "Prueba Impresion Metahabi POS")?;
 
-    // 7. Corte de papel (GS V A 0)
-    if auto_cut {
-        payload.extend_from_slice(b"\x1D\x56\x41\x00");
-    }
-
-    // Enviar al spooler nativo de Windows
-    #[cfg(windows)]
-    {
-        send_raw_to_printer_spooler(&printer_target, &payload, "Prueba Impresion Metahabi POS")
-            .map_err(|e| crate::error::AppError::Validation(e))?;
-    }
-
-    let drawer_msg = if drawer_enabled && drawer_on_print { " con pulso de cajón" } else { "" };
-    Ok(format!("Ticket de prueba enviado con éxito a '{}' ({}){}", printer_target, paper_width, drawer_msg))
+    let drawer_msg = if cfg.drawer_enabled && cfg.drawer_on_print { " con pulso de cajón" } else { "" };
+    Ok(format!("Ticket de prueba enviado con éxito a '{}' ({}){}", cfg.target, cfg.paper_width, drawer_msg))
 }
 
 /// Convierte cadenas UTF-8 (español) a bytes de 1 byte compatibles simultáneamente
@@ -420,8 +577,7 @@ pub fn encode_escpos_text(input: &str) -> Vec<u8> {
             'é' | 'è' | 'ê' | 'ë' => 0x82,
             'í' | 'ì' | 'î' | 'ï' => 0xA1,
             'ó' | 'ò' | 'ô' | 'ö' => 0xA2,
-            'ú' | 'ù' | 'û' => 0xA3,
-            'ü' => 0x81,
+            'ú' | 'ù' | 'û' | 'ü' => if ch == 'ü' { 0x81 } else { 0xA3 },
             'Ü' => 0x9A,
             'ñ' => 0xA4,
             'Ñ' => 0xA5,
@@ -467,6 +623,14 @@ fn format_money(cents: i64) -> String {
     format!("{}${}.{:02}", sign, formatted_units, decimals)
 }
 
+fn format_qty(qty: f64) -> String {
+    if (qty - qty.round()).abs() < 1e-6 {
+        format!("{:.0}", qty)
+    } else {
+        format!("{:.2}", qty)
+    }
+}
+
 /// Alinea dos columnas justificando a la izquierda y derecha para ancho térmico
 fn pad_cols(left: &str, right: &str, width: usize) -> String {
     let left_clean = left.trim_end();
@@ -490,7 +654,7 @@ fn pad_cols(left: &str, right: &str, width: usize) -> String {
 
 /// Determina si una venta requiere disparar el pulso del cajón monedero según
 /// la configuración `payment_methods.open_drawer` de los medios usados (o si generó cambio en efectivo).
-pub(crate) fn sale_requires_drawer(conn: &rusqlite::Connection, sale_id: i64, change_cents: i64) -> bool {
+pub(crate) fn sale_requires_drawer(conn: &Connection, sale_id: i64, change_cents: i64) -> bool {
     if change_cents > 0 {
         return true;
     }
@@ -516,7 +680,7 @@ pub(crate) fn sale_requires_drawer(conn: &rusqlite::Connection, sale_id: i64, ch
         Err(_) => return false,
     };
 
-    let rows = match stmt.query_map(rusqlite::params![sale_id], |r| r.get::<_, i64>(0)) {
+    let rows = match stmt.query_map(params![sale_id], |r| r.get::<_, i64>(0)) {
         Ok(r) => r,
         Err(_) => return false,
     };
@@ -529,121 +693,51 @@ pub(crate) fn sale_requires_drawer(conn: &rusqlite::Connection, sale_id: i64, ch
     false
 }
 
-/// Imprime un comprobante de venta real directamente en la impresora térmica configurada (ESC/POS)
-#[tauri::command]
-pub fn print_sale_ticket(db: State<'_, Db>, sale_id: i64) -> AppResult<String> {
-    let conn = db.conn()?;
-
-    let receipt = crate::commands::sales::build_sale_receipt(&conn, sale_id)?;
-
-    let printer_enabled = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    if !printer_enabled {
-        return Err(crate::error::AppError::Validation("La impresión de tickets está deshabilitada en la configuración del POS.".into()));
-    }
-
-    let printer_target: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "POS-58".into());
-
-    let paper_width: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_paper_width'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "58mm".into());
-
-    let auto_cut = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let drawer_on_print = conn
-        .query_row("SELECT value FROM settings WHERE key = 'drawer_open_on_print'", [], |r| r.get::<_, String>(0))
-        .or_else(|_| conn.query_row("SELECT value FROM settings WHERE key = 'drawer_open_on_sale'", [], |r| r.get::<_, String>(0)))
-        .map(|v| v != "false")
-        .unwrap_or(true);
-
-    let drawer_enabled = conn
-        .query_row("SELECT value FROM settings WHERE key = 'drawer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let header_text: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_header_text'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "".into());
-
-    let footer_text: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_footer_text'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "¡Gracias por su compra!\nConserve este ticket para devoluciones o garantías.".into());
-
-    let empresa_nombre: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nombre'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "MI NEGOCIO POS".into());
-
-    let empresa_nit: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nit'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_regimen: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_regimen'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_direccion: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_direccion'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_telefono: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_telefono'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_ciudad: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_ciudad'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let caja_codigo: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'caja_codigo'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "CAJA-01".into());
-
-    let col_width = if paper_width.contains("80") { 48 } else { 32 };
+/// Construye el payload ESC/POS para un `SaleReceipt` (soporta tanto ventas locales como ventas remotas).
+pub fn build_sale_escpos_payload_from_receipt(
+    conn: &Connection,
+    receipt: &SaleReceipt,
+    col_width: usize,
+    auto_cut: bool,
+    open_drawer: bool,
+    force_reprint_label: bool,
+) -> Vec<u8> {
+    let cfg = load_printer_config(conn);
     let separator = "-".repeat(col_width);
 
-    let mut payload = Vec::new();
+    let mut payload = Vec::with_capacity(1536);
+    append_escpos_init(&mut payload);
 
-    // 1. Inicializar impresora (ESC @), desactivar modo multibyte chino (FS .) y seleccionar tabla CP850/CP437 (ESC t 2)
-    payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
-
-    // 2. Pulso de cajón monedero (solo si está activo al imprimir y algún medio de pago de la venta abre cajón)
-    if drawer_enabled && drawer_on_print && sale_requires_drawer(&conn, sale_id, receipt.change_cents) {
-        payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
-        payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
+    // Pulso de cajón únicamente cuando corresponde (nunca en reimpresiones)
+    if open_drawer {
+        append_drawer_pulse(&mut payload);
     }
 
-    // 3. Encabezado centrado con Negrita + Doble Altura (ESC ! 0x18) para máxima nitidez sin deformar el ancho
-    payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado
-    payload.extend_from_slice(b"\x1B\x21\x18"); // Doble altura + Negrita
-    payload.extend_from_slice(&encode_escpos_text(empresa_nombre.trim()));
+    // Encabezado centrado
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(b"\x1B\x21\x18");
+    payload.extend_from_slice(&encode_escpos_text(cfg.empresa_nombre.trim()));
     payload.push(b'\n');
-    payload.extend_from_slice(b"\x1B\x21\x00"); // Normal
+    payload.extend_from_slice(b"\x1B\x21\x00");
 
-    if !empresa_nit.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("NIT/RUT: {}\n", empresa_nit.trim())));
+    if !cfg.empresa_nit.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("NIT/RUT: {}\n", cfg.empresa_nit)));
     }
-    if !empresa_regimen.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_regimen.trim())));
+    if !cfg.empresa_regimen.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_regimen)));
     }
-    if !empresa_direccion.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_direccion.trim())));
+    if !cfg.empresa_direccion.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_direccion)));
     }
-    if !empresa_telefono.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", empresa_telefono.trim())));
+    if !cfg.empresa_telefono.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", cfg.empresa_telefono)));
     }
-    if !empresa_ciudad.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_ciudad.trim())));
+    if !cfg.empresa_ciudad.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_ciudad)));
     }
 
-    if !header_text.trim().is_empty() {
-        for line in header_text.split('\n') {
+    if !cfg.header_text.is_empty() {
+        for line in cfg.header_text.split('\n') {
             let clean = line.trim();
             if !clean.is_empty() {
                 payload.extend_from_slice(&encode_escpos_text(clean));
@@ -652,7 +746,7 @@ pub fn print_sale_ticket(db: State<'_, Db>, sale_id: i64) -> AppResult<String> {
         }
     }
 
-    payload.extend_from_slice(&encode_escpos_text(&format!("Terminal: {}\n", caja_codigo)));
+    payload.extend_from_slice(&encode_escpos_text(&format!("Terminal: {}\n", cfg.caja_codigo)));
     payload.extend_from_slice(&encode_escpos_text(&format!("Fecha: {}\n", receipt.created_at)));
     payload.extend_from_slice(&encode_escpos_text(&format!("TICKET: {}\n", receipt.folio)));
 
@@ -660,37 +754,40 @@ pub fn print_sale_ticket(db: State<'_, Db>, sale_id: i64) -> AppResult<String> {
         payload.extend_from_slice(&encode_escpos_text(&format!("Cajero: {}\n", cashier)));
     }
 
-    // Si es reimpresión / copia
-    if receipt.reprint_count > 0 {
+    // Sello de reimpresión / copia
+    let copy_number = if force_reprint_label {
+        (receipt.reprint_count + 1).max(1)
+    } else {
+        receipt.reprint_count
+    };
+    if copy_number > 0 {
         payload.extend_from_slice(b"\n\x1B\x45\x01");
-        payload.extend_from_slice(&encode_escpos_text(&format!("*** COPIA DE TICKET #{} ***\n", receipt.reprint_count)));
+        payload.extend_from_slice(&encode_escpos_text(&format!("*** COPIA DE TICKET #{} ***\n", copy_number)));
         payload.extend_from_slice(b"\x1B\x45\x00");
         payload.extend_from_slice(&encode_escpos_text("REIMPRESIÓN SIN VALOR FISCAL ADICIONAL\n\n"));
     }
 
     // Cliente
-    payload.extend_from_slice(b"\x1B\x61\x00"); // Alinear a la izquierda
+    payload.extend_from_slice(b"\x1B\x61\x00");
     let cliente_str = receipt.customer_name.as_deref().unwrap_or("Consumidor Final");
     payload.extend_from_slice(&encode_escpos_text(&format!("Cliente: {}\n", cliente_str)));
     if let Some(ref nit) = receipt.customer_tax_id {
-        payload.extend_from_slice(&encode_escpos_text(&format!("Doc/NIT: {}\n", nit)));
+        if !nit.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!("Doc/NIT: {}\n", nit.trim())));
+        }
     }
 
-    // 4. Tabla de ítems
+    // Tabla de ítems
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
-    payload.extend_from_slice(b"\x1B\x45\x01"); // Negrita encabezado
+    payload.extend_from_slice(b"\x1B\x45\x01");
     payload.extend_from_slice(&encode_escpos_text(&pad_cols("CANT. DESCRIPCIÓN", "TOTAL", col_width)));
     payload.extend_from_slice(b"\x1B\x45\x00\n");
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
     for item in &receipt.items {
-        let qty_str = if item.quantity.fract() == 0.0 {
-            format!("{:.0}", item.quantity)
-        } else {
-            format!("{:.2}", item.quantity)
-        };
+        let qty_str = format_qty(item.quantity);
         let line_item_header = format!("{} x {}", qty_str, item.description);
         payload.extend_from_slice(&encode_escpos_text(&line_item_header));
         payload.push(b'\n');
@@ -699,12 +796,18 @@ pub fn print_sale_ticket(db: State<'_, Db>, sale_id: i64) -> AppResult<String> {
         let total_str = format_money(item.total_cents);
         payload.extend_from_slice(&encode_escpos_text(&pad_cols(&price_str, &total_str, col_width)));
         payload.push(b'\n');
+
+        if item.discount_cents > 0 {
+            let desc_right = format!("-{}", format_money(item.discount_cents));
+            payload.extend_from_slice(&encode_escpos_text(&pad_cols("  Descuento:", &desc_right, col_width)));
+            payload.push(b'\n');
+        }
     }
 
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
-    // 5. Totales
+    // Totales
     payload.extend_from_slice(&encode_escpos_text(&pad_cols("Subtotal:", &format_money(receipt.subtotal_cents), col_width)));
     payload.push(b'\n');
 
@@ -718,30 +821,50 @@ pub fn print_sale_ticket(db: State<'_, Db>, sale_id: i64) -> AppResult<String> {
         payload.push(b'\n');
     }
 
-    // TOTAL en Negrita + Doble Altura (ESC ! 0x18) para que "TOTAL:" y el monto queden en la misma línea
     payload.extend_from_slice(b"\x1B\x21\x18");
     payload.extend_from_slice(&encode_escpos_text(&pad_cols("TOTAL:", &format_money(receipt.total_cents), col_width)));
     payload.push(b'\n');
-    payload.extend_from_slice(b"\x1B\x21\x00"); // Normal
+    payload.extend_from_slice(b"\x1B\x21\x00");
 
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
-    // 6. Formas de pago
+    // Formas de pago (si hay cambio, reflejar el efectivo entregado para cuadrar visualmente con Total Pagado)
     payload.extend_from_slice(&encode_escpos_text("FORMAS DE PAGO:\n"));
-    let mut sum_payments = 0i64;
-    for payment in &receipt.payments {
-        sum_payments += payment.amount_cents;
-        let method_label = crate::commands::sales::format_payment_method_label(&payment.method, Some(payment.method_name.clone()));
-        payload.extend_from_slice(&encode_escpos_text(&pad_cols(&format!("  {}", method_label), &format_money(payment.amount_cents), col_width)));
-        payload.push(b'\n');
-    }
-
+    let sum_stored_payments: i64 = receipt.payments.iter().map(|p| p.amount_cents).sum();
     let total_paid_display = if receipt.paid_cents > 0 {
         receipt.paid_cents
     } else {
-        sum_payments
+        sum_stored_payments
     };
+    let mut change_to_restore = if receipt.change_cents > 0 && sum_stored_payments + receipt.change_cents == total_paid_display {
+        receipt.change_cents
+    } else {
+        0
+    };
+
+    for payment in &receipt.payments {
+        let method_label = crate::commands::sales::format_payment_method_label(
+            &payment.method,
+            Some(payment.method_name.clone()),
+        );
+        let m_lower = format!("{} {}", payment.method, method_label).to_lowercase();
+        let is_cash = m_lower.contains("cash") || m_lower.contains("efectivo");
+        let display_amount = if is_cash && change_to_restore > 0 {
+            let add = change_to_restore;
+            change_to_restore = 0;
+            payment.amount_cents + add
+        } else {
+            payment.amount_cents
+        };
+        payload.extend_from_slice(&encode_escpos_text(&pad_cols(
+            &format!("  {}", method_label),
+            &format_money(display_amount),
+            col_width,
+        )));
+        payload.push(b'\n');
+    }
+
     payload.extend_from_slice(&encode_escpos_text(&pad_cols("Total Pagado:", &format_money(total_paid_display), col_width)));
     payload.push(b'\n');
 
@@ -754,35 +877,308 @@ pub fn print_sale_ticket(db: State<'_, Db>, sale_id: i64) -> AppResult<String> {
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
-    // 7. Pie de página centrado
-    payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado
-    for line in footer_text.split('\n') {
+    // Pie de página centrado
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    for line in cfg.footer_text.split('\n') {
         let clean = line.trim();
         if !clean.is_empty() {
             payload.extend_from_slice(&encode_escpos_text(clean));
             payload.push(b'\n');
         }
     }
-    payload.extend_from_slice(b"\x1B\x61\x00"); // Izquierda
+    payload.extend_from_slice(b"\x1B\x61\x00");
 
-    // 8. Feed líneas y corte de papel
-    payload.extend_from_slice(b"\n\n\n\n\n");
-    if auto_cut {
-        payload.extend_from_slice(b"\x1D\x56\x41\x00");
+    append_feed_and_cut(&mut payload, auto_cut);
+    payload
+}
+
+/// Imprime un comprobante de venta local en la impresora térmica configurada (ESC/POS).
+/// Nunca abre el cajón monedero si `is_reprint == Some(true)` o `open_drawer == Some(false)`.
+#[tauri::command]
+pub fn print_sale_ticket(
+    db: State<'_, Db>,
+    sale_id: i64,
+    open_drawer: Option<bool>,
+    is_reprint: Option<bool>,
+) -> AppResult<String> {
+    let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, true)?;
+
+    let receipt = crate::commands::sales::build_sale_receipt(&conn, sale_id)?;
+    let reprint_flag = is_reprint.unwrap_or(false);
+    let allow_drawer = open_drawer.unwrap_or(!reprint_flag && receipt.reprint_count == 0);
+    let should_open_drawer = allow_drawer
+        && !reprint_flag
+        && cfg.drawer_enabled
+        && cfg.drawer_on_print
+        && sale_requires_drawer(&conn, sale_id, receipt.change_cents);
+
+    let payload = build_sale_escpos_payload_from_receipt(
+        &conn,
+        &receipt,
+        cfg.col_width,
+        cfg.auto_cut,
+        should_open_drawer,
+        reprint_flag,
+    );
+
+    dispatch_escpos_payload(&cfg, &payload, &format!("Ticket {}", receipt.folio))?;
+    Ok(format!("Ticket {} enviado con éxito a '{}'", receipt.folio, cfg.target))
+}
+
+/// Imprime directamente un snapshot de `SaleReceipt` (permite imprimir tickets remotos de otras cajas).
+#[tauri::command]
+pub fn print_sale_receipt_snapshot(
+    db: State<'_, Db>,
+    receipt: SaleReceipt,
+    is_reprint: Option<bool>,
+) -> AppResult<String> {
+    let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, true)?;
+
+    let payload = build_sale_escpos_payload_from_receipt(
+        &conn,
+        &receipt,
+        cfg.col_width,
+        cfg.auto_cut,
+        false, // Nunca abrir cajón al imprimir recibos remotos / copias
+        is_reprint.unwrap_or(true),
+    );
+
+    dispatch_escpos_payload(&cfg, &payload, &format!("Ticket {}", receipt.folio))?;
+    Ok(format!("Ticket {} enviado con éxito a '{}'", receipt.folio, cfg.target))
+}
+
+/// Construye el payload ESC/POS para un Comprobante de Devolución / Nota Crédito POS
+pub fn build_sale_return_escpos_payload(
+    conn: &Connection,
+    return_id: i64,
+    col_width: usize,
+    auto_cut: bool,
+    open_drawer: bool,
+) -> AppResult<(String, Vec<u8>)> {
+    let cfg = load_printer_config(conn);
+
+    let (
+        folio,
+        sale_folio,
+        customer_name,
+        customer_tax_id,
+        cashier_name,
+        return_type,
+        reason,
+        refund_method,
+        subtotal_cents,
+        discount_cents,
+        tax_cents,
+        total_cents,
+        notes,
+        created_at,
+    ): (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT sr.folio, sr.sale_folio, c.name, c.tax_id, u.full_name,
+                    sr.return_type, sr.reason, sr.refund_method,
+                    sr.subtotal_cents, sr.discount_cents, sr.tax_cents, sr.total_cents,
+                    sr.notes, COALESCE(datetime(sr.created_at, 'localtime'), sr.created_at)
+             FROM sale_returns sr
+             LEFT JOIN customers c ON c.id = sr.customer_id
+             LEFT JOIN users u ON u.id = sr.user_id
+             WHERE sr.id = ?1",
+            params![return_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                ))
+            },
+        )
+        .map_err(|_| AppError::Validation(format!("Devolución con ID {} no encontrada", return_id)))?;
+
+    let mut item_stmt = conn.prepare(
+        "SELECT description, quantity, unit_price_cents, total_cents, inventory_disposition
+         FROM sale_return_items
+         WHERE return_id = ?1
+         ORDER BY id ASC",
+    )?;
+    let items: Vec<(String, f64, i64, i64, String)> = item_stmt
+        .query_map(params![return_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let refund_label = match refund_method.as_str() {
+        "cash" => "Efectivo de Caja",
+        "credit_balance" => "Cruce de Cartera (CxC)",
+        "transfer" => "Transferencia Bancaria",
+        _ => "Otro / Saldo a Favor",
+    };
+
+    let separator = "-".repeat(col_width);
+    let double_sep = "=".repeat(col_width);
+
+    let mut payload = Vec::with_capacity(1280);
+    append_escpos_init(&mut payload);
+
+    // Solo abrir gaveta si el reembolso fue en efectivo y se autorizó pulso
+    if open_drawer && refund_method == "cash" {
+        append_drawer_pulse(&mut payload);
     }
 
-    #[cfg(windows)]
-    {
-        send_raw_to_printer_spooler(&printer_target, &payload, &format!("Ticket {}", receipt.folio))
-            .map_err(|e| crate::error::AppError::Validation(e))?;
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(b"\x1B\x21\x18");
+    payload.extend_from_slice(&encode_escpos_text(cfg.empresa_nombre.trim()));
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x21\x00");
+
+    if !cfg.empresa_nit.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("NIT/RUT: {}\n", cfg.empresa_nit)));
+    }
+    if !cfg.empresa_direccion.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_direccion)));
     }
 
-    Ok(format!("Ticket {} enviado con éxito a '{}'", receipt.folio, printer_target))
+    payload.extend_from_slice(double_sep.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    let title = if return_type == "full" {
+        "NOTA CREDITO / ANULACION TOTAL\n"
+    } else {
+        "NOTA CREDITO / DEVOLUCION\n"
+    };
+    payload.extend_from_slice(&encode_escpos_text(title));
+    payload.extend_from_slice(b"\x1B\x45\x00");
+    payload.extend_from_slice(double_sep.as_bytes());
+    payload.push(b'\n');
+
+    payload.extend_from_slice(b"\x1B\x61\x00");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Nota Credito:", &folio, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Ticket Orig.:", &sale_folio, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Fecha:", &created_at, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &cfg.caja_codigo, col_width))));
+    if let Some(ref cashier) = cashier_name {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Operador:", cashier, col_width))));
+    }
+    payload.extend_from_slice(&encode_escpos_text(&format!(
+        "Cliente: {}\n",
+        customer_name.as_deref().unwrap_or("Consumidor Final")
+    )));
+    if let Some(ref nit) = customer_tax_id {
+        if !nit.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!("Doc/NIT: {}\n", nit.trim())));
+        }
+    }
+    payload.extend_from_slice(&encode_escpos_text(&format!("Motivo: {}\n", reason)));
+
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    payload.extend_from_slice(&encode_escpos_text(&pad_cols("ARTICULOS DEVUELTOS", "VALOR", col_width)));
+    payload.extend_from_slice(b"\x1B\x45\x00\n");
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+
+    for (desc, qty, unit_price, line_total, disp) in &items {
+        let disp_tag = match disp.as_str() {
+            "merma" => "Merma",
+            "no_stock" => "Servicio",
+            _ => "Reingreso",
+        };
+        payload.extend_from_slice(&encode_escpos_text(&format!("{} x {}\n", format_qty(*qty), desc)));
+        let left = format!("  {} ({})", format_money(*unit_price), disp_tag);
+        payload.extend_from_slice(&encode_escpos_text(&format!(
+            "{}\n",
+            pad_cols(&left, &format_money(*line_total), col_width)
+        )));
+    }
+
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Subtotal:", &format_money(subtotal_cents), col_width))));
+    if discount_cents > 0 {
+        payload.extend_from_slice(&encode_escpos_text(&format!(
+            "{}\n",
+            pad_cols("Descuento:", &format!("-{}", format_money(discount_cents)), col_width)
+        )));
+    }
+    if tax_cents > 0 {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Impuestos:", &format_money(tax_cents), col_width))));
+    }
+    payload.extend_from_slice(b"\x1B\x21\x18");
+    payload.extend_from_slice(&encode_escpos_text(&format!(
+        "{}\n",
+        pad_cols("REEMBOLSO:", &format_money(total_cents), col_width)
+    )));
+    payload.extend_from_slice(b"\x1B\x21\x00");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Medio:", refund_label, col_width))));
+
+    if let Some(ref nt) = notes {
+        if !nt.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!("Notas: {}\n", nt.trim())));
+        }
+    }
+
+    payload.extend_from_slice(separator.as_bytes());
+    payload.push(b'\n');
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(b"\n\n");
+    payload.extend_from_slice(&encode_escpos_text("________________________\n"));
+    payload.extend_from_slice(&encode_escpos_text("Firma Recibido Cliente\n"));
+    payload.extend_from_slice(b"\x1B\x61\x00");
+
+    append_feed_and_cut(&mut payload, auto_cut);
+    Ok((folio, payload))
+}
+
+#[tauri::command]
+pub fn print_sale_return_ticket(
+    db: State<'_, Db>,
+    return_id: i64,
+    open_drawer: Option<bool>,
+) -> AppResult<String> {
+    let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, true)?;
+
+    let should_open_drawer = open_drawer.unwrap_or(false) && cfg.drawer_enabled;
+    let (folio, payload) =
+        build_sale_return_escpos_payload(&conn, return_id, cfg.col_width, cfg.auto_cut, should_open_drawer)?;
+
+    dispatch_escpos_payload(&cfg, &payload, &format!("Devolucion {}", folio))?;
+    Ok(format!("Comprobante de devolución ({}) enviado a '{}'", folio, cfg.target))
 }
 
 /// Construye el payload binario ESC/POS para el Comprobante Z de Cierre de Caja
 pub fn build_shift_escpos_payload(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     shift_id: i64,
     col_width: usize,
     auto_cut: bool,
@@ -791,68 +1187,46 @@ pub fn build_shift_escpos_payload(
     let z = crate::commands::shifts::build_shift_z_report(conn, shift_id)?;
     let shift = &z.shift;
     let summary = &z.summary;
-
-    let empresa_nombre: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nombre'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "MI NEGOCIO POS".into());
-
-    let empresa_nit: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nit'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_direccion: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_direccion'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let empresa_telefono: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_telefono'", [], |r| r.get(0))
-        .unwrap_or_default();
-
-    let caja_codigo: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'caja_codigo'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "CAJA-01".into());
+    let cfg = load_printer_config(conn);
 
     let separator = "-".repeat(col_width);
     let double_sep = "=".repeat(col_width);
 
     let mut payload = Vec::new();
-
-    // 1. Inicializar impresora (ESC @), desactivar modo multibyte chino (FS .) y seleccionar tabla CP850/CP437 (ESC t 2)
-    payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
+    append_escpos_init(&mut payload);
 
     if open_drawer {
-        payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
-        payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
+        append_drawer_pulse(&mut payload);
     }
 
-    // 2. Encabezado centrado
-    payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado
-    payload.extend_from_slice(b"\x1B\x21\x18"); // Doble altura + Negrita
-    payload.extend_from_slice(&encode_escpos_text(empresa_nombre.trim()));
+    // Encabezado centrado
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(b"\x1B\x21\x18");
+    payload.extend_from_slice(&encode_escpos_text(cfg.empresa_nombre.trim()));
     payload.push(b'\n');
-    payload.extend_from_slice(b"\x1B\x21\x00"); // Normal
+    payload.extend_from_slice(b"\x1B\x21\x00");
 
-    if !empresa_nit.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("NIT/RUT: {}\n", empresa_nit.trim())));
+    if !cfg.empresa_nit.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("NIT/RUT: {}\n", cfg.empresa_nit)));
     }
-    if !empresa_direccion.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_direccion.trim())));
+    if !cfg.empresa_direccion.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_direccion)));
     }
-    if !empresa_telefono.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", empresa_telefono.trim())));
+    if !cfg.empresa_telefono.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", cfg.empresa_telefono)));
     }
 
     payload.extend_from_slice(double_sep.as_bytes());
     payload.push(b'\n');
-    payload.extend_from_slice(b"\x1B\x21\x18"); // Doble altura + Negrita
+    payload.extend_from_slice(b"\x1B\x21\x18");
     payload.extend_from_slice(&encode_escpos_text("CIERRE DE CAJA (Z)\n"));
-    payload.extend_from_slice(b"\x1B\x21\x00"); // Normal
+    payload.extend_from_slice(b"\x1B\x21\x00");
     payload.extend_from_slice(double_sep.as_bytes());
     payload.push(b'\n');
 
-    // 3. Datos generales del turno (Alineado a la izquierda)
-    payload.extend_from_slice(b"\x1B\x61\x00"); // Izquierda
-    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &caja_codigo, col_width))));
+    // Datos generales del turno
+    payload.extend_from_slice(b"\x1B\x61\x00");
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &cfg.caja_codigo, col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Folio:", &shift.folio, col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Cajero:", &summary.user_name, col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Apertura:", &shift.opened_at, col_width))));
@@ -862,7 +1236,7 @@ pub fn build_shift_escpos_payload(
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
-    // 4. Arqueo de Efectivo en Gaveta
+    // Arqueo de Efectivo en Gaveta
     payload.extend_from_slice(b"\x1B\x45\x01");
     payload.extend_from_slice(&encode_escpos_text("ARQUEO DE EFECTIVO EN CAJA\n"));
     payload.extend_from_slice(b"\x1B\x45\x00");
@@ -909,9 +1283,9 @@ pub fn build_shift_escpos_payload(
 
     payload.extend_from_slice(b"\x1B\x45\x01");
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("= Efectivo Esperado:", &format_money(expected), col_width))));
-    payload.extend_from_slice(b"\x1B\x21\x18"); // Doble altura + Negrita
+    payload.extend_from_slice(b"\x1B\x21\x18");
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("CONTADO FISICO:", &format_money(declared), col_width))));
-    payload.extend_from_slice(b"\x1B\x21\x00"); // Normal
+    payload.extend_from_slice(b"\x1B\x21\x00");
 
     let diff_label = if diff == 0 {
         "Diferencia (EXACTO):"
@@ -932,7 +1306,7 @@ pub fn build_shift_escpos_payload(
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
-    // 5. Desglose de Ventas por Medio de Pago
+    // Desglose de Ventas y Recaudos del Turno
     payload.extend_from_slice(b"\x1B\x45\x01");
     payload.extend_from_slice(&encode_escpos_text("RESUMEN DE VENTAS DEL TURNO\n"));
     payload.extend_from_slice(b"\x1B\x45\x00");
@@ -949,19 +1323,26 @@ pub fn build_shift_escpos_payload(
         }
     }
 
+    if summary.customer_payments_other_cents > 0 {
+        payload.extend_from_slice(&encode_escpos_text(&format!(
+            "{}\n",
+            pad_cols("Abonos Otros Medios:", &format_money(summary.customer_payments_other_cents), col_width)
+        )));
+    }
+
     if summary.total_tax_cents > 0 {
         payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Impuestos incluidos:", &format_money(summary.total_tax_cents), col_width))));
     }
 
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
-    payload.extend_from_slice(b"\x1B\x21\x18"); // Doble altura + Negrita
+    payload.extend_from_slice(b"\x1B\x21\x18");
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("TOTAL VENTAS:", &format_money(summary.total_sales_cents), col_width))));
-    payload.extend_from_slice(b"\x1B\x21\x00"); // Normal
+    payload.extend_from_slice(b"\x1B\x21\x00");
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
-    // 5b. Detalle de Entradas y Salidas Manuales de Caja (si hubo en el turno)
+    // Detalle de Entradas y Salidas Manuales de Caja
     if !z.movements.is_empty() {
         payload.extend_from_slice(b"\x1B\x45\x01");
         payload.extend_from_slice(&encode_escpos_text("MOVIMIENTOS MANUALES DE CAJA\n"));
@@ -998,7 +1379,7 @@ pub fn build_shift_escpos_payload(
         payload.push(b'\n');
     }
 
-    // 6. Observaciones y Firmas de Entrega
+    // Observaciones y Firmas de Entrega
     if let Some(ref notes) = shift.notes {
         let clean = notes.trim();
         if !clean.is_empty() {
@@ -1011,67 +1392,35 @@ pub fn build_shift_escpos_payload(
         }
     }
 
-    payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado para firmas
+    payload.extend_from_slice(b"\x1B\x61\x01");
     payload.extend_from_slice(b"\n\n");
     payload.extend_from_slice(&encode_escpos_text("________________________\n"));
     payload.extend_from_slice(&encode_escpos_text(&format!("Entrega: {}\n\n\n", summary.user_name)));
     payload.extend_from_slice(&encode_escpos_text("________________________\n"));
     payload.extend_from_slice(&encode_escpos_text("Recibe / Supervisor\n"));
-    payload.extend_from_slice(b"\x1B\x61\x00"); // Restaurar izquierda
+    payload.extend_from_slice(b"\x1B\x61\x00");
 
-    // 7. Avance de papel y corte
-    payload.extend_from_slice(b"\n\n\n\n\n");
-    if auto_cut {
-        payload.extend_from_slice(b"\x1D\x56\x41\x00");
-    }
-
+    append_feed_and_cut(&mut payload, auto_cut);
     Ok((shift.folio.clone(), payload))
 }
 
 /// Imprime el Comprobante Z de Cierre de Caja en la impresora térmica configurada (ESC/POS)
 #[tauri::command]
-pub fn print_shift_ticket(db: State<'_, Db>, shift_id: i64) -> AppResult<String> {
+pub fn print_shift_ticket(
+    db: State<'_, Db>,
+    shift_id: i64,
+    open_drawer: Option<bool>,
+) -> AppResult<String> {
     let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, true)?;
 
-    let printer_enabled = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
+    let should_open_drawer = open_drawer.unwrap_or(false) && cfg.drawer_enabled;
+    let (folio, payload) =
+        build_shift_escpos_payload(&conn, shift_id, cfg.col_width, cfg.auto_cut, should_open_drawer)?;
 
-    if !printer_enabled {
-        return Err(crate::error::AppError::Validation(
-            "La impresión de tickets está deshabilitada en la configuración del POS.".into(),
-        ));
-    }
-
-    let printer_target: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "POS-58".into());
-
-    let paper_width: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_paper_width'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "58mm".into());
-
-    let auto_cut = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let drawer_enabled = conn
-        .query_row("SELECT value FROM settings WHERE key = 'drawer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let col_width = if paper_width.contains("80") { 48 } else { 32 };
-    let (folio, payload) = build_shift_escpos_payload(&conn, shift_id, col_width, auto_cut, drawer_enabled)?;
-
-    #[cfg(windows)]
-    {
-        send_raw_to_printer_spooler(&printer_target, &payload, &format!("Cierre Z {}", folio))
-            .map_err(|e| crate::error::AppError::Validation(e))?;
-    }
-
-    Ok(format!("Comprobante Z ({}) enviado con éxito a '{}'", folio, printer_target))
+    dispatch_escpos_payload(&cfg, &payload, &format!("Cierre Z {}", folio))?;
+    Ok(format!("Comprobante Z ({}) enviado con éxito a '{}'", folio, cfg.target))
 }
 
 fn friendly_cash_category_label(category: &str) -> &'static str {
@@ -1088,31 +1437,23 @@ fn friendly_cash_category_label(category: &str) -> &'static str {
 }
 
 pub fn build_cash_movement_escpos_payload(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     movement_id: i64,
     col_width: usize,
     auto_cut: bool,
     open_drawer: bool,
 ) -> AppResult<(String, Vec<u8>)> {
     let mov = crate::commands::shifts::load_cash_movement_by_id(conn, movement_id)?;
-
-    let empresa_nombre: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nombre'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "MI NEGOCIO POS".into());
-
-    let caja_codigo: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'caja_codigo'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "CAJA-01".into());
+    let cfg = load_printer_config(conn);
 
     let separator = "-".repeat(col_width);
     let double_sep = "=".repeat(col_width);
 
     let mut payload = Vec::new();
-    payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
+    append_escpos_init(&mut payload);
 
     if open_drawer {
-        payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
-        payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
+        append_drawer_pulse(&mut payload);
     }
 
     let title = if mov.status == "VOIDED" {
@@ -1125,7 +1466,7 @@ pub fn build_cash_movement_escpos_payload(
 
     payload.extend_from_slice(b"\x1B\x61\x01");
     payload.extend_from_slice(b"\x1B\x45\x01");
-    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_nombre.trim())));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_nombre.trim())));
     payload.extend_from_slice(b"\x1B\x45\x00");
     payload.extend_from_slice(double_sep.as_bytes());
     payload.push(b'\n');
@@ -1137,7 +1478,7 @@ pub fn build_cash_movement_escpos_payload(
 
     payload.extend_from_slice(b"\x1B\x61\x00");
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Folio Vale:", &mov.folio, col_width))));
-    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &caja_codigo, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &cfg.caja_codigo, col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Turno:", &mov.folio_turno, col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Fecha/Hora:", &mov.created_at, col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Registrado por:", &mov.cashier_name, col_width))));
@@ -1190,11 +1531,7 @@ pub fn build_cash_movement_escpos_payload(
     payload.extend_from_slice(&encode_escpos_text("Firma Tercero / Supervisor\n"));
     payload.extend_from_slice(b"\x1B\x61\x00");
 
-    payload.extend_from_slice(b"\n\n\n\n\n");
-    if auto_cut {
-        payload.extend_from_slice(b"\x1D\x56\x41\x00");
-    }
-
+    append_feed_and_cut(&mut payload, auto_cut);
     Ok((mov.folio, payload))
 }
 
@@ -1205,57 +1542,27 @@ pub fn print_cash_movement_ticket(
     open_drawer: Option<bool>,
 ) -> AppResult<String> {
     let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, true)?;
 
-    let printer_enabled = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    if !printer_enabled {
-        return Err(crate::error::AppError::Validation(
-            "La impresión de tickets está deshabilitada en la configuración del POS.".into(),
-        ));
-    }
-
-    let printer_target: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "POS-58".into());
-
-    let paper_width: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_paper_width'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "58mm".into());
-
-    let auto_cut = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let drawer_setting = conn
-        .query_row("SELECT value FROM settings WHERE key = 'drawer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let should_open_drawer = open_drawer.unwrap_or(false) && drawer_setting;
-    let col_width = if paper_width.contains("80") { 48 } else { 32 };
-
+    let should_open_drawer = open_drawer.unwrap_or(false) && cfg.drawer_enabled;
     let (folio, payload) =
-        build_cash_movement_escpos_payload(&conn, movement_id, col_width, auto_cut, should_open_drawer)?;
+        build_cash_movement_escpos_payload(&conn, movement_id, cfg.col_width, cfg.auto_cut, should_open_drawer)?;
 
-    #[cfg(windows)]
-    {
-        send_raw_to_printer_spooler(&printer_target, &payload, &format!("Vale Caja {}", folio))
-            .map_err(|e| crate::error::AppError::Validation(e))?;
-    }
-
-    Ok(format!("Vale de caja ({}) enviado con éxito a '{}'", folio, printer_target))
+    dispatch_escpos_payload(&cfg, &payload, &format!("Vale Caja {}", folio))?;
+    Ok(format!("Vale de caja ({}) enviado con éxito a '{}'", folio, cfg.target))
 }
 
-/// Imprime el Estado de Cuenta / Extracto de Cartera de un Cliente en la impresora térmica configurada (ESC/POS)
-#[tauri::command]
-pub fn print_customer_statement(db: State<'_, Db>, customer_id: i64) -> AppResult<String> {
-    let conn = db.conn()?;
+/// Construye el payload ESC/POS para el Estado de Cuenta / Extracto de Cartera de un Cliente
+pub fn build_customer_statement_escpos_payload(
+    conn: &Connection,
+    customer_id: i64,
+    col_width: usize,
+    auto_cut: bool,
+) -> AppResult<(String, Vec<u8>)> {
+    let cfg = load_printer_config(conn);
 
-    let (customer_name, tax_id, phone, credit_limit_cents, current_balance_cents, credit_days): (
+    let (customer_name, tax_id, phone, credit_limit_cents, _raw_balance_cents, credit_days): (
         String,
         Option<String>,
         Option<String>,
@@ -1268,61 +1575,31 @@ pub fn print_customer_statement(db: State<'_, Db>, customer_id: i64) -> AppResul
             params![customer_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
-        .map_err(|_| crate::error::AppError::Validation(format!("Cliente con ID {} no encontrado", customer_id)))?;
+        .map_err(|_| AppError::Validation(format!("Cliente con ID {} no encontrado", customer_id)))?;
 
-    let printer_enabled = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
+    let current_balance_cents =
+        crate::commands::customers::reconcile_local_customer_balance(conn, customer_id);
 
-    if !printer_enabled {
-        return Err(crate::error::AppError::Validation(
-            "La impresión de tickets está deshabilitada en la configuración del POS.".into(),
-        ));
-    }
-
-    let printer_target: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "POS-58".into());
-
-    let paper_width: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_paper_width'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "58mm".into());
-
-    let auto_cut = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let col_width = if paper_width.contains("80") { 48 } else { 32 };
     let separator = "-".repeat(col_width);
-
-    let empresa_nombre: String = conn.query_row("SELECT value FROM settings WHERE key = 'business_name'", [], |r| r.get(0)).unwrap_or_else(|_| "METAHABI POS".into());
-    let empresa_nit: String = conn.query_row("SELECT value FROM settings WHERE key = 'empresa_nit'", [], |r| r.get(0)).unwrap_or_default();
-    let empresa_telefono: String = conn.query_row("SELECT value FROM settings WHERE key = 'empresa_telefono'", [], |r| r.get(0)).unwrap_or_default();
-
     let now_str: String = conn
         .query_row("SELECT datetime('now', 'localtime')", [], |r| r.get(0))
         .unwrap_or_else(|_| chrono_or_fallback_time());
 
     let mut payload: Vec<u8> = Vec::with_capacity(2048);
-
-    // Inicializar impresora y CP437
-    payload.extend_from_slice(b"\x1B\x40");
-    payload.extend_from_slice(b"\x1B\x74\x00");
+    append_escpos_init(&mut payload);
 
     // Encabezado
-    payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado
-    payload.extend_from_slice(b"\x1B\x45\x01"); // Negrita
-    payload.extend_from_slice(&encode_escpos_text(empresa_nombre.trim()));
+    payload.extend_from_slice(b"\x1B\x61\x01");
+    payload.extend_from_slice(b"\x1B\x45\x01");
+    payload.extend_from_slice(&encode_escpos_text(cfg.empresa_nombre.trim()));
     payload.push(b'\n');
     payload.extend_from_slice(b"\x1B\x45\x00");
 
-    if !empresa_nit.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("NIT: {}\n", empresa_nit.trim())));
+    if !cfg.empresa_nit.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("NIT: {}\n", cfg.empresa_nit)));
     }
-    if !empresa_telefono.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", empresa_telefono.trim())));
+    if !cfg.empresa_telefono.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", cfg.empresa_telefono)));
     }
 
     payload.extend_from_slice(b"\x1B\x45\x01");
@@ -1330,16 +1607,20 @@ pub fn print_customer_statement(db: State<'_, Db>, customer_id: i64) -> AppResul
     payload.extend_from_slice(b"\x1B\x45\x00");
 
     // Datos del cliente
-    payload.extend_from_slice(b"\x1B\x61\x00"); // Izquierda
+    payload.extend_from_slice(b"\x1B\x61\x00");
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
     payload.extend_from_slice(&encode_escpos_text(&format!("Cliente: {}\n", customer_name)));
     if let Some(ref tid) = tax_id {
-        payload.extend_from_slice(&encode_escpos_text(&format!("C.C./NIT: {}\n", tid)));
+        if !tid.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!("C.C./NIT: {}\n", tid.trim())));
+        }
     }
     if let Some(ref ph) = phone {
-        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", ph)));
+        if !ph.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", ph.trim())));
+        }
     }
     payload.extend_from_slice(&encode_escpos_text(&format!("Fecha: {}\n", now_str)));
     payload.extend_from_slice(separator.as_bytes());
@@ -1359,27 +1640,30 @@ pub fn print_customer_statement(db: State<'_, Db>, customer_id: i64) -> AppResul
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
-    // Compras a crédito recientes
-    let credit_sales = crate::commands::customers::get_customer_credit_sales_in_conn(&conn, customer_id, Some(5))
+    // Compras a crédito recientes (locales + remotas multi-caja)
+    let credit_sales = crate::commands::customers::get_customer_credit_sales_in_conn(conn, customer_id, Some(5))
         .unwrap_or_default();
+
+    let max_desc_chars = col_width.saturating_sub(16).max(12);
 
     if !credit_sales.is_empty() {
         payload.extend_from_slice(b"\x1B\x45\x01");
         payload.extend_from_slice(&encode_escpos_text("ULTIMAS COMPRAS FIADAS:\n"));
         payload.extend_from_slice(b"\x1B\x45\x00");
 
-        for cs in &credit_sales {
-            let date_part = cs.created_at.split(' ').next().unwrap_or("");
+        for cs in credit_sales.iter().take(5) {
+            let date_part = cs.created_at.split([' ', 'T']).next().unwrap_or("");
             let left = format!("{} {}", cs.folio, date_part);
             let right = format_money(cs.credit_amount_cents);
             payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols(&left, &right, col_width))));
             for item in cs.items.iter().take(3) {
-                let desc = if item.description.len() > 18 {
-                    format!("{:.18}...", item.description)
+                let desc = if item.description.chars().count() > max_desc_chars {
+                    let cut: String = item.description.chars().take(max_desc_chars.saturating_sub(2)).collect();
+                    format!("{}..", cut)
                 } else {
                     item.description.clone()
                 };
-                let it_str = format!("  {:.1}x {}", item.quantity, desc);
+                let it_str = format!("  {}x {}", format_qty(item.quantity), desc);
                 let it_pr = format_money(item.total_cents);
                 payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols(&it_str, &it_pr, col_width))));
             }
@@ -1391,63 +1675,93 @@ pub fn print_customer_statement(db: State<'_, Db>, customer_id: i64) -> AppResul
         payload.push(b'\n');
     }
 
-    // Abonos recientes
-    let mut pay_stmt = conn.prepare(
-        "SELECT folio, amount_cents, COALESCE(datetime(created_at, 'localtime'), created_at)
-         FROM customer_payments
-         WHERE customer_id = ?1
-         ORDER BY created_at DESC, id DESC LIMIT 5"
-    )?;
-    let pay_rows = pay_stmt.query_map(params![customer_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-    })?;
+    // Abonos recientes (locales + remotos cacheados multi-caja, deduplicados por folio)
+    let mut payments_merged: Vec<(String, i64, String)> = Vec::new();
+    let mut seen_pay_folios: HashSet<String> = HashSet::new();
 
-    let mut has_pays = false;
-    for pr in pay_rows.flatten() {
-        if !has_pays {
-            payload.extend_from_slice(b"\x1B\x45\x01");
-            payload.extend_from_slice(&encode_escpos_text("ULTIMOS ABONOS RECIBIDOS:\n"));
-            payload.extend_from_slice(b"\x1B\x45\x00");
-            has_pays = true;
+    {
+        let mut pay_stmt = conn.prepare(
+            "SELECT folio, amount_cents, COALESCE(datetime(created_at, 'localtime'), created_at)
+             FROM customer_payments
+             WHERE customer_id = ?1
+             ORDER BY created_at DESC, id DESC LIMIT 10"
+        )?;
+        let pay_rows = pay_stmt.query_map(params![customer_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })?;
+        for pr in pay_rows.flatten() {
+            seen_pay_folios.insert(pr.0.clone());
+            payments_merged.push(pr);
         }
-        let date_part = pr.2.split(' ').next().unwrap_or("");
-        let left = format!("{} {}", pr.0, date_part);
-        let right = format!("-{}", format_money(pr.1));
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols(&left, &right, col_width))));
     }
-    if has_pays {
+
+    let cache_key = format!("customer_remote_movements_{}", customer_id);
+    if let Some(cached_str) = get_non_empty_setting(conn, &cache_key) {
+        if let Ok(cached_val) = serde_json::from_str::<serde_json::Value>(&cached_str) {
+            if let Some(remote_payments) = cached_val["payments"].as_array() {
+                for rp in remote_payments {
+                    let folio = rp["folio"].as_str().unwrap_or_default().trim().to_string();
+                    let amt = rp["amountCents"].as_i64().unwrap_or(0);
+                    let created_at = rp["createdAt"].as_str().unwrap_or_default().to_string();
+                    if !folio.is_empty() && amt > 0 && !seen_pay_folios.contains(&folio) {
+                        seen_pay_folios.insert(folio.clone());
+                        payments_merged.push((folio, amt, created_at));
+                    }
+                }
+            }
+        }
+    }
+
+    payments_merged.sort_by(|a, b| b.2.cmp(&a.2));
+
+    if !payments_merged.is_empty() {
+        payload.extend_from_slice(b"\x1B\x45\x01");
+        payload.extend_from_slice(&encode_escpos_text("ULTIMOS ABONOS RECIBIDOS:\n"));
+        payload.extend_from_slice(b"\x1B\x45\x00");
+        for (folio, amt, created_at) in payments_merged.iter().take(5) {
+            let date_part = created_at.split([' ', 'T']).next().unwrap_or("");
+            let left = format!("{} {}", folio, date_part);
+            let right = format!("-{}", format_money(*amt));
+            payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols(&left, &right, col_width))));
+        }
         payload.extend_from_slice(separator.as_bytes());
         payload.push(b'\n');
     }
 
     // Firma de conformidad
     payload.extend_from_slice(&encode_escpos_text("\n\nFirma Cliente: _________________\nC.C.:\n"));
-    payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado
+    payload.extend_from_slice(b"\x1B\x61\x01");
     payload.extend_from_slice(&encode_escpos_text("Comprobante de Cartera y Fiado\n\n"));
+    payload.extend_from_slice(b"\x1B\x61\x00");
 
-    // Alimentar y cortar
-    payload.extend_from_slice(b"\n\n\n\n");
-    if auto_cut {
-        payload.extend_from_slice(b"\x1D\x56\x42\x00");
-    }
+    append_feed_and_cut(&mut payload, auto_cut);
+    Ok((customer_name, payload))
+}
 
-    #[cfg(windows)]
-    {
-        send_raw_to_printer_spooler(&printer_target, &payload, &format!("Extracto {}", customer_name))
-            .map_err(|e| crate::error::AppError::Validation(e))?;
-    }
+/// Imprime el Estado de Cuenta / Extracto de Cartera de un Cliente en la impresora térmica configurada (ESC/POS)
+#[tauri::command]
+pub fn print_customer_statement(db: State<'_, Db>, customer_id: i64) -> AppResult<String> {
+    let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, true)?;
 
-    Ok(format!("Estado de cuenta de '{}' enviado a '{}'", customer_name, printer_target))
+    let (customer_name, payload) =
+        build_customer_statement_escpos_payload(&conn, customer_id, cfg.col_width, cfg.auto_cut)?;
+
+    dispatch_escpos_payload(&cfg, &payload, &format!("Extracto {}", customer_name))?;
+    Ok(format!("Estado de cuenta de '{}' enviado a '{}'", customer_name, cfg.target))
 }
 
 /// Construye el payload ESC/POS para un Comprobante de Abono a Cartera
 pub fn build_customer_payment_escpos_payload(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     payment_id: i64,
     col_width: usize,
     auto_cut: bool,
     open_drawer: bool,
 ) -> AppResult<(String, Vec<u8>)> {
+    let cfg = load_printer_config(conn);
+
     let (
         folio,
         customer_name,
@@ -1508,54 +1822,36 @@ pub fn build_customer_payment_escpos_payload(
             },
         )
         .map_err(|_| {
-            crate::error::AppError::Validation(format!(
+            AppError::Validation(format!(
                 "Comprobante de abono con ID {} no encontrado",
                 payment_id
             ))
         })?;
 
-    let empresa_nombre: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nombre'", [], |r| r.get(0))
-        .or_else(|_| conn.query_row("SELECT value FROM settings WHERE key = 'business_name'", [], |r| r.get(0)))
-        .unwrap_or_else(|_| "METAHABI POS".into());
-    let empresa_nit: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_nit'", [], |r| r.get(0))
-        .unwrap_or_default();
-    let empresa_direccion: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_direccion'", [], |r| r.get(0))
-        .unwrap_or_default();
-    let empresa_telefono: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'empresa_telefono'", [], |r| r.get(0))
-        .unwrap_or_default();
-    let caja_codigo: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'caja_codigo'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "CAJA-01".into());
-
     let separator = "-".repeat(col_width);
     let double_sep = "=".repeat(col_width);
 
     let mut payload = Vec::with_capacity(1024);
-    payload.extend_from_slice(b"\x1B\x40\x1C\x2E\x1B\x74\x02");
+    append_escpos_init(&mut payload);
 
     if open_drawer {
-        payload.extend_from_slice(b"\x1B\x70\x00\x19\xFA");
-        payload.extend_from_slice(b"\x1B\x70\x01\x19\xFA");
+        append_drawer_pulse(&mut payload);
     }
 
     // Encabezado centrado
     payload.extend_from_slice(b"\x1B\x61\x01");
     payload.extend_from_slice(b"\x1B\x45\x01");
-    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_nombre.trim())));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_nombre.trim())));
     payload.extend_from_slice(b"\x1B\x45\x00");
 
-    if !empresa_nit.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("NIT: {}\n", empresa_nit.trim())));
+    if !cfg.empresa_nit.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("NIT: {}\n", cfg.empresa_nit)));
     }
-    if !empresa_direccion.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", empresa_direccion.trim())));
+    if !cfg.empresa_direccion.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", cfg.empresa_direccion)));
     }
-    if !empresa_telefono.trim().is_empty() {
-        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", empresa_telefono.trim())));
+    if !cfg.empresa_telefono.is_empty() {
+        payload.extend_from_slice(&encode_escpos_text(&format!("Tel: {}\n", cfg.empresa_telefono)));
     }
 
     payload.extend_from_slice(double_sep.as_bytes());
@@ -1570,7 +1866,7 @@ pub fn build_customer_payment_escpos_payload(
     payload.extend_from_slice(b"\x1B\x61\x00");
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Recibo:", &folio, col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Fecha:", &created_at, col_width))));
-    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &caja_codigo, col_width))));
+    payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Terminal:", &cfg.caja_codigo, col_width))));
     payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", pad_cols("Cajero:", &cashier_name, col_width))));
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
@@ -1628,11 +1924,7 @@ pub fn build_customer_payment_escpos_payload(
     payload.extend_from_slice(&encode_escpos_text("¡Gracias por su abono!\nConserve su comprobante.\n"));
     payload.extend_from_slice(b"\x1B\x61\x00");
 
-    payload.extend_from_slice(b"\n\n\n\n");
-    if auto_cut {
-        payload.extend_from_slice(b"\x1D\x56\x42\x00");
-    }
-
+    append_feed_and_cut(&mut payload, auto_cut);
     Ok((folio, payload))
 }
 
@@ -1644,70 +1936,31 @@ pub fn print_customer_payment_ticket(
     open_drawer: Option<bool>,
 ) -> AppResult<String> {
     let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, true)?;
 
-    let printer_enabled = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    if !printer_enabled {
-        return Err(crate::error::AppError::Validation(
-            "La impresión de tickets está deshabilitada en la configuración del POS.".into(),
-        ));
-    }
-
-    let printer_target: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "POS-58".into());
-
-    let paper_width: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_paper_width'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "58mm".into());
-
-    let auto_cut = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_auto_cut'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let drawer_setting = conn
-        .query_row("SELECT value FROM settings WHERE key = 'drawer_enabled'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == "true")
-        .unwrap_or(true);
-
-    let should_open_drawer = open_drawer.unwrap_or(false) && drawer_setting;
-    let col_width = if paper_width.contains("80") { 48 } else { 32 };
-
+    let should_open_drawer = open_drawer.unwrap_or(false) && cfg.drawer_enabled;
     let (folio, payload) =
-        build_customer_payment_escpos_payload(&conn, payment_id, col_width, auto_cut, should_open_drawer)?;
+        build_customer_payment_escpos_payload(&conn, payment_id, cfg.col_width, cfg.auto_cut, should_open_drawer)?;
 
-    #[cfg(windows)]
-    {
-        send_raw_to_printer_spooler(&printer_target, &payload, &format!("Abono {}", folio))
-            .map_err(|e| crate::error::AppError::Validation(e))?;
-    }
-
-    Ok(format!("Comprobante de abono ({}) enviado a '{}'", folio, printer_target))
+    dispatch_escpos_payload(&cfg, &payload, &format!("Abono {}", folio))?;
+    Ok(format!("Comprobante de abono ({}) enviado a '{}'", folio, cfg.target))
 }
 
 /// Envía el pulso directo de apertura de gaveta (RJ11 ESC/POS) a la impresora configurada
 #[tauri::command]
 pub fn test_open_drawer(db: State<'_, Db>) -> AppResult<String> {
     let conn = db.conn()?;
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, false)?;
 
-    let printer_target: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'printer_target'", [], |r| r.get(0))
-        .unwrap_or_else(|_| "POS-58".into());
+    let mut pulse_bytes = Vec::with_capacity(12);
+    append_drawer_pulse(&mut pulse_bytes);
 
-    // Comando estándar ESC/POS para apertura de cajón (Pin 2 y Pin 5)
-    let pulse_bytes = b"\x1B\x70\x00\x19\xFA\x1B\x70\x01\x19\xFA";
+    dispatch_escpos_payload(&cfg, &pulse_bytes, "Apertura Cajon Metahabi POS")
+        .map_err(|e| AppError::Validation(format!("Error abriendo cajón vía '{}': {}", cfg.target, e)))?;
 
-    #[cfg(windows)]
-    {
-        send_raw_to_printer_spooler(&printer_target, pulse_bytes, "Apertura Cajon Metahabi POS")
-            .map_err(|e| crate::error::AppError::Validation(format!("Error abriendo cajón vía '{}': {}", printer_target, e)))?;
-    }
-
-    Ok(format!("Pulso de apertura de cajón enviado exitosamente vía '{}'", printer_target))
+    Ok(format!("Pulso de apertura de cajón enviado exitosamente vía '{}'", cfg.target))
 }
 
 fn chrono_or_fallback_time() -> String {
@@ -1728,7 +1981,6 @@ mod tests {
     #[test]
     fn test_escpos_spanish_encoding_and_padding() {
         let encoded = encode_escpos_text("Cigarrería Bogotá ¡Gracias!");
-        // 'í' = 0xA1, 'á' = 0xA0, '¡' = 0xAD (sin bytes UTF-8 0xC3 ni 0xC2)
         assert!(!encoded.contains(&0xC3));
         assert!(!encoded.contains(&0xC2));
         assert!(encoded.contains(&0xA1));
@@ -1743,16 +1995,29 @@ mod tests {
 
     #[test]
     fn test_build_shift_escpos_payload_includes_full_z_report() {
+        use crate::commands::customers::{record_customer_payment_in_conn, RecordCustomerPaymentInput};
         use crate::commands::sales::create_sale_in_conn;
         use crate::commands::shifts::{close_shift_in_conn, open_shift_in_conn};
         use crate::models::sale::{CartItemInput, CreateSaleInput, PaymentInput};
         use crate::models::shift::{CloseShiftInput, OpenShiftInput};
 
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         crate::db::migrations::run(&mut conn).unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Brian Krou', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO customers (id, name, tax_id, credit_limit_cents, current_balance_cents, active)
+             VALUES (50, 'Cliente Z', '900111', 5000000, 1000000, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO payment_methods (id, code, erp_code, name, type, active, terminal_enabled, open_drawer)
+             VALUES ('pm-nequi-z', 'NEQUI', 'NEQUI', 'Nequi', 'DIGITAL', 1, 1, 0)",
             [],
         )
         .unwrap();
@@ -1793,10 +2058,26 @@ mod tests {
         )
         .unwrap();
 
+        // Abono por medio digital (no efectivo) debe aparecer en el ticket Z
+        record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 50,
+                user_id: 1,
+                payment_method_id: Some("pm-nequi-z".into()),
+                method: "Nequi".into(),
+                amount_cents: 400000, // $4,000.00
+                reference: Some("NQ-01".into()),
+                notes: None,
+                client_tx_id: None,
+            },
+        )
+        .unwrap();
+
         let closed = close_shift_in_conn(
             &mut conn,
             &CloseShiftInput {
-                declared_cents: 6500000, // $65,000.00 exacto
+                declared_cents: 6500000, // $65,000.00 exacto (Nequi no infla efectivo)
                 notes: Some("Turno entregado sin novedad".into()),
             },
         )
@@ -1811,6 +2092,8 @@ mod tests {
         assert!(text.contains("$65,000.00"));
         assert!(text.contains("TOTAL VENTAS:"));
         assert!(text.contains("$15,000.00"));
+        assert!(text.contains("Abonos Otros Medios:"));
+        assert!(text.contains("$4,000.00"));
         assert!(text.contains("Turno entregado sin novedad"));
     }
 
@@ -1818,11 +2101,16 @@ mod tests {
     fn test_build_customer_payment_escpos_payload_includes_balances_and_method() {
         use crate::commands::customers::{record_customer_payment_in_conn, RecordCustomerPaymentInput};
 
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         crate::db::migrations::run(&mut conn).unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Cartera', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cash_sessions (id, folio, user_id, opening_cents, status, opened_at) VALUES (1, 'T-CAJA-015', 1, 1000000, 'open', datetime('now'))",
             [],
         )
         .unwrap();
@@ -1862,7 +2150,7 @@ mod tests {
 
     #[test]
     fn test_sale_requires_drawer_respects_payment_method_config() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         crate::db::migrations::run(&mut conn).unwrap();
 
@@ -1879,7 +2167,6 @@ mod tests {
         )
         .unwrap();
 
-        // Venta 1: solo Nequi (open_drawer = 0) -> NO abre cajón
         conn.execute(
             "INSERT INTO sales (id, folio, user_id, subtotal_cents, discount_cents, tax_cents, total_cents, paid_cents, change_cents, status)
              VALUES (101, 'V-101', 1, 10000, 0, 0, 10000, 10000, 0, 'completed')",
@@ -1893,7 +2180,6 @@ mod tests {
         .unwrap();
         assert!(!sale_requires_drawer(&conn, 101, 0));
 
-        // Venta 2: pago mixto Nequi (0) + Efectivo (1) -> SÍ abre cajón
         conn.execute(
             "INSERT INTO sales (id, folio, user_id, subtotal_cents, discount_cents, tax_cents, total_cents, paid_cents, change_cents, status)
              VALUES (102, 'V-102', 1, 15000, 0, 0, 15000, 15000, 0, 'completed')",
@@ -1909,10 +2195,179 @@ mod tests {
         .unwrap();
         assert!(sale_requires_drawer(&conn, 102, 0));
 
-        // Si el usuario habilita open_drawer = 1 para Nequi -> ahora Venta 1 SÍ abre cajón
         conn.execute("UPDATE payment_methods SET open_drawer = 1 WHERE id = 'pm-nequi'", [])
             .unwrap();
         assert!(sale_requires_drawer(&conn, 101, 0));
     }
-}
 
+    #[test]
+    fn test_sale_ticket_reprint_disables_drawer_shows_discount_and_hides_placeholder_header() {
+        use crate::commands::sales::create_sale_in_conn;
+        use crate::models::sale::{CartItemInput, CreateSaleInput, PaymentInput};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cash_sessions (id, folio, user_id, opening_cents, status, opened_at) VALUES (1, 'T-01', 1, 100000, 'open', datetime('now'))",
+            [],
+        )
+        .unwrap();
+        // Simular otra empresa distinta a Megalider con header semilla de migración 0003
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('empresa_nombre', 'TIENDA EL SOL')", []).unwrap();
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('empresa_nit', '900888777-2')", []).unwrap();
+
+        let receipt = create_sale_in_conn(
+            &mut conn,
+            CreateSaleInput {
+                user_id: Some(1),
+                customer_id: None,
+                items: vec![CartItemInput {
+                    product_id: None,
+                    sku: None,
+                    barcode: None,
+                    description: "Cafe Molido".into(),
+                    quantity: 2.0,
+                    unit_price_cents: 500000, // $5,000 c/u
+                    tax_rate_bp: Some(0),
+                    tax_fixed_cents: Some(0),
+                    discount_cents: Some(100000), // $1,000 desc
+                }],
+                payments: vec![PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 2000000, // $20,000 entregado -> $11,000 vueltas
+                    reference: None,
+                }],
+                client_tx_id: None,
+            },
+        )
+        .unwrap();
+
+        // Reimpresión: open_drawer = false, force_reprint_label = true
+        let payload = build_sale_escpos_payload_from_receipt(&conn, &receipt, 32, true, false, true);
+        // No debe contener el pulso de cajón ESC p
+        assert!(!payload.windows(2).any(|w| w == b"\x1B\x70"));
+        let text = String::from_utf8_lossy(&payload);
+        assert!(text.contains("TIENDA EL SOL"));
+        assert!(!text.contains("901.234.567-1"), "No debe filtrar el encabezado semilla de Megalider");
+        assert!(text.contains("COPIA DE TICKET #1"));
+        assert!(text.contains("Descuento:"));
+        assert!(text.contains("-$1,000.00"));
+        assert!(text.contains("$20,000.00"), "Debe mostrar efectivo entregado coherente con Total Pagado");
+        assert!(text.contains("$11,000.00"), "Debe mostrar cambio/vueltas");
+    }
+
+    #[test]
+    fn test_sale_return_and_customer_statement_escpos_payloads() {
+        use crate::commands::sales::{create_sale_in_conn, create_sale_return_in_conn};
+        use crate::models::sale::{
+            CartItemInput, CreateSaleInput, CreateSaleReturnInput, CreateSaleReturnItemInput, PaymentInput,
+        };
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cash_sessions (id, folio, user_id, opening_cents, status, opened_at) VALUES (1, 'T-01', 1, 100000, 'open', datetime('now'))",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('empresa_nombre', 'FERRETERIA NORTE')", []).unwrap();
+        conn.execute(
+            "INSERT INTO customers (id, erp_id, name, tax_id, credit_limit_cents, current_balance_cents, active)
+             VALUES (12, 'erp-12', 'Laura Gomez', '554433', 10000000, 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        let sale = create_sale_in_conn(
+            &mut conn,
+            CreateSaleInput {
+                user_id: Some(1),
+                customer_id: Some(12),
+                items: vec![CartItemInput {
+                    product_id: None,
+                    sku: None,
+                    barcode: None,
+                    description: "Martillo Acero".into(),
+                    quantity: 2.0,
+                    unit_price_cents: 1000000,
+                    tax_rate_bp: Some(0),
+                    tax_fixed_cents: Some(0),
+                    discount_cents: Some(0),
+                }],
+                payments: vec![PaymentInput {
+                    method: "credit".into(),
+                    amount_cents: 2000000,
+                    reference: None,
+                }],
+                client_tx_id: None,
+            },
+        )
+        .unwrap();
+
+        let ret = create_sale_return_in_conn(
+            &mut conn,
+            CreateSaleReturnInput {
+                sale_id: sale.id,
+                user_id: Some(1),
+                reason: "Producto defectuoso".into(),
+                refund_method: "credit_balance".into(),
+                notes: None,
+                items: vec![CreateSaleReturnItemInput {
+                    sale_item_id: sale.items[0].id,
+                    quantity: 1.0,
+                    inventory_disposition: Some("merma".into()),
+                }],
+            },
+        )
+        .unwrap();
+
+        // 1. Verificar ticket de devolución / Nota Crédito (no debe abrir cajón por cruce de cartera)
+        let (ret_folio, ret_payload) =
+            build_sale_return_escpos_payload(&conn, ret.id, 32, true, true).unwrap();
+        assert_eq!(ret_folio, ret.folio);
+        assert!(!ret_payload.windows(2).any(|w| w == b"\x1B\x70"));
+        let ret_text = String::from_utf8_lossy(&ret_payload);
+        assert!(ret_text.contains("FERRETERIA NORTE"));
+        assert!(ret_text.contains("NOTA CREDITO / DEVOLUCION"));
+        assert!(ret_text.contains("Martillo Acero"));
+        assert!(ret_text.contains("Cruce de Cartera"));
+        assert!(ret_text.contains("$10,000.00"));
+
+        // 2. Verificar estado de cuenta usa empresa_nombre + incluye abonos remotos cacheados + FS . + CP850
+        let cached_remote = serde_json::json!({
+            "currentBalanceCents": 1000000,
+            "creditLimitCents": 10000000,
+            "isCreditBlocked": false,
+            "creditSales": [],
+            "payments": [
+                { "id": "rp-1", "folio": "REC-CAJA02-0099", "amountCents": 300000, "method": "Efectivo", "createdAt": "2026-12-10T10:00:00Z", "notes": null }
+            ]
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('customer_remote_movements_12', ?1)",
+            params![cached_remote.to_string()],
+        )
+        .unwrap();
+
+        let (cust_name, stmt_payload) =
+            build_customer_statement_escpos_payload(&conn, 12, 48, true).unwrap();
+        assert_eq!(cust_name, "Laura Gomez");
+        assert!(stmt_payload.starts_with(b"\x1B\x40\x1C\x2E\x1B\x74\x02"));
+        let stmt_text = String::from_utf8_lossy(&stmt_payload);
+        assert!(stmt_text.contains("FERRETERIA NORTE"));
+        assert!(!stmt_text.contains("Mi Negocio"));
+        assert!(stmt_text.contains("REC-CAJA02-0099"));
+    }
+}

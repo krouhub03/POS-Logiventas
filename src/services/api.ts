@@ -249,10 +249,30 @@ export const api = {
 
   printers: {
     list: () => invoke<SystemPrinter[]>("list_system_printers"),
-    printSaleTicket: (saleId: number) =>
-      invoke<string>("print_sale_ticket", { saleId }),
-    printShiftTicket: (shiftId: number) =>
-      invoke<string>("print_shift_ticket", { shiftId }),
+    printSaleTicket: (
+      saleId: number,
+      options?: { openDrawer?: boolean; isReprint?: boolean }
+    ) =>
+      invoke<string>("print_sale_ticket", {
+        saleId,
+        openDrawer: options?.openDrawer,
+        isReprint: options?.isReprint,
+      }),
+    printSaleReceiptSnapshot: (receipt: SaleReceipt, isReprint?: boolean) =>
+      invoke<string>("print_sale_receipt_snapshot", {
+        receipt,
+        isReprint: isReprint ?? true,
+      }),
+    printSaleReturnTicket: (returnId: number, openDrawer?: boolean) =>
+      invoke<string>("print_sale_return_ticket", {
+        returnId,
+        openDrawer: openDrawer ?? false,
+      }),
+    printShiftTicket: (shiftId: number, openDrawer?: boolean) =>
+      invoke<string>("print_shift_ticket", {
+        shiftId,
+        openDrawer: openDrawer ?? false,
+      }),
     printCashMovementTicket: (movementId: number, openDrawer?: boolean) =>
       invoke<string>("print_cash_movement_ticket", {
         movementId,

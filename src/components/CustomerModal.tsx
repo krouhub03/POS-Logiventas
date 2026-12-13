@@ -2,9 +2,11 @@ import { useState, useEffect, useRef } from "react";
 import { api } from "../services/api";
 import { formatCents, toCents } from "../lib/money";
 import { resolvePaymentMethodVisual } from "../lib/paymentMethodVisuals";
+import { hasPermission, isAdminUser } from "../lib/permissions";
 import { playScanSuccess } from "../lib/sound";
 import { AbonoSuccessOverlay, type AbonoSuccessData } from "./AbonoSuccessOverlay";
 import type {
+  CashierUser,
   Customer,
   CreateCustomerInput,
   RecordCustomerPaymentInput,
@@ -17,6 +19,7 @@ interface CustomerModalProps {
   isOpen: boolean;
   currentCustomer?: Customer | null;
   currentUserId?: number;
+  cashier?: CashierUser | null;
   canDirectCharge?: boolean;
   onClose: () => void;
   onSelect: (customer: Customer | null) => void;
@@ -37,12 +40,18 @@ export function CustomerModal({
   isOpen,
   currentCustomer,
   currentUserId,
+  cashier,
   canDirectCharge = false,
   onClose,
   onSelect,
   onConfirmCharge,
   onCustomerUpdated,
 }: CustomerModalProps) {
+  const canManageCredit = cashier
+    ? isAdminUser(cashier) ||
+      hasPermission(cashier, "clientes:credito") ||
+      hasPermission(cashier, "clientes:editar")
+    : true;
   const [mode, setMode] = useState<"search" | "details" | "create" | "payment">("search");
   const [search, setSearch] = useState("");
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -223,8 +232,9 @@ export function CustomerModal({
     setPrintingTicketId(saleId);
     setError(null);
     try {
-      await api.printers.printSaleTicket(saleId);
-      setSuccessMsg(`✓ Ticket de compra fiada enviado con éxito a la impresora térmica.`);
+      await api.printers.printSaleTicket(saleId, { openDrawer: false, isReprint: true });
+      api.sales.reprintSale(saleId).catch(() => {});
+      setSuccessMsg(`✓ Copia de ticket de compra fiada enviada con éxito a la impresora térmica.`);
     } catch (err: unknown) {
       setError(`Error reimprimiendo ticket: ${String(err)}`);
     } finally {
@@ -569,9 +579,20 @@ export function CustomerModal({
 
     setCreating(true);
     try {
-      const creditLimitCents = newCreditLimitStr.trim() ? toCents(newCreditLimitStr) : 0;
+      const parsedLimitCents = newCreditLimitStr.trim() ? Math.max(0, toCents(newCreditLimitStr)) : 0;
 
       if (editingCustomerId !== null) {
+        const existingEditing =
+          detailCustomer?.id === editingCustomerId
+            ? detailCustomer
+            : customers.find((c) => c.id === editingCustomerId) || null;
+        const effectiveLimitCents = canManageCredit
+          ? parsedLimitCents
+          : (existingEditing?.creditLimitCents ?? 0);
+        const effectiveCreditDays = canManageCredit
+          ? parsedCreditDays
+          : (existingEditing?.creditDays ?? 30);
+
         const updated = await api.customers.update({
           id: editingCustomerId,
           name,
@@ -579,8 +600,8 @@ export function CustomerModal({
           phone: newPhone.trim() || null,
           email: newEmail.trim() || null,
           address: newAddress.trim() || null,
-          creditLimitCents,
-          creditDays: parsedCreditDays,
+          creditLimitCents: effectiveLimitCents,
+          creditDays: effectiveCreditDays,
         });
         api.sync.dispatchOutbox().catch(() => {});
         setDetailCustomer(updated);
@@ -598,8 +619,8 @@ export function CustomerModal({
           phone: newPhone.trim() || undefined,
           email: newEmail.trim() || undefined,
           address: newAddress.trim() || undefined,
-          creditLimitCents,
-          creditDays: parsedCreditDays,
+          creditLimitCents: canManageCredit ? parsedLimitCents : 0,
+          creditDays: canManageCredit ? parsedCreditDays : 30,
         };
 
         const created = await api.customers.create(input);
@@ -631,6 +652,14 @@ export function CustomerModal({
     setSuccessMsg(null);
     setMode("payment");
     refreshPaymentMethods();
+    api.settings
+      .getAll()
+      .then((sets) => {
+        setAutoPrintAbono(
+          sets.printer_enabled !== "false" && sets.printer_auto_print === "true"
+        );
+      })
+      .catch(() => {});
     setTimeout(() => paymentAmountInputRef.current?.focus(), 50);
 
     // Sincronizar en segundo plano movimientos remotos y leer el saldo ya reconciliado por Rust
@@ -796,6 +825,9 @@ export function CustomerModal({
               ticketPrinted = true;
             } catch (printErr) {
               console.warn("[Abono-Print] No se pudo imprimir comprobante automáticamente:", printErr);
+              setError(
+                `Abono registrado correctamente, pero no se pudo imprimir el comprobante: ${String(printErr)}`
+              );
             }
           }
 
@@ -1465,7 +1497,9 @@ export function CustomerModal({
                               +{formatCents(pay.amountCents)}
                             </span>
                             <span className="text-[0.7rem] text-slate-400 block">
-                              Saldo: {formatCents(pay.newBalanceCents)}
+                              {pay.id > 0
+                                ? `Saldo: ${formatCents(pay.newBalanceCents)}`
+                                : "Sincronizado ERP"}
                             </span>
                           </div>
                           {pay.id > 0 && (
@@ -2025,8 +2059,13 @@ export function CustomerModal({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      Cupo de Crédito Autorizado ($ COP)
+                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center justify-between mb-1">
+                      <span>Cupo de Crédito Autorizado ($ COP)</span>
+                      {!canManageCredit && (
+                        <span className="text-[0.65rem] font-semibold text-amber-600 dark:text-amber-400">
+                          🔒 Solo Admin / Crédito
+                        </span>
+                      )}
                     </label>
                     <input
                       type="number"
@@ -2034,8 +2073,9 @@ export function CustomerModal({
                       min="0"
                       value={newCreditLimitStr}
                       onChange={(e) => setNewCreditLimitStr(e.target.value)}
-                      placeholder="0 (Sin cupo)"
-                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl py-2 px-3 text-sm text-slate-900 dark:text-white font-mono focus:outline-none"
+                      disabled={!canManageCredit}
+                      placeholder={canManageCredit ? "0 (Sin cupo)" : "Sin permiso para modificar cupo"}
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl py-2 px-3 text-sm text-slate-900 dark:text-white font-mono focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed"
                     />
                   </div>
 
@@ -2048,8 +2088,9 @@ export function CustomerModal({
                       min="1"
                       value={newCreditDaysStr}
                       onChange={(e) => setNewCreditDaysStr(e.target.value)}
+                      disabled={!canManageCredit}
                       placeholder="30"
-                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl py-2 px-3 text-sm text-slate-900 dark:text-white font-mono focus:outline-none"
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl py-2 px-3 text-sm text-slate-900 dark:text-white font-mono focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>

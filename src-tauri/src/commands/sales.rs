@@ -374,6 +374,16 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     let folio = format!("{}-{:06}", caja_codigo, count + 1);
 
     // 3. Validar pagos
+    if input.payments.is_empty() {
+        return Err(AppError::Validation("Debe registrar al menos un medio de pago".into()));
+    }
+    for p in &input.payments {
+        if p.amount_cents <= 0 {
+            return Err(AppError::Validation(
+                "Cada medio de pago debe tener un monto mayor a cero".into(),
+            ));
+        }
+    }
     let paid_cents: i64 = input.payments.iter().map(|p| p.amount_cents).sum();
     if paid_cents < total_cents {
         return Err(AppError::Validation(format!(
@@ -745,13 +755,20 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
             AppError::Validation("Para realizar una venta a crédito se debe seleccionar un cliente registrado".into())
         })?;
 
-        let (customer_name, credit_limit, current_balance, is_blocked): (String, i64, i64, i64) = tx
+        let (customer_name, credit_limit, _raw_db_balance, is_blocked, is_active): (String, i64, i64, i64, i64) = tx
             .query_row(
-                "SELECT name, credit_limit_cents, current_balance_cents, is_credit_blocked FROM customers WHERE id = ?1",
+                "SELECT name, credit_limit_cents, current_balance_cents, is_credit_blocked, COALESCE(active, 1) FROM customers WHERE id = ?1",
                 params![customer_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .map_err(|_| AppError::Validation(format!("Cliente con ID {} no encontrado", customer_id)))?;
+
+        if is_active != 1 {
+            return Err(AppError::Validation(format!(
+                "El cliente '{}' se encuentra inactivo y no puede realizar compras a crédito",
+                customer_name
+            )));
+        }
 
         if is_blocked == 1 {
             return Err(AppError::Validation(format!(
@@ -767,6 +784,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
             )));
         }
 
+        let current_balance = crate::commands::customers::reconcile_local_customer_balance(&tx, customer_id);
         let nuevo_saldo = current_balance + credit_amount_cents;
         if nuevo_saldo > credit_limit {
             let cupo_disponible = (credit_limit - current_balance).max(0);
@@ -781,8 +799,8 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         }
 
         tx.execute(
-            "UPDATE customers SET current_balance_cents = current_balance_cents + ?1 WHERE id = ?2",
-            params![credit_amount_cents, customer_id],
+            "UPDATE customers SET current_balance_cents = ?1 WHERE id = ?2",
+            params![nuevo_saldo, customer_id],
         )?;
     }
 
@@ -1786,14 +1804,28 @@ pub fn create_sale_return_in_conn(
         params![new_sale_return_status, return_total_cents, sale_id],
     )?;
 
-    // 7. Si el método de compensación es cruce de cartera, descontar deuda del cliente
+    // 7. Si el método de compensación es cruce de cartera, validar deuda vigente y descontar sobre saldo reconciliado
     if refund_method == "credit_balance" {
         if let Some(cid) = customer_id {
+            let current_debt = crate::commands::customers::reconcile_local_customer_balance(&tx, cid);
+            if current_debt <= 0 {
+                return Err(AppError::Validation(
+                    "El cliente no tiene saldo deudor vigente ($0.00). El cruce de cartera solo aplica para descontar deuda activa; utilice reembolso en efectivo o transferencia.".into(),
+                ));
+            }
+            if return_total_cents > current_debt {
+                return Err(AppError::Validation(format!(
+                    "El monto a cruzar (${:.2}) supera la deuda vigente del cliente (${:.2}). Realice el reembolso por efectivo o transferencia para no perder la diferencia.",
+                    return_total_cents as f64 / 100.0,
+                    current_debt as f64 / 100.0
+                )));
+            }
+            let new_balance = (current_debt - return_total_cents).max(0);
             tx.execute(
                 "UPDATE customers
-                 SET current_balance_cents = MAX(0, current_balance_cents - ?1)
+                 SET current_balance_cents = ?1
                  WHERE id = ?2",
-                params![return_total_cents, cid],
+                params![new_balance, cid],
             )?;
         }
     }
@@ -1914,15 +1946,15 @@ pub fn create_sale_return_in_conn(
         |r| r.get(0),
     )?;
 
-    let (customer_name, customer_tax_id): (Option<String>, Option<String>) = if let Some(cid) = customer_id {
+    let (customer_name, customer_tax_id, customer_erp_id): (Option<String>, Option<String>, Option<String>) = if let Some(cid) = customer_id {
         tx.query_row(
-            "SELECT name, tax_id FROM customers WHERE id = ?1",
+            "SELECT name, tax_id, erp_id FROM customers WHERE id = ?1",
             params![cid],
-            |r| Ok((Some(r.get(0)?), r.get(1)?)),
+            |r| Ok((Some(r.get(0)?), r.get(1)?, r.get(2)?)),
         )
-        .unwrap_or((None, None))
+        .unwrap_or((None, None, None))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let (erp_user_id, cashier_name): (Option<String>, Option<String>) = if let Some(uid) = input.user_id {
@@ -1946,6 +1978,7 @@ pub fn create_sale_return_in_conn(
         "reason": reason,
         "refundMethod": refund_method,
         "customerId": customer_id,
+        "customerErpId": &customer_erp_id,
         "customerName": &customer_name,
         "customerTaxId": &customer_tax_id,
         "userId": input.user_id,
@@ -2698,6 +2731,29 @@ mod tests {
             .query_row("SELECT current_balance_cents FROM customers WHERE id = 2", [], |r| r.get(0))
             .unwrap();
         assert_eq!(updated_balance, 900000);
+
+        // Si el cliente ya pagó su saldo restante ($0.00), intentar otro cruce de cartera debe rechazarse (P0-3)
+        conn.execute("UPDATE customers SET current_balance_cents = 0 WHERE id = 2", [])
+            .unwrap();
+        let invalid_credit_return = create_sale_return_in_conn(
+            &mut conn,
+            CreateSaleReturnInput {
+                sale_id: sale.id,
+                user_id: Some(1),
+                reason: "Intento de cruce sin deuda".into(),
+                refund_method: "credit_balance".into(),
+                notes: None,
+                items: vec![CreateSaleReturnItemInput {
+                    sale_item_id: sale.items[0].id,
+                    quantity: 1.0,
+                    inventory_disposition: Some("restock".into()),
+                }],
+            },
+        );
+        assert!(
+            invalid_credit_return.is_err(),
+            "No debe permitir cruce de cartera cuando el cliente no tiene saldo deudor vigente"
+        );
     }
 
     #[test]

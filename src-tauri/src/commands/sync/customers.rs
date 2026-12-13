@@ -327,18 +327,7 @@ pub async fn sync_customers_internal_mode(
                                 params![erp_id, effective_balance_cents, local_id],
                             );
                         } else {
-                            let local_limit: i64 = tx
-                                .query_row(
-                                    "SELECT COALESCE(credit_limit_cents, 0) FROM customers WHERE id = ?1",
-                                    params![local_id],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0);
-                            let final_limit_cents = if credit_limit_cents > 0 {
-                                credit_limit_cents
-                            } else {
-                                local_limit
-                            };
+                            let final_limit_cents = credit_limit_cents.max(0);
 
                             tx.execute(
                                 "UPDATE customers \
@@ -364,28 +353,6 @@ pub async fn sync_customers_internal_mode(
                                     local_id,
                                 ],
                             )?;
-
-                            // Si la caja tenía un cupo autorizado local mayor a 0 que aún no estaba en el ERP, encolarlo para propagarlo a todas las cajas
-                            if local_limit > 0 && credit_limit_cents == 0 {
-                                let sync_payload = serde_json::json!({
-                                    "localId": local_id,
-                                    "erpId": erp_id,
-                                    "name": name,
-                                    "taxId": tax_id,
-                                    "email": email,
-                                    "phone": phone,
-                                    "address": address,
-                                    "creditLimitCents": local_limit,
-                                    "creditDays": credit_days,
-                                    "isCreditBlocked": is_credit_blocked == 1,
-                                    "notes": notes,
-                                    "active": active == 1,
-                                });
-                                let _ = tx.execute(
-                                    "INSERT INTO sync_queue (entity_type, entity_id, payload, status) VALUES ('customer', ?1, ?2, 'pending')",
-                                    params![local_id, sync_payload.to_string()],
-                                );
-                            }
                         }
                         local_id
                     } else {
@@ -414,12 +381,22 @@ pub async fn sync_customers_internal_mode(
                         let cache_key = format!("customer_remote_movements_{}", resolved_local_id);
                         let cache_val = serde_json::json!({
                             "currentBalanceCents": erp_balance_cents,
-                            "creditLimitCents": credit_limit_cents,
+                            "creditLimitCents": credit_limit_cents.max(0),
                             "isCreditBlocked": is_credit_blocked == 1,
                             "creditSales": c["creditSales"],
                             "payments": c["payments"],
                         });
                         let _ = set_setting(&tx, &cache_key, &cache_val.to_string());
+                    } else {
+                        // Mantener actualizado el saldo ERP dentro del caché remoto si existe,
+                        // evitando que `reconcile_local_customer_balance` use un snapshot obsoleto.
+                        crate::commands::customers::sync_cached_remote_balance_fields(
+                            &tx,
+                            resolved_local_id,
+                            erp_balance_cents,
+                            Some(credit_limit_cents.max(0)),
+                            Some(is_credit_blocked == 1),
+                        );
                     }
 
                     count += 1;

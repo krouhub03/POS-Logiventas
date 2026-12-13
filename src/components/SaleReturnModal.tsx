@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { formatCents } from "../lib/money";
 import { api } from "../services/api";
 import { useModals } from "../contexts/ModalContext";
@@ -16,11 +16,52 @@ interface ReturnLineState {
   saleItemId: number;
   description: string;
   originalQty: number;
+  alreadyReturnedQty: number;
   availableQty: number;
   unitPriceCents: number;
-  taxRateBp: number;
+  origDiscountCents: number;
+  origTaxCents: number;
+  origTotalCents: number;
   quantityToReturn: number;
   disposition: "restock" | "merma";
+}
+
+function buildInitialLines(sale: SaleReceipt | null): ReturnLineState[] {
+  if (!sale) return [];
+  return sale.items
+    .map((it) => {
+      const alreadyReturned = it.returnedQuantity || 0;
+      const available = Math.max(0, it.quantity - alreadyReturned);
+      return {
+        saleItemId: it.id,
+        description: it.description,
+        originalQty: it.quantity,
+        alreadyReturnedQty: alreadyReturned,
+        availableQty: available,
+        unitPriceCents: it.unitPriceCents,
+        origDiscountCents: it.discountCents || 0,
+        origTaxCents: it.taxCents || 0,
+        origTotalCents: it.totalCents,
+        quantityToReturn: 0,
+        disposition: "restock" as const,
+      };
+    })
+    .filter((l) => l.availableQty > 0);
+}
+
+function resolveDefaultRefundMethod(sale: SaleReceipt | null): "cash" | "credit_balance" | "transfer" {
+  if (!sale?.customerId) return "cash";
+  const hasCreditPayment = sale.payments?.some((p) => {
+    const m = `${p.method || ""} ${p.methodName || ""}`.toLowerCase();
+    return (
+      m.includes("credit") ||
+      m.includes("crédit") ||
+      m.includes("credito") ||
+      m.includes("fiar") ||
+      m.includes("cartera")
+    );
+  });
+  return hasCreditPayment ? "credit_balance" : "cash";
 }
 
 export function SaleReturnModal({
@@ -32,39 +73,47 @@ export function SaleReturnModal({
 }: SaleReturnModalProps) {
   const { confirm, alert } = useModals();
 
-  if (!isOpen || !sale) return null;
-
-  // Inicializar estado de las líneas con cantidad disponible
-  const [lines, setLines] = useState<ReturnLineState[]>(() =>
-    sale.items
-      .map((it) => {
-        const available = Math.max(0, it.quantity - (it.returnedQuantity || 0));
-        return {
-          saleItemId: it.id,
-          description: it.description,
-          originalQty: it.quantity,
-          availableQty: available,
-          unitPriceCents: it.unitPriceCents,
-          taxRateBp: it.totalCents > 0 ? Math.round(((it.taxCents / (it.totalCents - it.taxCents + it.discountCents)) * 10000)) : 0,
-          quantityToReturn: 0,
-          disposition: "restock" as const,
-        };
-      })
-      .filter((l) => l.availableQty > 0)
-  );
-
+  const [lines, setLines] = useState<ReturnLineState[]>(() => buildInitialLines(sale));
   const [reason, setReason] = useState("");
-  const [refundMethod, setRefundMethod] = useState<"cash" | "credit_balance" | "transfer">("cash");
+  const [refundMethod, setRefundMethod] = useState<"cash" | "credit_balance" | "transfer">(() =>
+    resolveDefaultRefundMethod(sale)
+  );
   const [notes, setNotes] = useState("");
+  const [printReturnTicket, setPrintReturnTicket] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Calcular montos proporcionales a devolver
+  useEffect(() => {
+    if (isOpen && sale) {
+      setLines(buildInitialLines(sale));
+      setReason("");
+      setRefundMethod(resolveDefaultRefundMethod(sale));
+      setNotes("");
+      setError(null);
+      api.settings
+        .getAll()
+        .then((sets) => {
+          setPrintReturnTicket(sets.printer_enabled !== "false");
+        })
+        .catch(() => setPrintReturnTicket(true));
+    }
+  }, [isOpen, sale]);
+
+  if (!isOpen || !sale) return null;
+
+  // Calcular montos proporcionales exactos (espejo de create_sale_return_in_conn en Rust)
   const totalRefundCents = lines.reduce((acc, l) => {
-    if (l.quantityToReturn <= 0) return acc;
-    const lineSubtotal = Math.round(l.quantityToReturn * l.unitPriceCents);
-    const lineTax = l.taxRateBp > 0 ? Math.round((lineSubtotal * l.taxRateBp + 5000) / 10000) : 0;
-    return acc + lineSubtotal + lineTax;
+    if (l.quantityToReturn <= 0 || l.originalQty <= 0) return acc;
+    const isFullLine =
+      Math.abs(l.quantityToReturn - l.originalQty) < 1e-6 && l.alreadyReturnedQty < 1e-6;
+    if (isFullLine) {
+      return acc + l.origTotalCents;
+    }
+    const ratio = l.quantityToReturn / l.originalQty;
+    const lineSub = Math.round(l.quantityToReturn * l.unitPriceCents);
+    const lineDisc = Math.round(l.origDiscountCents * ratio);
+    const lineTax = Math.round(l.origTaxCents * ratio);
+    return acc + (lineSub + lineTax - lineDisc);
   }, 0);
 
   const totalItemsReturning = lines.reduce((acc, l) => acc + (l.quantityToReturn > 0 ? 1 : 0), 0);
@@ -192,6 +241,33 @@ export function SaleReturnModal({
         })),
       });
 
+      let printWarning: string | null = null;
+      try {
+        const sets = await api.settings.getAll().catch(() => ({} as Record<string, string>));
+        const printerEnabled = sets.printer_enabled !== "false";
+        const drawerEnabled = sets.drawer_enabled !== "false";
+        const wantsCashDrawer = refundMethod === "cash";
+        let ticketPrinted = false;
+
+        if (printReturnTicket && printerEnabled) {
+          try {
+            await api.printers.printSaleReturnTicket(result.id, wantsCashDrawer);
+            ticketPrinted = true;
+          } catch (printErr) {
+            console.warn("[Return-Print] No se pudo imprimir comprobante de devolución:", printErr);
+            printWarning = String(printErr);
+          }
+        }
+
+        if (!ticketPrinted && wantsCashDrawer && drawerEnabled) {
+          api.settings.testOpenDrawer().catch((drawerErr) => {
+            console.warn("[Return-Drawer] No se pudo abrir el cajón:", drawerErr);
+          });
+        }
+      } catch {
+        // Nunca bloquear el flujo de devolución ya confirmada en BD
+      }
+
       onSuccess(result);
       onClose();
 
@@ -222,10 +298,15 @@ export function SaleReturnModal({
                 </span>
               </div>
             </div>
+            {printWarning && (
+              <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300">
+                ⚠️ La devolución se guardó, pero no se pudo imprimir el comprobante: {printWarning}
+              </div>
+            )}
           </div>
         ),
         confirmText: "Aceptar",
-        variant: "success",
+        variant: printWarning ? "warning" : "success",
       });
     } catch (err: unknown) {
       console.error("Error al procesar devolución:", err);
@@ -516,6 +597,19 @@ export function SaleReturnModal({
               className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white outline-none"
             />
           </div>
+
+          {/* Opción de impresión de comprobante */}
+          <label className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={printReturnTicket}
+              onChange={(e) => setPrintReturnTicket(e.target.checked)}
+              className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+            />
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              🖨️ Imprimir comprobante de devolución (Nota Crédito térmica)
+            </span>
+          </label>
         </form>
 
         {/* Footer con Resumen y Confirmación */}

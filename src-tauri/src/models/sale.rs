@@ -34,7 +34,7 @@ pub struct CreateSaleInput {
     pub client_tx_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaleItemDto {
     pub id: i64,
@@ -44,16 +44,21 @@ pub struct SaleItemDto {
     pub unit: Option<String>,
     pub description: String,
     pub quantity: f64,
+    #[serde(default)]
     pub returned_quantity: f64,
     pub unit_price_cents: i64,
+    #[serde(default)]
     pub discount_cents: i64,
+    #[serde(default)]
     pub tax_cents: i64,
     pub total_cents: i64,
+    #[serde(default)]
     pub is_service: bool,
+    #[serde(default)]
     pub is_bundle: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SalePaymentDto {
     pub id: i64,
@@ -63,7 +68,7 @@ pub struct SalePaymentDto {
     pub reference: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaleReturnItemDto {
     pub id: i64,
@@ -78,7 +83,7 @@ pub struct SaleReturnItemDto {
     pub inventory_disposition: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaleReturnDto {
     pub id: i64,
@@ -100,7 +105,7 @@ pub struct SaleReturnDto {
     pub items: Vec<SaleReturnItemDto>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaleReceipt {
     pub id: i64,
@@ -115,13 +120,18 @@ pub struct SaleReceipt {
     pub total_cents: i64,
     pub paid_cents: i64,
     pub change_cents: i64,
+    #[serde(default)]
     pub reprint_count: i64,
     pub last_reprinted_at: Option<String>,
+    #[serde(default)]
     pub return_status: String,
+    #[serde(default)]
     pub returned_cents: i64,
+    #[serde(default)]
     pub items_count: usize,
     pub items: Vec<SaleItemDto>,
     pub payments: Vec<SalePaymentDto>,
+    #[serde(default)]
     pub returns: Vec<SaleReturnDto>,
     pub created_at: String,
 }

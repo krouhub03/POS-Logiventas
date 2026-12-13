@@ -269,6 +269,16 @@ pub async fn create_customer(
     if name.is_empty() {
         return Err("El nombre del cliente es obligatorio".to_string());
     }
+    if let Some(limit) = input.credit_limit_cents {
+        if limit < 0 {
+            return Err("El cupo de crédito no puede ser negativo".to_string());
+        }
+    }
+    if let Some(days) = input.credit_days {
+        if days < 1 {
+            return Err("El plazo de crédito debe ser de al menos 1 día".to_string());
+        }
+    }
 
     let conn = db.conn().map_err(|e| e.to_string())?;
     let credit_limit = input.credit_limit_cents.unwrap_or(0);
@@ -372,6 +382,12 @@ pub async fn update_customer_credit(
     db: State<'_, Db>,
     input: UpdateCustomerCreditInput,
 ) -> Result<CustomerDto, String> {
+    if input.credit_limit_cents < 0 {
+        return Err("El cupo de crédito no puede ser negativo".to_string());
+    }
+    if input.credit_days < 1 {
+        return Err("El plazo de crédito debe ser de al menos 1 día".to_string());
+    }
     let conn = db.conn().map_err(|e| e.to_string())?;
 
     conn.execute(
@@ -553,6 +569,65 @@ pub fn reconcile_local_customer_balance(conn: &rusqlite::Connection, customer_id
     (remote_balance + pending_credit_sales_cents - pending_payments_cents - pending_returns_cents).max(0)
 }
 
+/// Actualiza el saldo ERP almacenado en `customer_remote_movements_{customer_id}` (si existe caché)
+/// aplicando un delta entero en centavos cuando una venta fiada (+), abono (-) o devolución por cruce (-)
+/// pasa de `pending` a `synced` en el outbox, manteniendo continuo el invariante `remote_balance + pending_deltas`.
+pub fn apply_delta_to_cached_remote_balance(
+    conn: &rusqlite::Connection,
+    customer_id: i64,
+    delta_cents: i64,
+) {
+    if customer_id <= 0 || delta_cents == 0 {
+        return;
+    }
+    let cache_key = format!("customer_remote_movements_{}", customer_id);
+    let Some(cached_str) = get_setting(conn, &cache_key) else {
+        return;
+    };
+    let Ok(mut cached_val) = serde_json::from_str::<serde_json::Value>(&cached_str) else {
+        return;
+    };
+    let prev = cached_val["currentBalanceCents"].as_i64().unwrap_or(0).max(0);
+    let next = (prev + delta_cents).max(0);
+    cached_val["currentBalanceCents"] = serde_json::json!(next);
+    let _ = conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![cache_key, cached_val.to_string()],
+    );
+}
+
+/// Sincroniza el saldo/cupo/bloqueo del ERP dentro del caché `customer_remote_movements_{customer_id}`
+/// (si el caché existe) al recibir una actualización desde `/api/pos/v1/sync/clientes`.
+pub fn sync_cached_remote_balance_fields(
+    conn: &rusqlite::Connection,
+    customer_id: i64,
+    erp_balance_cents: i64,
+    credit_limit_cents: Option<i64>,
+    is_credit_blocked: Option<bool>,
+) {
+    if customer_id <= 0 {
+        return;
+    }
+    let cache_key = format!("customer_remote_movements_{}", customer_id);
+    let Some(cached_str) = get_setting(conn, &cache_key) else {
+        return;
+    };
+    let Ok(mut cached_val) = serde_json::from_str::<serde_json::Value>(&cached_str) else {
+        return;
+    };
+    cached_val["currentBalanceCents"] = serde_json::json!(erp_balance_cents.max(0));
+    if let Some(limit) = credit_limit_cents {
+        cached_val["creditLimitCents"] = serde_json::json!(limit.max(0));
+    }
+    if let Some(blocked) = is_credit_blocked {
+        cached_val["isCreditBlocked"] = serde_json::json!(blocked);
+    }
+    let _ = conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![cache_key, cached_val.to_string()],
+    );
+}
+
 fn infer_payment_method_type(code_or_id: Option<&str>, name: &str) -> String {
     let combined = format!(
         "{} {}",
@@ -698,14 +773,34 @@ pub fn record_customer_payment_in_conn(
     let previous_balance_cents = current_balance;
     let new_balance_cents = previous_balance_cents - input.amount_cents;
 
-    // 2. Resolver turno activo si existe para consolidar en el corte de caja
-    let active_shift_id: Option<i64> = tx
+    // 2. Exigir turno de caja abierto para evitar recaudos huérfanos fuera del Z-Report
+    let (active_shift_id, active_shift_folio, active_shift_erp_id): (i64, String, Option<String>) = tx
         .query_row(
-            "SELECT id FROM cash_sessions WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1",
+            "SELECT id, folio, erp_turno_id FROM cash_sessions WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .ok();
+        .map_err(|_| {
+            "No hay un turno de caja abierto. Debe abrir turno antes de registrar abonos de cartera."
+                .to_string()
+        })?;
+
+    // Resolver user_id válido en users con fallback seguro al operador del turno o primer usuario activo
+    let resolved_user_id: i64 = tx
+        .query_row("SELECT id FROM users WHERE id = ?1 LIMIT 1", params![input.user_id], |r| r.get(0))
+        .ok()
+        .or_else(|| {
+            tx.query_row(
+                "SELECT u.id FROM cash_sessions cs JOIN users u ON u.id = cs.user_id WHERE cs.id = ?1 LIMIT 1",
+                params![active_shift_id],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .or_else(|| {
+            tx.query_row("SELECT id FROM users WHERE active = 1 ORDER BY id ASC LIMIT 1", [], |r| r.get(0)).ok()
+        })
+        .ok_or_else(|| "No se encontró un operador válido en la terminal para registrar el abono".to_string())?;
 
     // 3. Generar folio único e irrepetible incluso tras reinstalación o desvinculación de caja
     let raw_caja_codigo = get_setting(&tx, "caja_codigo")
@@ -815,8 +910,8 @@ pub fn record_customer_payment_in_conn(
         params![
             folio,
             input.customer_id,
-            active_shift_id,
-            input.user_id,
+            Some(active_shift_id),
+            resolved_user_id,
             resolved_pm_id,
             &resolved_pm_name,
             &resolved_pm_type,
@@ -846,7 +941,7 @@ pub fn record_customer_payment_in_conn(
     let erp_user_id: Option<String> = tx
         .query_row(
             "SELECT erp_user_id FROM users WHERE id = ?1",
-            params![input.user_id],
+            params![resolved_user_id],
             |r| r.get(0),
         )
         .ok()
@@ -862,7 +957,9 @@ pub fn record_customer_payment_in_conn(
         "customerTaxId": customer_tax_id,
         "customerName": customer_name,
         "sessionId": active_shift_id,
-        "userId": input.user_id,
+        "folioTurno": active_shift_folio,
+        "erpTurnoId": active_shift_erp_id,
+        "userId": resolved_user_id,
         "erpUserId": erp_user_id,
         "paymentMethodId": resolved_pm_id.as_deref().or(input.payment_method_id.as_deref()),
         "paymentMethodCode": resolved_pm_code,
@@ -890,8 +987,8 @@ pub fn record_customer_payment_in_conn(
         folio,
         customer_id: input.customer_id,
         customer_name,
-        session_id: active_shift_id,
-        user_id: input.user_id,
+        session_id: Some(active_shift_id),
+        user_id: resolved_user_id,
         payment_method_id: resolved_pm_id.or(input.payment_method_id),
         method: Some(resolved_pm_name),
         amount_cents: input.amount_cents,
@@ -1192,6 +1289,16 @@ pub async fn update_customer(
     if name.is_empty() {
         return Err("El nombre del cliente es obligatorio".to_string());
     }
+    if let Some(limit) = input.credit_limit_cents {
+        if limit < 0 {
+            return Err("El cupo de crédito no puede ser negativo".to_string());
+        }
+    }
+    if let Some(days) = input.credit_days {
+        if days < 1 {
+            return Err("El plazo de crédito debe ser de al menos 1 día".to_string());
+        }
+    }
 
     let conn = db.conn().map_err(|e| e.to_string())?;
     let clean_tax_id = input.tax_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1449,20 +1556,35 @@ async fn fetch_and_cache_customer_remote_movements(
 
             // Persistir de inmediato en SQLite el saldo reconciliado para que record_customer_payment,
             // validaciones de cupo y vistas locales tengan el mismo valor exacto.
+            // Respetar revocaciones de cupo a $0 desde el ERP salvo que haya un cambio local pendiente en sync_queue.
+            let has_pending_customer_update: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_queue WHERE entity_type = 'customer' AND entity_id = ?1 AND status IN ('pending', 'in_flight'))",
+                    params![lid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
             let reconciled_balance = reconcile_local_customer_balance(&conn, lid);
-            let _ = conn.execute(
-                "UPDATE customers
-                 SET current_balance_cents = ?1,
-                     credit_limit_cents = CASE WHEN ?2 > 0 THEN ?2 ELSE credit_limit_cents END,
-                     is_credit_blocked = ?3
-                 WHERE id = ?4",
-                params![
-                    reconciled_balance,
-                    credit_limit_cents,
-                    if is_credit_blocked { 1 } else { 0 },
-                    lid
-                ],
-            );
+            if has_pending_customer_update == 0 {
+                let _ = conn.execute(
+                    "UPDATE customers
+                     SET current_balance_cents = ?1,
+                         credit_limit_cents = ?2,
+                         is_credit_blocked = ?3
+                     WHERE id = ?4",
+                    params![
+                        reconciled_balance,
+                        credit_limit_cents.max(0),
+                        if is_credit_blocked { 1 } else { 0 },
+                        lid
+                    ],
+                );
+            } else {
+                let _ = conn.execute(
+                    "UPDATE customers SET current_balance_cents = ?1 WHERE id = ?2",
+                    params![reconciled_balance, lid],
+                );
+            }
         }
     }
 
@@ -1626,6 +1748,11 @@ mod tests {
         )
         .unwrap();
         conn.execute(
+            "INSERT INTO cash_sessions (id, folio, user_id, opening_cents, status, opened_at, erp_turno_id) VALUES (1, 'T-CAJA-001', 1, 5000000, 'open', datetime('now'), 'erp-turno-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO customers (id, erp_id, name, tax_id, credit_limit_cents, current_balance_cents, active)
              VALUES (30, 'erp-cust-30', 'Cliente Prueba Abono', '1020304050', 5000000, 3000000, 1)",
             [],
@@ -1692,6 +1819,8 @@ mod tests {
         assert_eq!(payload["createdAt"].as_str(), Some(expected_iso.as_str()));
         assert_eq!(payload["paymentMethodCode"].as_str(), Some("BOLD_DATAFONO"));
         assert_eq!(payload["paymentMethodType"].as_str(), Some("TARJETA"));
+        assert_eq!(payload["folioTurno"].as_str(), Some("T-CAJA-001"));
+        assert_eq!(payload["erpTurnoId"].as_str(), Some("erp-turno-01"));
 
         // Simular eliminación de fila intermedia y validar que el siguiente folio no colisione
         let p2 = record_customer_payment_in_conn(
@@ -1738,6 +1867,11 @@ mod tests {
 
         conn.execute(
             "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Uno', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cash_sessions (id, folio, user_id, opening_cents, status, opened_at) VALUES (1, 'T-CAJA-045', 1, 5000000, 'open', datetime('now'))",
             [],
         )
         .unwrap();
@@ -1821,6 +1955,11 @@ mod tests {
 
         conn.execute(
             "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Uno', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cash_sessions (id, folio, user_id, opening_cents, status, opened_at) VALUES (1, 'T-CAJA-046', 1, 5000000, 'open', datetime('now'))",
             [],
         )
         .unwrap();
@@ -1922,6 +2061,11 @@ mod tests {
         )
         .unwrap();
         conn.execute(
+            "INSERT INTO cash_sessions (id, folio, user_id, opening_cents, status, opened_at) VALUES (1, 'T-CAJA-077', 1, 5000000, 'open', datetime('now'))",
+            [],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO customers (id, name, tax_id, credit_limit_cents, current_balance_cents, active)
              VALUES (77, 'Andres Pineda', '1033371194', 10000000, 5000000, 1)",
             [],
@@ -1992,6 +2136,103 @@ mod tests {
         assert_eq!(count_payments, 1);
         assert_eq!(count_queue, 1);
         assert_eq!(balance_after, 5000000 - 1780000);
+    }
+
+    #[test]
+    fn test_record_payment_requires_open_shift_and_prevents_stale_cache_double_charge() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Uno', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO customers (id, erp_id, name, tax_id, credit_limit_cents, current_balance_cents, active)
+             VALUES (88, 'erp-cust-88', 'Cliente Auditoria', '1088888888', 5000000, 50000, 1)",
+            [],
+        )
+        .unwrap();
+
+        // 1. Sin turno abierto debe rechazar el abono (P0-2)
+        let no_shift_err = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 88,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 50000,
+                reference: None,
+                notes: None,
+                client_tx_id: None,
+            },
+        );
+        assert!(no_shift_err.is_err(), "Debe exigir turno abierto para registrar abonos");
+
+        // 2. Abrir turno y cachear saldo remoto = $500.00 (50,000 centavos)
+        conn.execute(
+            "INSERT INTO cash_sessions (id, folio, user_id, opening_cents, status, opened_at) VALUES (1, 'T-CAJA-088', 1, 1000000, 'open', datetime('now'))",
+            [],
+        )
+        .unwrap();
+        let cached = serde_json::json!({
+            "currentBalanceCents": 50000,
+            "creditLimitCents": 5000000,
+            "isCreditBlocked": false,
+            "creditSales": [],
+            "payments": []
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('customer_remote_movements_88', ?1)",
+            params![cached.to_string()],
+        )
+        .unwrap();
+
+        // 3. Registrar abono total (incluso con user_id inexistente para probar fallback FK P2-3)
+        let pay = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 88,
+                user_id: 9999,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 50000,
+                reference: None,
+                notes: None,
+                client_tx_id: Some("tx-88-1".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(pay.user_id, 1);
+        assert_eq!(pay.new_balance_cents, 0);
+
+        // 4. Simular transición pending -> synced en outbox + actualización delta de caché remoto (P0-1)
+        conn.execute(
+            "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now') WHERE entity_type = 'customer_payment' AND entity_id = ?1",
+            params![pay.id],
+        )
+        .unwrap();
+        apply_delta_to_cached_remote_balance(&conn, 88, -50000);
+
+        // 5. Estando offline tras sync, el saldo reconciliado DEBE seguir en 0 (sin doble cobro fantasma)
+        assert_eq!(reconcile_local_customer_balance(&conn, 88), 0);
+        let double_err = record_customer_payment_in_conn(
+            &mut conn,
+            RecordCustomerPaymentInput {
+                customer_id: 88,
+                user_id: 1,
+                payment_method_id: Some("cash".into()),
+                method: "Efectivo".into(),
+                amount_cents: 50000,
+                reference: None,
+                notes: None,
+                client_tx_id: Some("tx-88-2".into()),
+            },
+        );
+        assert!(double_err.is_err(), "No debe permitir doble cobro tras sincronizar el abono");
     }
 }
 

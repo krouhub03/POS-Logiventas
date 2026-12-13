@@ -25,6 +25,8 @@ export type PosPermission =
   | "inventario:costos"
   | "inventario:ajustar"
   | "clientes:ver"
+  | "clientes:editar"
+  | "clientes:credito"
   | "reportes:ver"
   | "pos:reportes"
   | "pos:configuracion"

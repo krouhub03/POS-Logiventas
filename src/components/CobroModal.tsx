@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { formatCents, toCents } from "../lib/money";
 import { api } from "../services/api";
 import { resolvePaymentMethodVisual } from "../lib/paymentMethodVisuals";
-import type { PaymentInput, PaymentMethod, Customer } from "../types";
+import type { CashierUser, PaymentInput, PaymentMethod, Customer } from "../types";
 import { CustomerModal } from "./CustomerModal";
 
 interface CobroModalProps {
@@ -10,11 +10,12 @@ interface CobroModalProps {
   isOpen: boolean;
   initialCustomer?: Customer | null;
   currentUserId?: number;
+  cashier?: CashierUser | null;
   onClose: () => void;
   onConfirm: (payments: PaymentInput[], customerId?: number, shouldPrint?: boolean) => Promise<void>;
 }
 
-export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId, onClose, onConfirm }: CobroModalProps) {
+export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId, cashier, onClose, onConfirm }: CobroModalProps) {
   const [availableMethods, setAvailableMethods] = useState<PaymentMethod[]>([]);
   const [selectedMethodCode, setSelectedMethodCode] = useState<string>("cash");
   const [pagoInput, setPagoInput] = useState<string>("");
@@ -57,6 +58,14 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
       setPagoInput((totalCents / 100).toString());
       setRefInput("");
       setAutoPrint(false);
+      api.settings
+        .getAll()
+        .then((sets) => {
+          setAutoPrint(
+            sets.printer_enabled !== "false" && sets.printer_auto_print === "true"
+          );
+        })
+        .catch(() => {});
       setIsSplitMode(false);
       isSplitModeRef.current = false;
       setSplitMap({});
@@ -65,6 +74,30 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
         inputRef.current?.focus();
         inputRef.current?.select();
       }, 50);
+
+      // Refrescar saldo y cupo real del cliente desde SQLite y ERP en segundo plano
+      // para evitar cobros a crédito sobre un objeto customer cacheado en localStorage
+      if (initialCustomer?.id) {
+        const cid = initialCustomer.id;
+        api.customers
+          .get(cid)
+          .then((localFresh) => {
+            if (localFresh) {
+              setCustomer((prev) => (prev?.id === cid ? localFresh : prev));
+            }
+          })
+          .catch(() => {});
+        const remoteTarget = initialCustomer.erpId || `local:${cid}`;
+        api.customers
+          .getRemoteMovements(remoteTarget)
+          .then(() => api.customers.get(cid))
+          .then((remoteFresh) => {
+            if (remoteFresh) {
+              setCustomer((prev) => (prev?.id === cid ? remoteFresh : prev));
+            }
+          })
+          .catch(() => {});
+      }
 
       api.sync
         .getPaymentMethods()
@@ -1164,6 +1197,7 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
         isOpen={isCustomerModalOpen}
         currentCustomer={customer}
         currentUserId={currentUserId}
+        cashier={cashier}
         canDirectCharge={true}
         onClose={() => {
           setIsCustomerModalOpen(false);

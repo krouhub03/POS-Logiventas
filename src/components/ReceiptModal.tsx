@@ -70,30 +70,59 @@ export function ReceiptModal({
   }, [isOpen, isConfigOpen, onClose]);
 
   // Mantener actualizado el recibo si cambia la prop
-  if (initialReceipt && initialReceipt.id !== currentReceipt?.id) {
-    setCurrentReceipt(initialReceipt);
-  }
+  useEffect(() => {
+    if (initialReceipt) {
+      setCurrentReceipt(initialReceipt);
+    }
+  }, [initialReceipt]);
 
   if (!isOpen || !currentReceipt) return null;
 
+  const isRemoteSale = currentReceipt.id >= 900_000_000;
   const printerTarget = printerSettings.printer_target || "Sin configurar";
   const paperWidth = printerSettings.printer_paper_width || "58mm";
   const isPrinterEnabled = printerSettings.printer_enabled !== "false";
 
-  // 1. IMPRESIÓN DIRECTA TÉRMICA ESC/POS (Spooler de Windows / Sin diálogos)
+  const rawCustomHeader = (printerSettings.printer_header_text || "").replace(/\\n/g, "\n").trim();
+  const isLegacyPlaceholderHeader =
+    rawCustomHeader.includes("901.234.567-1") && rawCustomHeader.includes("555-0123");
+  const hasRealBusinessDetails = Boolean(businessNit || businessAddress || businessPhone || businessCity);
+  const customHeaderLines =
+    rawCustomHeader && !(isLegacyPlaceholderHeader && hasRealBusinessDetails)
+      ? rawCustomHeader.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+      : [];
+
+  const rawCustomFooter = (printerSettings.printer_footer_text || "").replace(/\\n/g, "\n").trim();
+  const customFooterLines = rawCustomFooter
+    ? rawCustomFooter.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    : ["¡Gracias por su compra!", "Conserve este ticket para devoluciones o garantías."];
+
+  // 1. IMPRESIÓN DIRECTA TÉRMICA ESC/POS (Spooler de Windows / Red / Serial)
   const handleDirectThermalPrint = async () => {
     setIsPrintingDirect(true);
-    setStatusMessage({ text: "Enviando al spooler térmico...", type: "info" });
+    setStatusMessage({ text: "Enviando a la impresora térmica...", type: "info" });
 
     try {
-      // Registrar reimpresión si corresponde
-      const updated = await api.sales.reprintSale(currentReceipt.id);
-      setCurrentReceipt(updated);
-
-      // Enviar directamente los bytes ESC/POS al controlador de Windows
-      const res = await api.printers.printSaleTicket(currentReceipt.id);
-      setStatusMessage({ text: `✅ ${res}`, type: "success" });
-      setTimeout(() => setStatusMessage(null), 4000);
+      if (isRemoteSale) {
+        const res = await api.printers.printSaleReceiptSnapshot(currentReceipt, true);
+        setStatusMessage({ text: `✅ ${res}`, type: "success" });
+        setTimeout(() => setStatusMessage(null), 4000);
+      } else {
+        // Imprimir primero sin abrir cajón y con marca de reimpresión;
+        // solo incrementar contador en BD si el envío a impresora fue exitoso
+        const res = await api.printers.printSaleTicket(currentReceipt.id, {
+          openDrawer: false,
+          isReprint: true,
+        });
+        try {
+          const updated = await api.sales.reprintSale(currentReceipt.id);
+          setCurrentReceipt(updated);
+        } catch (reprintErr) {
+          console.warn("Ticket impreso pero no se pudo incrementar contador de reimpresión:", reprintErr);
+        }
+        setStatusMessage({ text: `✅ ${res}`, type: "success" });
+        setTimeout(() => setStatusMessage(null), 4000);
+      }
     } catch (err) {
       console.error("Error en impresión térmica directa:", err);
       const errMsg = String(err);
@@ -206,8 +235,10 @@ export function ReceiptModal({
   const handleDialogPrint = async () => {
     setIsPrintingDialog(true);
     try {
-      const updated = await api.sales.reprintSale(currentReceipt.id);
-      setCurrentReceipt(updated);
+      if (!isRemoteSale) {
+        const updated = await api.sales.reprintSale(currentReceipt.id);
+        setCurrentReceipt(updated);
+      }
       printReceiptViaIframe();
     } catch (err) {
       console.error("Error al registrar reimpresión para diálogo:", err);
@@ -325,6 +356,11 @@ export function ReceiptModal({
                 {businessAddress && <div className="text-[10px] text-slate-700">{businessAddress}</div>}
                 {businessPhone && <div className="text-[10px] text-slate-700">Tel: {businessPhone}</div>}
                 {businessCity && <div className="text-[10px] text-slate-700">{businessCity}</div>}
+                {customHeaderLines.map((line, idx) => (
+                  <div key={idx} className="text-[10px] text-slate-700">
+                    {line}
+                  </div>
+                ))}
                 <div className="text-[10px] text-slate-600 mt-1">Terminal: {terminalCode}</div>
                 <div className="text-[10px] text-slate-600">
                   Fecha: {new Date(currentReceipt.createdAt).toLocaleString()}
@@ -434,8 +470,9 @@ export function ReceiptModal({
 
               {/* PIE DE PÁGINA */}
               <div className="text-center pt-3 text-[10px] text-slate-600 space-y-1">
-                <div>¡Gracias por su compra!</div>
-                <div>Conserve este ticket para devoluciones o garantías.</div>
+                {customFooterLines.map((line, idx) => (
+                  <div key={idx}>{line}</div>
+                ))}
               </div>
             </div>
           </div>

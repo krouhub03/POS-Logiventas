@@ -507,7 +507,7 @@ export function SettingsPage({
                     </div>
                     <input
                       type="checkbox"
-                      checked={settings.printer_enabled === "true"}
+                      checked={settings.printer_enabled !== "false"}
                       onChange={(e) => updateField("printer_enabled", String(e.target.checked))}
                       className="w-5 h-5 accent-emerald-600 rounded cursor-pointer"
                     />

@@ -1409,10 +1409,17 @@ export function SalesStationPage({
           // (printSaleTicket verifica internamente en SQLite si la venta requiere pulso de cajón)
           if (shouldPrint && printerEnabled) {
             try {
-              await api.printers.printSaleTicket(receipt.id);
+              await api.printers.printSaleTicket(receipt.id, {
+                openDrawer: drawerOpenOnPrint,
+                isReprint: false,
+              });
               ticketPrinted = true;
             } catch (err) {
               console.warn("[Auto-Print] No se pudo imprimir ticket automáticamente:", err);
+              showFeedback(
+                `⚠️ Venta registrada, pero falló la impresión del ticket: ${String(err)}`,
+                "error"
+              );
             }
           }
 
@@ -3020,6 +3027,7 @@ export function SalesStationPage({
         totalCents={totalCents}
         initialCustomer={currentTicket?.customer || null}
         currentUserId={cashier.id}
+        cashier={cashier}
         onClose={handleCloseCobro}
         onConfirm={(payments, customerId, shouldPrint) => handleProcessSale(payments, customerId, shouldPrint)}
       />
@@ -3036,6 +3044,7 @@ export function SalesStationPage({
         isOpen={isCustomerModalOpen}
         currentCustomer={currentTicket?.customer || null}
         currentUserId={cashier.id}
+        cashier={cashier}
         canDirectCharge={cartLines.length > 0}
         onClose={() => {
           setIsCustomerModalOpen(false);

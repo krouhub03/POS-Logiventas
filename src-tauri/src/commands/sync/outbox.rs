@@ -135,7 +135,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
     let (pending_customers, clientes_json) = {
         let conn = db.conn()?;
         let _ = conn.execute(
-            "UPDATE sync_queue SET status = 'pending', attempts = 0 WHERE entity_type = 'customer' AND status = 'failed'",
+            "UPDATE sync_queue SET status = 'pending' WHERE entity_type = 'customer' AND status = 'failed' AND attempts < 10",
             [],
         );
         let mut stmt = conn.prepare(
@@ -238,7 +238,11 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                                 total_synced += 1;
                             } else {
                                 let _ = conn.execute(
-                                    "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
+                                    "UPDATE sync_queue
+                                     SET attempts = attempts + 1,
+                                         last_error = ?1,
+                                         status = CASE WHEN attempts + 1 >= 10 THEN 'failed' ELSE status END
+                                     WHERE id = ?2",
                                     params![
                                         err_opt.clone().unwrap_or_else(|| "Error al sincronizar cliente".into()),
                                         queue_id
@@ -251,7 +255,11 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                 } else {
                     for (queue_id, _) in &pending_customers {
                         let _ = conn.execute(
-                            "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
+                            "UPDATE sync_queue
+                             SET attempts = attempts + 1,
+                                 last_error = ?1,
+                                 status = CASE WHEN attempts + 1 >= 10 THEN 'failed' ELSE status END
+                             WHERE id = ?2",
                             params![res_text, queue_id],
                         );
                     }
@@ -277,7 +285,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
         let (pending_sales, ventas_json, has_customer_sales) = {
             let conn = db.conn()?;
             let _ = conn.execute(
-                "UPDATE sync_queue SET status = 'pending', attempts = 0 WHERE entity_type = 'sale' AND status = 'failed'",
+                "UPDATE sync_queue SET status = 'pending' WHERE entity_type = 'sale' AND status = 'failed' AND attempts < 10",
                 [],
             );
             let mut stmt = conn.prepare(
@@ -336,7 +344,28 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                             }
                         }
                     }
-                    pending.push((id, folio));
+                    let credit_delta_cents: i64 = parsed["payments"]
+                        .as_array()
+                        .map(|payments| {
+                            payments
+                                .iter()
+                                .filter(|p| {
+                                    let m = p["method"].as_str().unwrap_or_default().to_lowercase();
+                                    let erp = p["erpCode"].as_str().unwrap_or_default().to_uppercase();
+                                    m == "credit"
+                                        || erp == "CREDITO"
+                                        || erp.contains("CREDITO")
+                                        || m.contains("credito")
+                                        || m.contains("crédito")
+                                        || m.contains("fiar")
+                                        || m.contains("cartera")
+                                })
+                                .filter_map(|p| p["amountCents"].as_i64())
+                                .filter(|&amt| amt > 0)
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    pending.push((id, folio, resolved_cid, credit_delta_cents));
                     json_list.push(parsed);
                 }
             }
@@ -386,17 +415,30 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         })
                         .unwrap_or_default();
 
-                    for (id, folio) in &pending_sales {
+                    for (id, folio, sale_cid, credit_delta_cents) in &pending_sales {
                         if let Some((status, err)) = resultados_map.get(folio) {
                             if status == "synced" || status == "skipped" {
                                 let _ = conn.execute(
                                     "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now'), last_error = NULL WHERE id = ?1",
                                     params![id],
                                 );
+                                if let Some(cid) = *sale_cid {
+                                    if *credit_delta_cents > 0 {
+                                        crate::commands::customers::apply_delta_to_cached_remote_balance(
+                                            &conn,
+                                            cid,
+                                            *credit_delta_cents,
+                                        );
+                                    }
+                                }
                                 total_synced += 1;
                             } else {
                                 let _ = conn.execute(
-                                    "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
+                                    "UPDATE sync_queue
+                                     SET attempts = attempts + 1,
+                                         last_error = ?1,
+                                         status = CASE WHEN attempts + 1 >= 10 THEN 'failed' ELSE status END
+                                     WHERE id = ?2",
                                     params![err.clone().unwrap_or_else(|| "Fallo al procesar venta en ERP".to_string()), id],
                                 );
                                 total_failed += 1;
@@ -404,9 +446,13 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         }
                     }
                 } else {
-                    for (id, _) in &pending_sales {
+                    for (id, _, _, _) in &pending_sales {
                         let _ = conn.execute(
-                            "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
+                            "UPDATE sync_queue
+                             SET attempts = attempts + 1,
+                                 last_error = ?1,
+                                 status = CASE WHEN attempts + 1 >= 10 THEN 'failed' ELSE status END
+                             WHERE id = ?2",
                             params![res_text, id],
                         );
                     }
@@ -416,7 +462,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
             Err(e) => {
                 let conn = db.conn()?;
                 let err_str = e.to_string();
-                for (id, _) in &pending_sales {
+                for (id, _, _, _) in &pending_sales {
                     let _ = conn.execute(
                         "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
                         params![err_str, id],
@@ -435,7 +481,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
     let (pending_payments, abonos_json) = {
         let conn = db.conn()?;
         let _ = conn.execute(
-            "UPDATE sync_queue SET status = 'pending', attempts = 0 WHERE entity_type = 'customer_payment' AND status = 'failed'",
+            "UPDATE sync_queue SET status = 'pending' WHERE entity_type = 'customer_payment' AND status = 'failed' AND attempts < 10",
             [],
         );
         let mut stmt = conn.prepare(
@@ -517,7 +563,9 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                 if parsed["method"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true) && !pm_name.is_empty() {
                     parsed["method"] = serde_json::json!(pm_name);
                 }
-                pending.push((id, folio));
+                let pay_cid = parsed["customerId"].as_i64().filter(|&c| c > 0);
+                let pay_amount_cents = parsed["amountCents"].as_i64().unwrap_or(0).max(0);
+                pending.push((id, folio, pay_cid, pay_amount_cents));
                 json_list.push(parsed);
             }
         }
@@ -562,17 +610,30 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         })
                         .unwrap_or_default();
 
-                    for (id, folio) in &pending_payments {
+                    for (id, folio, pay_cid, pay_amount_cents) in &pending_payments {
                         if let Some((status, err)) = resultados_map.get(folio) {
                             if status == "synced" || status == "skipped" {
                                 let _ = conn.execute(
                                     "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now'), last_error = NULL WHERE id = ?1",
                                     params![id],
                                 );
+                                if let Some(cid) = *pay_cid {
+                                    if *pay_amount_cents > 0 {
+                                        crate::commands::customers::apply_delta_to_cached_remote_balance(
+                                            &conn,
+                                            cid,
+                                            -*pay_amount_cents,
+                                        );
+                                    }
+                                }
                                 total_synced += 1;
                             } else {
                                 let _ = conn.execute(
-                                    "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
+                                    "UPDATE sync_queue
+                                     SET attempts = attempts + 1,
+                                         last_error = ?1,
+                                         status = CASE WHEN attempts + 1 >= 10 THEN 'failed' ELSE status END
+                                     WHERE id = ?2",
                                     params![err.clone().unwrap_or_else(|| "Fallo al procesar abono en ERP".to_string()), id],
                                 );
                                 total_failed += 1;
@@ -580,9 +641,13 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         }
                     }
                 } else {
-                    for (id, _) in &pending_payments {
+                    for (id, _, _, _) in &pending_payments {
                         let _ = conn.execute(
-                            "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
+                            "UPDATE sync_queue
+                             SET attempts = attempts + 1,
+                                 last_error = ?1,
+                                 status = CASE WHEN attempts + 1 >= 10 THEN 'failed' ELSE status END
+                             WHERE id = ?2",
                             params![res_text, id],
                         );
                     }
@@ -592,7 +657,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
             Err(e) => {
                 let conn = db.conn()?;
                 let err_str = e.to_string();
-                for (id, _) in &pending_payments {
+                for (id, _, _, _) in &pending_payments {
                     let _ = conn.execute(
                         "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
                         params![err_str, id],
@@ -632,7 +697,17 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         }
                     }
                 }
-                pending.push((id, folio));
+                let ret_cid = parsed["customerId"].as_i64().filter(|&c| c > 0);
+                let ret_credit_delta = if parsed["refundMethod"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case("credit_balance")
+                {
+                    parsed["totalCents"].as_i64().unwrap_or(0).max(0)
+                } else {
+                    0
+                };
+                pending.push((id, folio, ret_cid, ret_credit_delta));
                 json_list.push(parsed);
             }
         }
@@ -677,7 +752,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         })
                         .unwrap_or_default();
 
-                    for (id, folio) in &pending_returns {
+                    for (id, folio, ret_cid, ret_credit_delta) in &pending_returns {
                         let (status, err) = resultados_map.get(folio)
                             .cloned()
                             .unwrap_or_else(|| ("failed".to_string(), Some("Sin respuesta del ERP para esta devolución".to_string())));
@@ -687,6 +762,15 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                                 "UPDATE sync_queue SET status = 'synced', synced_at = datetime('now'), last_error = NULL WHERE id = ?1",
                                 params![id],
                             );
+                            if let Some(cid) = *ret_cid {
+                                if *ret_credit_delta > 0 {
+                                    crate::commands::customers::apply_delta_to_cached_remote_balance(
+                                        &conn,
+                                        cid,
+                                        -*ret_credit_delta,
+                                    );
+                                }
+                            }
                             total_synced += 1;
                         } else {
                             let err_msg = err.unwrap_or_else(|| "Fallo al procesar devolución en ERP".to_string());
@@ -703,7 +787,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         }
                     }
                 } else {
-                    for (id, _) in &pending_returns {
+                    for (id, _, _, _) in &pending_returns {
                         let _ = conn.execute(
                             "UPDATE sync_queue
                              SET attempts = attempts + 1,
@@ -719,7 +803,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
             Err(e) => {
                 let conn = db.conn()?;
                 let err_str = e.to_string();
-                for (id, _) in &pending_returns {
+                for (id, _, _, _) in &pending_returns {
                     let _ = conn.execute(
                         "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
                         params![err_str, id],
