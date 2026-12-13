@@ -5,6 +5,21 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.10] - 2026-12-13
+### Agregado
+- **Comprobantes Térmicos ESC/POS para Devoluciones y Ventas Remotas (`printers.rs`, `ReceiptModal.tsx`, `SaleReturnModal.tsx`)**: nuevos comandos `print_sale_return_ticket` y `print_sale_receipt_snapshot` que permiten imprimir comprobantes térmicos de devoluciones, estados de cuenta y reimpresiones fieles de ventas consultadas en la nube desde otras cajas.
+- **Control de Permisos de Crédito en Clientes (`CustomerModal.tsx`, `permissions.ts`)**: la edición de cupo y días de crédito en clientes ahora respeta los permisos granulares (`clientes:credito` / `clientes:editar` / Administrador).
+
+### Cambiado
+- **Reimpresión Segura sin Apertura de Cajón (`ReceiptModal.tsx`, `printers.rs`)**: al reimprimir tickets de venta o compras fiadas se desactiva la apertura automática del cajón monedero, se marca claramente como copia/reimpresión, se oculta el encabezado legacy de ejemplo cuando existen datos reales del negocio y solo se incrementa el contador de reimpresión si el envío a la impresora fue exitoso.
+- **Actualización de Saldo y Cupo en Cobro (`CobroModal.tsx`)**: al abrir el modal de cobro con un cliente seleccionado se refresca su saldo y cupo desde SQLite y el ERP para evitar cobros a crédito sobre datos cacheados.
+
+### Corregido
+- **Devoluciones sobre Ventas a Crédito y Protección Anti-Doble Devolución (`sales.rs`, `SaleReturnModal.tsx`, `outbox.rs`)**: las devoluciones sobre ventas fiadas cruzan automáticamente el saldo de cartera del cliente, calculan con exactitud cantidades disponibles, impuestos y descuentos proporcionales y sincronizan la cola Outbox con integridad.
+- **Consistencia de Cartera y Abonos Multi-Caja (`customers.rs`, `sync/customers.rs`)**: validación estricta de turno abierto para registrar abonos, reconciliación segura frente a excedentes históricos y bloqueo contra cobros duplicados por caché desactualizado.
+
+---
+
 ## [0.4.9] - 2026-12-10
 ### Cambiado
 - **Rediseño de Tarjetas de Productos en Búsqueda F10 (`SearchProductModal.tsx`)**: imágenes protagonistas mucho más grandes y de borde a borde (`h-44 sm:h-48`) para identificar artículos al instante en mostrador, badge flotante de categoría/tipo, indicador `Enter Agregar` en la tarjeta activa, metadatos compactos (`SKU` + etiquetas) y pie de tarjeta limpio con **PVP + impuesto** a la izquierda y **cantidad existente** con semáforo de stock (`• X UND`, `⚠ X UND`, `AGOTADO`) a la derecha, 100% adaptable a modo día y noche.
