@@ -57,7 +57,7 @@ pub async fn verify_and_reserve_stock(
                         ok: false,
                         motivo: Some("PRODUCTO_AGOTADO".into()),
                         product_id: Some(it.product_id),
-                        product_name: Some("Combo sin insumos configurados".into()),
+                        product_name: Some("Producto compuesto sin insumos configurados".into()),
                         stock_disponible: Some(0.0),
                         offline_warning: None,
                     });

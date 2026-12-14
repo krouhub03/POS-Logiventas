@@ -645,7 +645,7 @@ pub fn create_product(db: State<'_, Db>, input: NewProduct) -> AppResult<Product
 
     if is_bundle && input.price_cents < cost_cents {
         return Err(AppError::Validation(format!(
-            "El precio de venta del combo (${:.2}) nunca puede ser menor al costo total de sus productos (${:.2})",
+            "El precio de venta del producto compuesto (${:.2}) nunca puede ser menor al costo total de sus productos (${:.2})",
             input.price_cents as f64 / 100.0,
             cost_cents as f64 / 100.0
         )));
@@ -772,7 +772,7 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
 
     if is_bundle && input.price_cents < cost_cents {
         return Err(AppError::Validation(format!(
-            "El precio de venta del combo (${:.2}) nunca puede ser menor al costo total de sus productos (${:.2})",
+            "El precio de venta del producto compuesto (${:.2}) nunca puede ser menor al costo total de sus productos (${:.2})",
             input.price_cents as f64 / 100.0,
             cost_cents as f64 / 100.0
         )));
@@ -819,7 +819,7 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
             .unwrap_or(0);
         if used_as_child > 0 {
             return Err(AppError::Validation(
-                "Este producto ya forma parte de otro combo como insumo. No puede convertirse en combo.".into(),
+                "Este producto ya forma parte de otro producto compuesto como insumo. No puede convertirse en producto compuesto.".into(),
             ));
         }
     }
@@ -995,7 +995,7 @@ pub fn adjust_stock_in_conn(
 
     if is_bundle_int != 0 {
         return Err(AppError::Validation(
-            "No se puede ajustar manualmente el stock de un combo o kit. Ajuste las existencias de sus productos componentes.".into(),
+            "No se puede ajustar manualmente el stock de un producto compuesto. Ajuste las existencias de sus productos componentes.".into(),
         ));
     }
 
@@ -1596,7 +1596,7 @@ pub fn save_product_components(
 
     if is_bundle == 1 && components.is_empty() {
         return Err(AppError::Validation(
-            "Un combo o kit debe tener al menos un producto componente".into(),
+            "Un producto compuesto debe tener al menos un producto componente".into(),
         ));
     }
 
@@ -1613,7 +1613,7 @@ pub fn save_product_components(
         }
         if unique_components.iter().any(|(cid, _, _)| *cid == comp.child_product_id) {
             return Err(AppError::Validation(
-                "No se puede agregar el mismo producto más de una vez al combo; edite su cantidad directamente.".into(),
+                "No se puede agregar el mismo producto más de una vez al producto compuesto; edite su cantidad directamente.".into(),
             ));
         }
 
@@ -1627,14 +1627,14 @@ pub fn save_product_components(
 
         if child_is_bundle != 0 {
             return Err(AppError::Validation(format!(
-                "El producto '{}' ya es un combo. Agregue únicamente productos simples como componentes.",
+                "El producto '{}' ya es un producto compuesto. Agregue únicamente productos simples como componentes.",
                 child_name
             )));
         }
 
         if child_is_service == 0 && (child_stock <= 0.0 || child_stock + 1e-9 < comp.quantity) {
             return Err(AppError::Validation(format!(
-                "No se puede registrar el producto '{}' en el combo porque no tiene inventario suficiente (Disponible: {}, Requerido: {})",
+                "No se puede registrar el producto '{}' en el producto compuesto porque no tiene inventario suficiente (Disponible: {}, Requerido: {})",
                 child_name, child_stock, comp.quantity
             )));
         }
@@ -1646,7 +1646,7 @@ pub fn save_product_components(
 
     if !unique_components.is_empty() && parent_price_cents < total_bundle_cost_cents {
         return Err(AppError::Validation(format!(
-            "El precio de venta del combo '{}' (${:.2}) nunca puede ser menor al costo total de sus productos (${:.2})",
+            "El precio de venta del producto compuesto '{}' (${:.2}) nunca puede ser menor al costo total de sus productos (${:.2})",
             parent_name,
             parent_price_cents as f64 / 100.0,
             total_bundle_cost_cents as f64 / 100.0

@@ -765,7 +765,7 @@ export function SalesStationPage({
         return {
           ok: false,
           severity: "error",
-          errorMsg: `❌ COMBO INVÁLIDO: "${product.name}" no tiene insumos configurados.`,
+          errorMsg: `❌ PRODUCTO COMPUESTO INVÁLIDO: "${product.name}" no tiene insumos configurados.`,
         };
       }
 
@@ -773,7 +773,7 @@ export function SalesStationPage({
         return {
           ok: false,
           severity: "error",
-          errorMsg: `❌ SIN EXISTENCIAS DE INSUMOS: "${product.name}" no tiene combos armables disponibles (Stock: 0).`,
+          errorMsg: `❌ SIN EXISTENCIAS DE INSUMOS: "${product.name}" no tiene unidades armables disponibles (Stock: 0).`,
         };
       }
 
@@ -789,7 +789,7 @@ export function SalesStationPage({
             return {
               ok: false,
               severity: "warning",
-              errorMsg: `⚠️ INSUMO YA AGREGADO POR UNIDAD: El combo "${product.name}" requiere ${needed} ${comp.childUnit} de "${comp.childName}", pero solo hay ${childStock} en almacén y ya tienes ${prev.directQty} agregados individualmente en el ticket.`,
+              errorMsg: `⚠️ INSUMO YA AGREGADO POR UNIDAD: El producto compuesto "${product.name}" requiere ${needed} ${comp.childUnit} de "${comp.childName}", pero solo hay ${childStock} en almacén y ya tienes ${prev.directQty} agregados individualmente en el ticket.`,
             };
           }
           return {
@@ -820,7 +820,7 @@ export function SalesStationPage({
         return {
           ok: false,
           severity: "warning",
-          errorMsg: `⚠️ UNIDADES YA INCLUIDAS EN COMBO/KIT: "${product.name}" tiene ${product.stock} ${product.unit || "UND"} en inventario, pero ${prev.bundleQty} ya están comprometidas dentro de un Combo en este ticket.`,
+          errorMsg: `⚠️ UNIDADES YA INCLUIDAS EN PRODUCTO COMPUESTO: "${product.name}" tiene ${product.stock} ${product.unit || "UND"} en inventario, pero ${prev.bundleQty} ya están comprometidas dentro de un Producto Compuesto en este ticket.`,
         };
       }
       return {

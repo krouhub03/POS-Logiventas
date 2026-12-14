@@ -711,7 +711,7 @@ export function ProductImportExportModal({
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   Incluye todas las columnas de Eleventa más: <code>Código de Barras</code>,{" "}
                   <code>Unidad</code>, <code>IVA (%)</code>, <code>Impoconsumo</code>,{" "}
-                  <code>Tipo (Físico/Servicio/Combo)</code> y{" "}
+                  <code>Tipo (Físico/Servicio/Producto Compuesto)</code> y{" "}
                   <code>Estado de Sincronización ERP</code>.
                 </p>
               </button>

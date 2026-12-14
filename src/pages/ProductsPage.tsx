@@ -1,5 +1,5 @@
 import { useEffect, useState, useMemo, useCallback, useRef } from "react";
-import { api } from "../services/api";
+import { api, notifyTaxonomyChanged, onTaxonomyChanged } from "../services/api";
 import { formatCents, toCents } from "../lib/money";
 import {
   calcAutoWholesaleCents,
@@ -197,6 +197,9 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
   const [formSku, setFormSku] = useState("");
   const [formBarcode, setFormBarcode] = useState("");
   const [formName, setFormName] = useState("");
+  const [formCategoryId, setFormCategoryId] = useState<number | null>(null);
+  const [formCategorySearch, setFormCategorySearch] = useState("");
+  const [quickCategoryBusy, setQuickCategoryBusy] = useState(false);
   const [formPriceStr, setFormPriceStr] = useState("");
   const [formWholesalePriceStr, setFormWholesalePriceStr] = useState("");
   const [formCostStr, setFormCostStr] = useState("");
@@ -476,10 +479,101 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     }
   }, []);
 
+  // Recargar dinámicamente categorías y etiquetas sin recargar toda la tabla
+  const refreshTaxonomyOnly = useCallback(async () => {
+    try {
+      const [cats, catsDetailed, tags] = await Promise.all([
+        api.categories.list().catch(() => [] as string[]),
+        api.categories.listDetailed().catch(() => [] as CategoryDetailed[]),
+        api.tags.list().catch(() => [] as ProductTag[]),
+      ]);
+      setCategoriesList(cats);
+      setCategoriesDetailed(catsDetailed);
+      setDbTags(tags);
+    } catch (e: unknown) {
+      console.warn("Aviso: No se pudo refrescar taxonomía:", e);
+    }
+  }, []);
+
   useEffect(() => {
     loadTags();
     api.orders.listSuppliers().then(setAvailableSuppliers).catch(() => {});
   }, [loadTags]);
+
+  // Escuchar cambios dinámicos locales o sincronizados desde ERP (categorías, etiquetas, catálogo)
+  useEffect(() => {
+    let disposed = false;
+    const offLocal = onTaxonomyChanged(() => {
+      if (!disposed) refreshTaxonomyOnly();
+    });
+    let offSync: (() => void) | null = null;
+    api.sync
+      .onCatalogUpdated(() => {
+        if (!disposed) refreshTaxonomyOnly();
+      })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          offSync = unlisten;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      offLocal();
+      if (offSync) offSync();
+    };
+  }, [refreshTaxonomyOnly]);
+
+  // Reactivar o crear una categoría al instante desde el buscador de chips del modal de producto
+  const handleQuickActivateCategory = async (cat: CategoryDetailed) => {
+    try {
+      setQuickCategoryBusy(true);
+      await api.categories.update(
+        cat.id,
+        cat.name,
+        true,
+        cat.parentId ?? null,
+        cat.suggestedTags ?? null
+      );
+      await refreshTaxonomyOnly();
+      notifyTaxonomyChanged();
+      setFormCategoryId(cat.id);
+      setFormCategorySearch("");
+      showNotification(`✓ Categoría "${cat.name}" reactivada y seleccionada.`);
+    } catch (err: unknown) {
+      modalAlert({
+        title: "No se pudo reactivar la categoría",
+        message: String(err),
+        variant: "error",
+      });
+    } finally {
+      setQuickCategoryBusy(false);
+    }
+  };
+
+  const handleQuickCreateCategory = async (rawName: string) => {
+    const cleanName = rawName.trim();
+    if (!cleanName) return;
+    try {
+      setQuickCategoryBusy(true);
+      const created = await api.categories.create(cleanName, null, null);
+      await refreshTaxonomyOnly();
+      notifyTaxonomyChanged();
+      setFormCategoryId(created.id);
+      setFormCategorySearch("");
+      showNotification(`✓ Categoría "${created.name}" creada y seleccionada.`);
+    } catch (err: unknown) {
+      modalAlert({
+        title: "No se pudo crear la categoría",
+        message: String(err),
+        variant: "error",
+      });
+    } finally {
+      setQuickCategoryBusy(false);
+    }
+  };
 
   // Mapa de colores por nombre de etiqueta para renderizado instantáneo
   const tagColorMap = useMemo(() => {
@@ -515,6 +609,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       setTagColorInput("#ef4444");
       setEditingTag(null);
       await loadTags();
+      notifyTaxonomyChanged();
     } catch (err: unknown) {
       modalAlert({
         title: "Error al Guardar Etiqueta",
@@ -558,6 +653,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         handleCancelEditTag();
       }
       await loadTags();
+      notifyTaxonomyChanged();
     } catch (err: unknown) {
       modalAlert({
         title: "Error al Eliminar",
@@ -1006,6 +1102,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormSku(randomSku);
     setFormBarcode("");
     setFormName("");
+    setFormCategoryId(null);
+    setFormCategorySearch("");
     setFormPriceStr("");
     setFormWholesalePriceStr("");
     setFormCostStr("");
@@ -1038,6 +1136,15 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormSku(p.sku);
     setFormBarcode(p.barcode || "");
     setFormName(p.name);
+    const resolvedCatId =
+      p.categoryId ??
+      (p.categoryName
+        ? categoriesDetailed.find(
+            (c) => c.name.toLowerCase() === p.categoryName?.toLowerCase()
+          )?.id ?? null
+        : null);
+    setFormCategoryId(resolvedCatId);
+    setFormCategorySearch("");
     setFormPriceStr((p.priceCents / 100).toFixed(2));
     setFormWholesalePriceStr(((p.wholesalePriceCents ?? 0) / 100).toFixed(2));
     setFormCostStr((p.costCents / 100).toFixed(2));
@@ -1152,8 +1259,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     if (formIsBundle) {
       if (formComponents.length === 0) {
         modalAlert({
-          title: "Combo sin Productos",
-          message: "Un Combo o Kit debe incluir al menos un producto componente en su receta.",
+          title: "Producto Compuesto sin Insumos",
+          message: "Un Producto Compuesto debe incluir al menos un producto componente en su receta.",
           variant: "warning",
         });
         return;
@@ -1163,7 +1270,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       if (compSinStock) {
         modalAlert({
           title: "Insumo Sin Inventario",
-          message: `No se permite registrar en el combo el producto "${compSinStock.childName}" porque no cuenta con inventario suficiente (Disponible: ${compSinStock.childStock} ${compSinStock.childUnit}, Requerido: ${compSinStock.quantity} ${compSinStock.childUnit}).`,
+          message: `No se permite registrar en el producto compuesto el artículo "${compSinStock.childName}" porque no cuenta con inventario suficiente (Disponible: ${compSinStock.childStock} ${compSinStock.childUnit}, Requerido: ${compSinStock.quantity} ${compSinStock.childUnit}).`,
           variant: "error",
         });
         return;
@@ -1171,8 +1278,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
 
       if (priceCents < bundleTotalCostCents) {
         modalAlert({
-          title: "Precio de Combo Inválido",
-          message: `El precio de venta del combo (${formatCents(priceCents)}) nunca puede ser menor al costo total de todos sus productos (${formatCents(bundleTotalCostCents)}).`,
+          title: "Precio de Producto Compuesto Inválido",
+          message: `El precio de venta del producto compuesto (${formatCents(priceCents)}) nunca puede ser menor al costo total de todos sus productos (${formatCents(bundleTotalCostCents)}).`,
           variant: "error",
         });
         return;
@@ -1189,6 +1296,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           sku: formSku.trim(),
           barcode: formBarcode.trim() || null,
           name: formName.trim(),
+          categoryId: formCategoryId,
           priceCents,
           wholesalePriceCents,
           costCents,
@@ -1222,7 +1330,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         }
 
         showNotification(
-          `✓ ${formIsBundle ? "Combo" : formIsService ? "Servicio" : "Producto"} "${formName}" actualizado correctamente.`
+          `✓ ${formIsBundle ? "Producto Compuesto" : formIsService ? "Servicio" : "Producto"} "${formName}" actualizado correctamente.`
         );
       } else {
         // Crear
@@ -1230,6 +1338,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           sku: formSku.trim(),
           barcode: formBarcode.trim() || null,
           name: formName.trim(),
+          categoryId: formCategoryId,
           priceCents,
           wholesalePriceCents,
           costCents,
@@ -1260,7 +1369,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         }
 
         showNotification(
-          `✓ ${formIsBundle ? "Combo" : formIsService ? "Servicio" : "Producto"} "${formName}" creado con éxito.`
+          `✓ ${formIsBundle ? "Producto Compuesto" : formIsService ? "Servicio" : "Producto"} "${formName}" creado con éxito.`
         );
       }
 
@@ -1290,8 +1399,12 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         })
         .catch((syncErr: unknown) => {
           console.warn("Sincronización diferida de producto:", syncErr);
+          loadProducts("");
+          const detail = String(syncErr || "").trim();
           showNotification(
-            `⚠️ "${formName}" guardado localmente. Se sincronizará con el ERP al restablecer conexión.`
+            detail
+              ? `⚠️ Guardado localmente (${detail})`
+              : `⚠️ "${formName}" guardado localmente. Se sincronizará con el ERP al restablecer conexión.`
           );
         });
     } catch (err: unknown) {
@@ -1889,7 +2002,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
                 }`}
               >
-                🍱 Combos ({products.filter((p) => p.isBundle).length})
+                🍱 Productos Compuestos ({products.filter((p) => p.isBundle).length})
               </button>
             </div>
 
@@ -2369,7 +2482,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         <td className="py-3 px-4">
                           {p.isBundle ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/40">
-                              🍱 Combo
+                              🍱 Producto Compuesto
                             </span>
                           ) : p.isService ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-cyan-50 dark:bg-cyan-950/60 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800/40">
@@ -3418,7 +3531,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                 <div>
                   <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
                     <span>{editingProduct ? "Modificar" : "Nuevo"}</span>
-                    <span>{formIsBundle ? "Combo / Kit" : formIsService ? "Servicio" : "Producto"}</span>
+                    <span>{formIsBundle ? "Producto Compuesto" : formIsService ? "Servicio" : "Producto"}</span>
                   </h2>
                   <p className="text-[11px] text-slate-400 font-medium">
                     {formIsBundle
@@ -3500,7 +3613,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           : "border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-800"
                       }`}
                     >
-                      <span className="flex items-center gap-1.5">🍱 Combo / Kit</span>
+                      <span className="flex items-center gap-1.5">🍱 Producto Compuesto</span>
                       <span className="text-[9px] text-purple-500 font-normal">Receta Hijos</span>
                     </button>
                   </div>
@@ -3552,7 +3665,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     {/* NOMBRE / DESCRIPCIÓN */}
                     <div>
                       <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                        Nombre del {formIsService ? "Servicio" : formIsBundle ? "Combo" : "Producto"} *
+                        Nombre del {formIsService ? "Servicio" : formIsBundle ? "Producto Compuesto" : "Producto"} *
                       </label>
                       <input
                         type="text"
@@ -3561,7 +3674,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           formIsService
                             ? "Ej. Mantenimiento Preventivo, Asesoría, Domicilio"
                             : formIsBundle
-                            ? "Ej. Combo Familiar 2x1, Paquete Escolar Básico"
+                            ? "Ej. Pack Familiar 2x1, Paquete Escolar Básico"
                             : "Ej. Coca Cola 600ml, Azúcar 1kg, Cuaderno 100 Hojas"
                         }
                         value={formName}
@@ -3684,6 +3797,238 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       </div>
                     </div>
 
+                    {/* CATEGORÍA DEL PRODUCTO (CHIPS INTERACTIVOS ESTILO ETIQUETAS) */}
+                    {(() => {
+                      const norm = (s: string) =>
+                        s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+                      const activeCats = categoriesDetailed.filter((c) => c.active);
+                      const rootCats = activeCats.filter((c) => !c.parentId);
+                      const selectedCat = formCategoryId
+                        ? categoriesDetailed.find((c) => c.id === formCategoryId) ?? null
+                        : null;
+                      const selectedRootId = selectedCat
+                        ? selectedCat.parentId ?? selectedCat.id
+                        : null;
+                      const selectedRootCat = selectedRootId
+                        ? categoriesDetailed.find((c) => c.id === selectedRootId) ?? null
+                        : null;
+
+                      const baseRoots =
+                        selectedRootCat && !rootCats.some((c) => c.id === selectedRootCat.id)
+                          ? [selectedRootCat, ...rootCats]
+                          : rootCats;
+
+                      const qTrimmed = formCategorySearch.trim();
+                      const qNorm = norm(qTrimmed);
+                      const visibleRoots = qNorm
+                        ? baseRoots.filter((cat) => {
+                            if (norm(cat.name).includes(qNorm)) return true;
+                            return activeCats.some(
+                              (sub) => sub.parentId === cat.id && norm(sub.name).includes(qNorm)
+                            );
+                          })
+                        : baseRoots;
+
+                      const matchingInactiveCats = qNorm
+                        ? categoriesDetailed.filter(
+                            (c) => !c.active && norm(c.name).includes(qNorm)
+                          )
+                        : [];
+
+                      const hasExactMatch = qNorm
+                        ? categoriesDetailed.some((c) => norm(c.name) === qNorm)
+                        : true;
+
+                      const rawSubCats = selectedRootId
+                        ? activeCats.filter((c) => c.parentId === selectedRootId)
+                        : [];
+                      const subCats =
+                        selectedCat &&
+                        selectedCat.parentId === selectedRootId &&
+                        !rawSubCats.some((s) => s.id === selectedCat.id)
+                          ? [selectedCat, ...rawSubCats]
+                          : rawSubCats;
+
+                      return (
+                        <div className="p-3.5 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+                              <span>📁 Categoría del Producto</span>
+                              <span className="text-[10px] text-slate-400 font-normal">
+                                Pulsa para activar o desactivar
+                              </span>
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => setIsTaxonomyModalOpen(true)}
+                              className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-1 shrink-0"
+                            >
+                              <span>⚙️ Gestionar Categorías</span>
+                            </button>
+                          </div>
+
+                          {/* Buscador rápido de categorías */}
+                          <div className="relative">
+                            <input
+                              type="text"
+                              value={formCategorySearch}
+                              onChange={(e) => setFormCategorySearch(e.target.value)}
+                              placeholder="🔍 Buscar categoría..."
+                              className="w-full px-3 py-1.5 pr-7 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                            />
+                            {formCategorySearch && (
+                              <button
+                                type="button"
+                                onClick={() => setFormCategorySearch("")}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-xs font-bold cursor-pointer"
+                                title="Limpiar búsqueda"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Chips seleccionables de categorías principales */}
+                          {visibleRoots.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto pt-0.5">
+                              {visibleRoots.map((cat) => {
+                                const isSelectedRoot = selectedRootId === cat.id;
+                                return (
+                                  <button
+                                    key={cat.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setFormCategoryId(isSelectedRoot ? null : cat.id)
+                                    }
+                                    className={`px-2.5 py-1 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border ${
+                                      isSelectedRoot
+                                        ? "bg-amber-500 text-white border-amber-500 shadow-xs font-black"
+                                        : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-amber-300/80 dark:border-amber-800/70 hover:border-amber-500"
+                                    }`}
+                                  >
+                                    {isSelectedRoot ? (
+                                      <span>✓ 📁</span>
+                                    ) : (
+                                      <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                                    )}
+                                    <span>{cat.name}</span>
+                                    {!cat.active && (
+                                      <span className="text-[9px] opacity-80">(Inactiva)</span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-slate-400 italic py-1">
+                              {baseRoots.length === 0
+                                ? "No hay categorías activas registradas. Créalas o actívalas aquí mismo."
+                                : `No hay categorías activas para "${formCategorySearch}".`}
+                            </p>
+                          )}
+
+                          {/* Acciones rápidas dinámicas: reactivar categoría inactiva o crear nueva al vuelo */}
+                          {(matchingInactiveCats.length > 0 || (qTrimmed.length >= 2 && !hasExactMatch)) && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {matchingInactiveCats.slice(0, 4).map((inactiveCat) => (
+                                <button
+                                  key={inactiveCat.id}
+                                  type="button"
+                                  disabled={quickCategoryBusy}
+                                  onClick={() => handleQuickActivateCategory(inactiveCat)}
+                                  className="px-2.5 py-1 rounded-xl text-xs font-bold bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1"
+                                  title="Esta categoría existe pero está inactiva; pulsa para reactivarla y asignarla"
+                                >
+                                  <span>↻ Activar y seleccionar &quot;{inactiveCat.name}&quot;</span>
+                                </button>
+                              ))}
+                              {qTrimmed.length >= 2 && !hasExactMatch && (
+                                <button
+                                  type="button"
+                                  disabled={quickCategoryBusy}
+                                  onClick={() => handleQuickCreateCategory(qTrimmed)}
+                                  className="px-2.5 py-1 rounded-xl text-xs font-bold bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1"
+                                >
+                                  <span>+ Crear y seleccionar &quot;{qTrimmed}&quot;</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Subcategorías de la categoría seleccionada (opcional, 1 clic) */}
+                          {selectedRootCat && subCats.length > 0 && (
+                            <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/50 space-y-1.5">
+                              <div className="text-[11px] font-bold text-amber-800 dark:text-amber-300">
+                                ↳ Subcategoría de {selectedRootCat.name} (opcional):
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {subCats.map((sub) => {
+                                  const isSelectedSub = formCategoryId === sub.id;
+                                  return (
+                                    <button
+                                      key={sub.id}
+                                      type="button"
+                                      onClick={() =>
+                                        setFormCategoryId(
+                                          isSelectedSub ? selectedRootCat.id : sub.id
+                                        )
+                                      }
+                                      className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-all cursor-pointer flex items-center gap-1.5 ${
+                                        isSelectedSub
+                                          ? "bg-amber-600 text-white border-amber-600 shadow-xs font-black"
+                                          : "bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700 hover:border-amber-500"
+                                      }`}
+                                    >
+                                      {isSelectedSub ? (
+                                        <span>✓</span>
+                                      ) : (
+                                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                                      )}
+                                      <span>{sub.name}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Categoría asignada actualmente */}
+                          <div className="pt-1 border-t border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                              Categoría asignada actualmente:
+                            </span>
+                            {selectedCat ? (
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-xs font-bold text-slate-800 dark:text-slate-200 shadow-2xs">
+                                <span>📁</span>
+                                <span>
+                                  {selectedCat.parentId && selectedRootCat
+                                    ? `${selectedRootCat.name} › ${selectedCat.name}`
+                                    : selectedCat.name}
+                                </span>
+                                {!selectedCat.active && (
+                                  <span className="text-[10px] text-amber-600 dark:text-amber-400">
+                                    (Inactiva)
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setFormCategoryId(null)}
+                                  className="ml-0.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 font-bold cursor-pointer"
+                                  title="Quitar categoría"
+                                >
+                                  ✕
+                                </button>
+                              </span>
+                            ) : (
+                              <span className="text-[11px] font-semibold text-slate-400 italic">
+                                Sin categoría (General)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                   </div>
 
                   {/* COLUMNA DERECHA: EXISTENCIAS / RECETA DE COMBO / ETIQUETAS (lg:col-span-6) */}
@@ -3783,7 +4128,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             <span className="text-base">🍱</span>
                             <div>
                               <span className="text-xs font-bold text-purple-900 dark:text-purple-200 block">
-                                Receta / Insumos del Combo
+                                Receta / Insumos del Producto Compuesto
                               </span>
                               <span className="text-[10px] text-purple-700/70 dark:text-purple-300/70">
                                 Costo Mínimo: <strong>{formatCents(bundleTotalCostCents)}</strong> • Suma P. Unidad: <strong>{formatCents(bundleRetailSumCents)}</strong>
@@ -3795,7 +4140,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                               Stock Armable
                             </span>
                             <span className="text-sm font-mono font-black text-purple-800 dark:text-purple-300">
-                              {calculatedBundleStock} combos
+                              {calculatedBundleStock} armables
                             </span>
                           </div>
                         </div>
@@ -3854,7 +4199,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                               if (child.stock <= 0 || selectedChildQty > child.stock) {
                                 modalAlert({
                                   title: "Stock de Insumo Insuficiente",
-                                  message: `El producto "${child.name}" solo tiene ${child.stock} ${child.unit} en inventario. No puedes requerir ${selectedChildQty} ${child.unit} por combo.`,
+                                  message: `El producto "${child.name}" solo tiene ${child.stock} ${child.unit} en inventario. No puedes requerir ${selectedChildQty} ${child.unit} por producto compuesto.`,
                                   variant: "warning",
                                 });
                                 return;
@@ -3893,7 +4238,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         <div className="space-y-1.5 max-h-40 overflow-y-auto pt-1">
                           {formComponents.length === 0 ? (
                             <p className="text-[11px] text-purple-700/60 dark:text-purple-400/60 italic text-center py-2">
-                              Aún no has agregado insumos a este combo. Agrega al menos 1 producto con inventario.
+                              Aún no has agregado insumos a este producto compuesto. Agrega al menos 1 producto con inventario.
                             </p>
                           ) : (
                             formComponents.map((comp, idx) => {
@@ -3938,7 +4283,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                                         setFormComponents(updated);
                                       }}
                                       className="w-16 px-1.5 py-0.5 rounded bg-purple-50 dark:bg-purple-950 border border-purple-300 dark:border-purple-800 font-mono font-bold text-purple-800 dark:text-purple-200 text-center text-xs"
-                                      title="Cantidad por combo"
+                                      title="Cantidad por producto compuesto"
                                     />
                                     <span className="text-[10px] font-mono text-purple-700 dark:text-purple-300">
                                       {comp.childUnit}
@@ -4016,8 +4361,9 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
 
                       {/* Etiquetas sugeridas por la categoría/subcategoría del producto (1 clic) */}
                       {(() => {
-                        const catObj = editingProduct?.categoryId
-                          ? categoriesDetailed.find((c) => c.id === editingProduct.categoryId)
+                        const effectiveCatId = formCategoryId ?? editingProduct?.categoryId ?? null;
+                        const catObj = effectiveCatId
+                          ? categoriesDetailed.find((c) => c.id === effectiveCatId)
                           : editingProduct?.categoryName
                           ? categoriesDetailed.find(
                               (c) =>
@@ -4244,7 +4590,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     <div className="col-span-1 sm:col-span-3">
                       <div className="flex items-center justify-between mb-1">
                         <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                          {formIsBundle ? "Costo Combo" : "Costo ($)"}
+                          {formIsBundle ? "Costo Compuesto" : "Costo ($)"}
                         </label>
                         {!formIsBundle && !formIsService && (
                           <button
@@ -4266,7 +4612,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         onChange={(e) => handleFormCostChange(e.target.value)}
                         title={
                           formIsBundle
-                            ? "El costo de un combo se calcula automáticamente sumando el costo de sus insumos"
+                            ? "El costo de un producto compuesto se calcula automáticamente sumando el costo de sus insumos"
                             : undefined
                         }
                         className={`w-full px-3 py-2 rounded-xl border text-xs font-mono font-bold focus:outline-none ${
@@ -4576,7 +4922,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       : editingProduct
                       ? "Guardar Cambios"
                       : formIsBundle
-                      ? "Crear Combo"
+                      ? "Crear Producto Compuesto"
                       : formIsService
                       ? "Crear Servicio"
                       : "Crear Producto"}
@@ -4894,7 +5240,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     type="text"
                     required
                     maxLength={40}
-                    placeholder="Ej. Oferta, Vegano, Frío, Combo…"
+                    placeholder="Ej. Oferta, Vegano, Frío, Promoción…"
                     value={tagNameInput}
                     onChange={(e) => setTagNameInput(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"

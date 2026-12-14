@@ -502,7 +502,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
                     .collect::<Result<Vec<_>, _>>()?;
                 if comps.is_empty() {
                     return Err(AppError::Validation(format!(
-                        "El combo '{}' no tiene productos componentes configurados.",
+                        "El producto compuesto '{}' no tiene productos componentes configurados.",
                         it.description
                     )));
                 }
@@ -535,7 +535,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
 
             if child_controls_stock == 1 && child_is_service == 0 && child_stock + 1e-9 < demanded {
                 return Err(AppError::Validation(format!(
-                    "Stock físico insuficiente para el producto '{}' (Disponible en almacén: {}, Requerido en el ticket entre combos y unidades sueltas: {}). No se permite vender combos sin existencias ni duplicar productos ya comprometidos.",
+                    "Stock físico insuficiente para el producto '{}' (Disponible en almacén: {}, Requerido en el ticket entre productos compuestos y unidades sueltas: {}). No se permite vender productos compuestos sin existencias ni duplicar productos ya comprometidos.",
                     child_name, child_stock, demanded
                 )));
             }
@@ -581,7 +581,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
                 }
                 if it.unit_price_cents < unit_cost_cents {
                     return Err(AppError::Validation(format!(
-                        "El precio de venta del combo '{}' (${:.2}) nunca puede ser menor al costo total de sus productos (${:.2})",
+                        "El precio de venta del producto compuesto '{}' (${:.2}) nunca puede ser menor al costo total de sus productos (${:.2})",
                         it.description,
                         it.unit_price_cents as f64 / 100.0,
                         unit_cost_cents as f64 / 100.0
@@ -673,7 +673,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
                     if child_is_service == 0 {
                         if child_stock <= 0.0 || child_stock + 1e-9 < total_child_qty {
                             return Err(AppError::Validation(format!(
-                                "Stock local insuficiente para el componente '{}' del combo '{}'. Disponible: {}, Solicitado: {}",
+                                "Stock local insuficiente para el componente '{}' del producto compuesto '{}'. Disponible: {}, Solicitado: {}",
                                 child_name, it.description, child_stock, total_child_qty
                             )));
                         }
@@ -686,7 +686,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
                         tx.execute(
                             "INSERT INTO inventory_movements (product_id, kind, quantity, reference, user_id, warehouse_id, balance_before, balance_after, unit_cost_cents, caja_id, caja_code, caja_name) \
                              VALUES (?1, 'sale', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                            params![child_id, -total_child_qty, format!("{folio} (Combo)"), resolved_user_id, default_wh, child_balance_before, child_balance_after, child_cost, caja_id, caja_code, caja_name],
+                            params![child_id, -total_child_qty, format!("{folio} (Prod. Compuesto)"), resolved_user_id, default_wh, child_balance_before, child_balance_after, child_cost, caja_id, caja_code, caja_name],
                         )?;
                     }
                 }
@@ -1726,7 +1726,7 @@ pub fn create_sale_return_in_conn(
                                     params![
                                         child_id,
                                         restore_qty,
-                                        format!("{} (Devolución Combo {})", return_folio, sale_folio),
+                                        format!("{} (Devolución Prod. Compuesto {})", return_folio, sale_folio),
                                         input.user_id,
                                         default_wh,
                                         child_stock,

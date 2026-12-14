@@ -137,13 +137,13 @@ pub fn start_sync_daemon(app: tauri::AppHandle, db: Db) {
                 continue;
             }
 
-            // 2. Si hay ajustes de stock o productos locales pendientes de subir al ERP (incluyendo stock = 0)
+            // 2. Si hay ajustes de stock, productos o categorías locales pendientes de subir al ERP
             let has_pending_products = db
                 .conn()
                 .ok()
                 .and_then(|c| {
                     c.query_row(
-                        "SELECT COUNT(*) FROM products WHERE active = 1 AND needs_erp_upload = 1",
+                        "SELECT (SELECT COUNT(*) FROM products WHERE active = 1 AND needs_erp_upload = 1) + (SELECT COUNT(*) FROM categories WHERE active = 1 AND erp_id IS NULL)",
                         [],
                         |r| r.get::<_, i64>(0),
                     )
@@ -162,12 +162,14 @@ pub fn start_sync_daemon(app: tauri::AppHandle, db: Db) {
             if should_full_catalog_sync || should_incremental_sync {
                 let force_full = should_full_catalog_sync;
                 match sync_catalog_internal_mode(&db, force_full).await {
-                    Ok(_) => {
+                    Ok(synced_count) => {
                         last_catalog_sync_loop = loop_count;
                         customers_synced_this_tick = true;
                         if force_full {
                             last_full_customers_sync_loop = loop_count;
                         }
+                        use tauri::Emitter;
+                        let _ = app.emit("catalog-updated", synced_count);
                     }
                     Err(e) => {
                         eprintln!("[sync-daemon] Error en sync_catalog (force_full={force_full}): {e}");
@@ -180,11 +182,16 @@ pub fn start_sync_daemon(app: tauri::AppHandle, db: Db) {
                 match pull_inventory_deltas_with_hint(&db).await {
                     Ok((_, true)) => {
                         // Llegó un producto nuevo o cambio de catálogo en el ERP: descargar incrementalmente ya
-                        if let Err(e) = sync_catalog_internal_mode(&db, false).await {
-                            eprintln!("[sync-daemon] Error en sync_catalog incremental disparado por deltas: {e}");
-                        } else {
-                            last_catalog_sync_loop = loop_count;
-                            customers_synced_this_tick = true;
+                        match sync_catalog_internal_mode(&db, false).await {
+                            Ok(synced_count) => {
+                                last_catalog_sync_loop = loop_count;
+                                customers_synced_this_tick = true;
+                                use tauri::Emitter;
+                                let _ = app.emit("catalog-updated", synced_count);
+                            }
+                            Err(e) => {
+                                eprintln!("[sync-daemon] Error en sync_catalog incremental disparado por deltas: {e}");
+                            }
                         }
                     }
                     Err(e) => {

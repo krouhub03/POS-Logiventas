@@ -315,6 +315,8 @@ export const api = {
       ),
     onStatusChange: (callback: (status: SyncStatus) => void): Promise<UnlistenFn> =>
       listen<SyncStatus>("sync-status-changed", (event) => callback(event.payload)),
+    onCatalogUpdated: (callback: (count: number) => void): Promise<UnlistenFn> =>
+      listen<number>("catalog-updated", (event) => callback(event.payload)),
   },
 
   shifts: {
@@ -422,3 +424,20 @@ export const api = {
       }),
   },
 };
+
+const TAXONOMY_UPDATED_EVENT = "pos:taxonomy-updated";
+
+/** Notifica a todas las pantallas abiertas del POS que cambiaron categorías o etiquetas. */
+export function notifyTaxonomyChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(TAXONOMY_UPDATED_EVENT));
+  }
+}
+
+/** Suscribe un componente a cambios dinámicos en categorías y etiquetas (locales o sincronizados). */
+export function onTaxonomyChanged(callback: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = () => callback();
+  window.addEventListener(TAXONOMY_UPDATED_EVENT, handler);
+  return () => window.removeEventListener(TAXONOMY_UPDATED_EVENT, handler);
+}

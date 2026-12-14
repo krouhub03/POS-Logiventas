@@ -35,6 +35,28 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
     // Sincronizar catálogo de bodegas
     let _ = sync_warehouses_internal(db).await;
 
+    // 1.0 Extraer categorías creadas localmente en el POS (erp_id IS NULL) para subirlas al ERP
+    let mut unsynced_categories: Vec<serde_json::Value> = {
+        let conn = db.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.name, p.erp_id, p.name \
+             FROM categories c \
+             LEFT JOIN categories p ON p.id = c.parent_id \
+             WHERE c.active = 1 AND c.erp_id IS NULL \
+             ORDER BY CASE WHEN c.parent_id IS NULL THEN 0 ELSE 1 END ASC, c.id ASC",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(serde_json::json!({
+                "localId": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "parentErpId": r.get::<_, Option<String>>(2)?,
+                "parentName": r.get::<_, Option<String>>(3)?,
+            }))
+        })?
+        .filter_map(|r| r.ok())
+        .collect()
+    };
+
     // 1. Extraer productos creados o modificados localmente en el POS para subir al ERP
     struct UnsyncedProductRow {
         id: i64,
@@ -119,6 +141,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 "name": row.name,
                 "category": row.category_name,
                 "categoryErpId": row.category_erp_id,
+                "categoryExplicit": true,
                 "unit": row.unit,
                 "is_service": row.is_service,
                 "is_bundle": row.is_bundle,
@@ -147,21 +170,59 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
     }
 
     let mut upload_error: Option<String> = None;
-    if !unsynced_products.is_empty() {
+    if !unsynced_products.is_empty() || !unsynced_categories.is_empty() {
         let post_url = format!("{}/api/pos/v1/sync/productos", erp_url.trim_end_matches('/'));
-        for chunk in unsynced_products.chunks(50) {
+        let product_chunks: Vec<&[serde_json::Value]> = if unsynced_products.is_empty() {
+            vec![&[] as &[serde_json::Value]]
+        } else {
+            unsynced_products.chunks(50).collect()
+        };
+
+        for (chunk_idx, chunk) in product_chunks.into_iter().enumerate() {
+            let cats_for_chunk = if chunk_idx == 0 {
+                std::mem::take(&mut unsynced_categories)
+            } else {
+                Vec::new()
+            };
+            let payload = if cats_for_chunk.is_empty() {
+                serde_json::json!({ "products": chunk })
+            } else {
+                serde_json::json!({ "categories": cats_for_chunk, "products": chunk })
+            };
+
             match client
                 .post(&post_url)
                 .header("Authorization", format!("Bearer {token}"))
-                .json(&serde_json::json!({ "products": chunk }))
+                .json(&payload)
                 .send()
                 .await
             {
                 Ok(res) => {
                     if res.status().is_success() {
                         if let Ok(json) = res.json::<Value>().await {
+                            let conn = db.conn()?;
+                            // Vincular erp_id de categorías recién subidas desde el POS
+                            if let Some(cat_arr) = json["data"]["categorias"].as_array() {
+                                for c_item in cat_arr {
+                                    let c_erp_id = c_item["erpId"].as_str().unwrap_or_default();
+                                    let c_local_id = c_item["localId"].as_i64();
+                                    let c_name = c_item["nombre"].as_str().unwrap_or_default();
+                                    if !c_erp_id.is_empty() {
+                                        if let Some(lid) = c_local_id {
+                                            let _ = conn.execute(
+                                                "UPDATE categories SET erp_id = ?1, active = 1 WHERE id = ?2",
+                                                params![c_erp_id, lid],
+                                            );
+                                        } else if !c_name.is_empty() {
+                                            let _ = conn.execute(
+                                                "UPDATE categories SET erp_id = ?1, active = 1 WHERE erp_id IS NULL AND name = ?2 COLLATE NOCASE",
+                                                params![c_erp_id, c_name],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(arr) = json["data"]["productos"].as_array() {
-                                let conn = db.conn()?;
                                 for item in arr {
                                     let sku = item["sku"].as_str().unwrap_or_default();
                                     let status = item["status"].as_str().unwrap_or("ok");
@@ -173,6 +234,10 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                                     let erp_id = item["erpId"].as_str().unwrap_or_default();
                                     if !erp_id.is_empty() || !sku.is_empty() {
                                         if status == "conflicto_erp_mas_reciente" {
+                                            let msg = item["mensaje"]
+                                                .as_str()
+                                                .unwrap_or("El ERP tiene una modificación más reciente que el reloj de esta caja.");
+                                            upload_error = Some(format!("SKU {sku}: {msg}"));
                                             if let Some(erp_price) = item["price_cents"].as_i64() {
                                                 let _ = conn.execute(
                                                     "UPDATE products SET erp_id = ?1, price_cents = ?2, needs_erp_upload = 0 WHERE erp_id = ?1 OR sku = ?3",
@@ -180,6 +245,14 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                                                 );
                                                 continue;
                                             }
+                                        }
+                                        // Si el servidor ERP aún corre una versión anterior que no devuelve `categoryErpId`,
+                                        // NO marcar needs_erp_upload = 0 para no perder la categoría local al descargar el catálogo.
+                                        if item.get("categoryErpId").is_none() {
+                                            upload_error = Some(
+                                                "El servidor ERP aún no tiene desplegada la actualización de sincronización de categorías (falta deploy en Easypanel). Cambio conservado localmente.".to_string(),
+                                            );
+                                            continue;
                                         }
                                         let _ = conn.execute(
                                             "UPDATE products SET erp_id = ?1, needs_erp_upload = 0 WHERE erp_id = ?1 OR sku = ?2",
@@ -315,10 +388,11 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 }
             }
 
-            // Desactivar categorías locales obsoletas que ya no existen activas en el ERP
+            // Desactivar SOLO categorías que ya venían sincronizadas del ERP (erp_id IS NOT NULL)
+            // y fueron eliminadas/desactivadas en el ERP. Nunca desactivar categorías nuevas creadas localmente en el POS.
             if !active_erp_cat_ids.is_empty() {
-                let local_cats: Vec<(i64, Option<String>)> = tx
-                    .prepare("SELECT id, erp_id FROM categories WHERE active = 1")
+                let local_cats: Vec<(i64, String)> = tx
+                    .prepare("SELECT id, erp_id FROM categories WHERE active = 1 AND erp_id IS NOT NULL")
                     .and_then(|mut st| {
                         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                             .map(|rows| rows.filter_map(|x| x.ok()).collect())
@@ -326,11 +400,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     .unwrap_or_default();
 
                 for (local_cid, local_erp_id) in local_cats {
-                    let is_active_in_erp = local_erp_id
-                        .as_deref()
-                        .map(|eid| active_erp_cat_ids.contains(eid))
-                        .unwrap_or(false);
-                    if !is_active_in_erp {
+                    if !active_erp_cat_ids.contains(&local_erp_id) {
                         let _ = tx.execute(
                             "UPDATE categories SET active = 0 WHERE id = ?1",
                             params![local_cid],
@@ -490,20 +560,22 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
             local_stock,
             local_price_cents,
             local_cost_cents,
-        ): (Option<String>, Option<String>, Option<String>, i64, f64, i64, i64) = if let Some(lid) = local_match {
+            local_category_id,
+            local_tags,
+        ): (Option<String>, Option<String>, Option<String>, i64, f64, i64, i64, Option<i64>, String) = if let Some(lid) = local_match {
             tx.query_row(
-                "SELECT image_hash, image_local_path, image_sync_status, COALESCE(needs_erp_upload, 0), COALESCE(stock, 0), COALESCE(price_cents, 0), COALESCE(cost_cents, 0) FROM products WHERE id = ?1",
+                "SELECT image_hash, image_local_path, image_sync_status, COALESCE(needs_erp_upload, 0), COALESCE(stock, 0), COALESCE(price_cents, 0), COALESCE(cost_cents, 0), category_id, COALESCE(tags, '') FROM products WHERE id = ?1",
                 params![lid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
             )
-            .unwrap_or((None, None, None, 0, 0.0, price_cents, cost_cents))
+            .unwrap_or((None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string()))
         } else {
-            (None, None, None, 0, 0.0, price_cents, cost_cents)
+            (None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string())
         };
 
         // Si el producto aún tiene cambios locales pendientes de subir al ERP (needs_erp_upload == 1),
-        // preservamos por fila su precio, costo y stock locales para jamás revertir ediciones del cajero
-        // ante un fallo temporal de red, sin bloquear la descarga del resto del catálogo.
+        // preservamos por fila su precio, costo, stock, categoría y etiquetas locales para jamás revertir
+        // ediciones del cajero ante un fallo temporal de red, sin bloquear la descarga del resto del catálogo.
         let (final_stock, final_needs_upload) = if local_needs_upload == 1 {
             (local_stock, 1_i64)
         } else if let Some(&just_uploaded_stock) = uploaded_stocks_by_sku.get(sku) {
@@ -518,6 +590,8 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
 
         let final_price_cents = if local_needs_upload == 1 { local_price_cents } else { price_cents };
         let final_cost_cents = if local_needs_upload == 1 { local_cost_cents } else { cost_cents };
+        let final_category_id = if local_needs_upload == 1 { local_category_id } else { category_id };
+        let final_tags = if local_needs_upload == 1 { local_tags } else { tags.to_string() };
 
         let (final_img_url, final_local_path, final_img_hash, final_sync_status) = if current_sync_status.as_deref() == Some("pending_upload") {
             (None, current_local_path, current_img_hash, current_sync_status)
@@ -578,9 +652,9 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 controls_stock,
                 allow_negative_stock,
                 is_bundle,
-                tags,
+                final_tags,
                 tax_fixed_cents,
-                category_id,
+                final_category_id,
                 final_img_url,
                 final_local_path,
                 final_img_hash,
@@ -616,9 +690,9 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 controls_stock,
                 allow_negative_stock,
                 is_bundle,
-                tags,
+                final_tags,
                 tax_fixed_cents,
-                category_id,
+                final_category_id,
                 final_img_url,
                 final_local_path,
                 final_img_hash,
@@ -777,6 +851,10 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
 pub async fn sync_catalog_from_erp(app: AppHandle, db: State<'_, Db>) -> AppResult<usize> {
     let count = sync_catalog_internal_mode(&db, true).await?;
     let _ = crate::commands::images::download_pending_images_internal(&app, &db).await;
+    {
+        use tauri::Emitter;
+        let _ = app.emit("catalog-updated", count);
+    }
     Ok(count)
 }
 

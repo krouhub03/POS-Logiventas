@@ -1408,14 +1408,14 @@ pub fn export_products_xlsx(
             ("Unidad", 10.0),
             ("IVA (%)", 10.0),
             ("Impoconsumo", 14.0),
-            ("Tipo", 12.0),
+            ("Tipo", 20.0),
             ("Sincronizado ERP", 16.0),
         ];
         let rows_vec: Vec<Vec<XlsxCell>> = filtered
             .into_iter()
             .map(|p| {
                 let tipo = if p.is_bundle {
-                    "Combo"
+                    "Producto Compuesto"
                 } else if p.is_service {
                     "Servicio"
                 } else {

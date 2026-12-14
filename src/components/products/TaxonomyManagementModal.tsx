@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { ModalRoot, ModalHeader, ModalBody, ModalFooter } from "../ui/modal";
 import { useModals } from "../../contexts/ModalContext";
-import { api } from "../../services/api";
+import { api, notifyTaxonomyChanged } from "../../services/api";
 import { hasPermission, isAdminUser } from "../../lib/permissions";
 import type { CashierUser, CategoryDetailed, ProductTag } from "../../types";
 
@@ -192,6 +192,7 @@ export function TaxonomyManagementModal({
       setCategoryFormActive(true);
       setIsEditingCategory(false);
       await loadCategories();
+      notifyTaxonomyChanged();
       onChanged?.();
     } catch (err: unknown) {
       modalAlert({
@@ -220,8 +221,35 @@ export function TaxonomyManagementModal({
   const handleCancelCategoryForm = () => {
     setCategoryFormId(null);
     setCategoryFormName("");
+    setCategoryFormParentId(null);
+    setCategoryFormSuggestedTags("");
     setCategoryFormActive(true);
     setIsEditingCategory(false);
+  };
+
+  const handleToggleCategoryActive = async (c: CategoryDetailed) => {
+    if (!canManageCategories) {
+      setShowSupervisorPrompt(true);
+      return;
+    }
+    try {
+      await api.categories.update(
+        c.id,
+        c.name,
+        !c.active,
+        c.parentId ?? null,
+        c.suggestedTags ?? null
+      );
+      await loadCategories();
+      notifyTaxonomyChanged();
+      onChanged?.();
+    } catch (err: unknown) {
+      modalAlert({
+        title: "Error al cambiar estado",
+        message: String(err),
+        variant: "error",
+      });
+    }
   };
 
   const handleDeleteCategoryClick = async (c: CategoryDetailed) => {
@@ -275,6 +303,7 @@ export function TaxonomyManagementModal({
       setReassignModalOpen(false);
       setCategoryToDelete(null);
       await loadCategories();
+      notifyTaxonomyChanged();
       onChanged?.();
       modalAlert({
         title: "Categoría Eliminada",
@@ -321,6 +350,7 @@ export function TaxonomyManagementModal({
       setTagFormColor("#ef4444");
       setIsEditingTag(false);
       await loadTags();
+      notifyTaxonomyChanged();
       onChanged?.();
     } catch (err: unknown) {
       modalAlert({
@@ -472,7 +502,29 @@ export function TaxonomyManagementModal({
                     />
                   </div>
 
-                  <div className="flex-1 min-w-[220px]">
+                  <div className="flex-1 min-w-[180px]">
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                      Categoría padre (opcional — para subcategoría):
+                    </label>
+                    <select
+                      value={categoryFormParentId ?? ""}
+                      onChange={(e) =>
+                        setCategoryFormParentId(e.target.value ? Number(e.target.value) : null)
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    >
+                      <option value="">Ninguna (Categoría principal)</option>
+                      {categories
+                        .filter((c) => !c.parentId && c.id !== categoryFormId)
+                        .map((parent) => (
+                          <option key={parent.id} value={parent.id}>
+                            {parent.name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div className="flex-1 min-w-[200px]">
                     <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
                       Etiquetas sugeridas (opcional, separadas por coma):
                     </label>
@@ -569,8 +621,22 @@ export function TaxonomyManagementModal({
                           className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
                         >
                           <td className="py-2.5 px-4 font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                            <span>📁</span>
-                            <span>{c.name}</span>
+                            {c.parentId ? (
+                              <>
+                                <span className="text-slate-400 pl-3">↳</span>
+                                <span>{c.name}</span>
+                                {c.parentName && (
+                                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60">
+                                    {c.parentName}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <span>📁</span>
+                                <span>{c.name}</span>
+                              </>
+                            )}
                           </td>
                           <td className="py-2.5 px-4 text-center font-mono font-bold text-slate-600 dark:text-slate-400">
                             <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-[11px]">
@@ -578,15 +644,18 @@ export function TaxonomyManagementModal({
                             </span>
                           </td>
                           <td className="py-2.5 px-4 text-center">
-                            {c.active ? (
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">
-                                Activa
-                              </span>
-                            ) : (
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-400 border border-slate-200 dark:border-slate-700">
-                                Inactiva
-                              </span>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCategoryActive(c)}
+                              title={c.active ? "Clic para desactivar categoría" : "Clic para activar categoría"}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors cursor-pointer ${
+                                c.active
+                                  ? "bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800"
+                                  : "bg-slate-100 hover:bg-amber-50 dark:bg-slate-800 text-slate-500 hover:text-amber-700 border-slate-200 dark:border-slate-700 hover:border-amber-300"
+                              }`}
+                            >
+                              {c.active ? "Activa" : "Inactiva"}
+                            </button>
                           </td>
                           <td className="py-2.5 px-4 text-right space-x-1.5">
                             <button

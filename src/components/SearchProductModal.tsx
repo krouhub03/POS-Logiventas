@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
-import { api } from "../services/api";
+import { api, onTaxonomyChanged } from "../services/api";
 import { formatCents } from "../lib/money";
 import { calcProductPvpCents } from "../lib/pricing";
 import { parseTags } from "../lib/tags";
@@ -130,6 +130,9 @@ export function SearchProductModal({
   const tagMenuRef = useRef<HTMLDivElement>(null);
   const latestRequestId = useRef(0);
   const latestTagsRequestId = useRef(0);
+  const loadPageRef = useRef<(offset: number, isReset: boolean) => Promise<void>>(async () => {});
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
 
   // Guardar filtros anclados en localStorage
   const savePinnedFilters = (newPinned: PinnedFilter[]) => {
@@ -200,6 +203,8 @@ export function SearchProductModal({
     [isOpen, debouncedSearch, typeFilter, selectedCategory, selectedTag]
   );
 
+  loadPageRef.current = loadPage;
+
   // Cargar siguiente lote de ítems
   const loadNextPage = useCallback(() => {
     if (hasMore && !loading && !loadingMore) {
@@ -235,6 +240,41 @@ export function SearchProductModal({
     }
   }, [isOpen, debouncedSearch, typeFilter, selectedCategory, selectedTag, loadPage]);
 
+  // Recargar categorías y etiquetas maestras de forma dinámica desde SQLite
+  const reloadTaxonomy = useCallback(async () => {
+    try {
+      const [tags, catsDetailed] = await Promise.all([
+        api.tags.list().catch(() => [] as ProductTag[]),
+        api.categories.listDetailed().catch(() => [] as CategoryDetailed[]),
+      ]);
+      setDbTags(tags);
+      const activeCats = catsDetailed.filter((c) => c.active);
+      setCategoriesDetailed(activeCats);
+
+      // Filtrar estrictamente los filtros frecuentes para que SOLO permanezcan categorías/etiquetas vigentes en BD
+      setPinnedFilters((prev) => {
+        const valid = prev.filter((f) => {
+          if (f.type === "category") {
+            return activeCats.some((c) => c.name.toLowerCase() === f.value.toLowerCase());
+          }
+          if (f.type === "tag") {
+            return tags.some((t) => t.name.toLowerCase() === f.value.toLowerCase());
+          }
+          return false;
+        });
+
+        try {
+          localStorage.setItem(STORAGE_PINNED_KEY, JSON.stringify(valid));
+        } catch {
+          // ignore
+        }
+        return valid;
+      });
+    } catch (err) {
+      console.error("Error al recargar taxonomía:", err);
+    }
+  }, []);
+
   // Cargar tags y categorías al abrir el modal
   useEffect(() => {
     if (isOpen) {
@@ -247,41 +287,42 @@ export function SearchProductModal({
       setIsCategoryDropdownOpen(false);
       setIsTagDropdownOpen(false);
 
-      Promise.all([
-        api.tags.list().catch(() => []),
-        api.categories.listDetailed().catch(() => [] as CategoryDetailed[]),
-      ])
-        .then(([tags, catsDetailed]) => {
-          setDbTags(tags);
-          const activeCats = catsDetailed.filter((c) => c.active);
-          setCategoriesDetailed(activeCats);
-
-          // Filtrar estrictamente los filtros frecuentes para que SOLO permanezcan categorías existentes en la BD
-          setPinnedFilters((prev) => {
-            const valid = prev.filter((f) => {
-              if (f.type === "category") {
-                return activeCats.some((c) => c.name.toLowerCase() === f.value.toLowerCase());
-              }
-              if (f.type === "tag") {
-                return tags.some((t) => t.name.toLowerCase() === f.value.toLowerCase());
-              }
-              return false;
-            });
-
-            try {
-              localStorage.setItem(STORAGE_PINNED_KEY, JSON.stringify(valid));
-            } catch {
-              // ignore
-            }
-            return valid;
-          });
-        })
-        .catch(console.error)
-        .finally(() => {
-          setTimeout(() => inputRef.current?.focus(), 50);
-        });
+      reloadTaxonomy().finally(() => {
+        setTimeout(() => inputRef.current?.focus(), 50);
+      });
     }
-  }, [isOpen]);
+  }, [isOpen, reloadTaxonomy]);
+
+  // Escuchar cambios dinámicos de categorías/etiquetas locales o sincronizados desde el ERP
+  // Usa refs + bandera `disposed` para no fugar listeners asíncronos ni perder el filtro/búsqueda activos.
+  useEffect(() => {
+    let disposed = false;
+    const refreshAll = () => {
+      if (disposed) return;
+      reloadTaxonomy();
+      if (isOpenRef.current) {
+        loadPageRef.current(0, true);
+      }
+    };
+    const offLocal = onTaxonomyChanged(refreshAll);
+    let offSync: (() => void) | null = null;
+    api.sync
+      .onCatalogUpdated(refreshAll)
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          offSync = unlisten;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      offLocal();
+      if (offSync) offSync();
+    };
+  }, [reloadTaxonomy]);
 
   // Cerrar menús desplegables al hacer clic fuera
   useEffect(() => {
@@ -397,6 +438,26 @@ export function SearchProductModal({
         console.error("Error al cargar etiquetas contextuales:", err);
       });
   }, [isOpen, debouncedSearch, typeFilter, selectedCategory]);
+
+  // Etiquetas dinámicas combinadas para el desplegable:
+  // incluye las contextuales (con productos en el filtro) + etiquetas maestras recién creadas
+  const dropdownTagFacets = useMemo<ContextualTagFacet[]>(() => {
+    const merged: ContextualTagFacet[] = [...contextualTags];
+    const seen = new Set(contextualTags.map((f) => f.name.toLowerCase().trim()));
+    if (!selectedCategory) {
+      for (const t of dbTags) {
+        const key = t.name.toLowerCase().trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        merged.push({
+          name: t.name,
+          colorHex: t.colorHex,
+          count: 0,
+        });
+      }
+    }
+    return merged;
+  }, [contextualTags, dbTags, selectedCategory]);
 
   // Conteo de productos por tipo
   const counts = useMemo(() => {
@@ -887,7 +948,7 @@ export function SearchProductModal({
               }`}
             >
               <span>🎁</span>
-              <span>Combos ({counts.bundles})</span>
+              <span>Productos Compuestos ({counts.bundles})</span>
             </button>
           </div>
 
@@ -1146,7 +1207,7 @@ export function SearchProductModal({
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all shadow-xs cursor-pointer ${
                   selectedTag
                     ? "bg-cyan-50 dark:bg-cyan-950/70 border-cyan-300 dark:border-cyan-700 text-cyan-800 dark:text-cyan-300"
-                    : contextualTags.length === 0
+                    : dropdownTagFacets.length === 0
                     ? "bg-white/70 dark:bg-slate-900/70 border-slate-200 dark:border-slate-800 text-slate-400 dark:text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800"
                     : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                 }`}
@@ -1157,9 +1218,9 @@ export function SearchProductModal({
                 }
               >
                 <span>{selectedTag ? `🏷️ ${selectedTag}` : "🏷️ Etiquetas"}</span>
-                {!selectedTag && contextualTags.length > 0 && (
+                {!selectedTag && dropdownTagFacets.length > 0 && (
                   <span className="px-1.5 py-0.2 rounded-full bg-cyan-100 dark:bg-cyan-900/60 text-cyan-700 dark:text-cyan-300 text-[10px] font-mono font-bold">
-                    {contextualTags.length}
+                    {dropdownTagFacets.length}
                   </span>
                 )}
                 <span className="text-[9px] text-slate-400">▼</span>
@@ -1174,18 +1235,18 @@ export function SearchProductModal({
                         : "Etiquetas disponibles"}
                     </span>
                     <span className="font-mono text-[10px] shrink-0">
-                      {contextualTags.length}
+                      {dropdownTagFacets.length}
                     </span>
                   </div>
                   <div className="max-h-56 overflow-y-auto space-y-0.5">
-                    {contextualTags.length === 0 ? (
+                    {dropdownTagFacets.length === 0 ? (
                       <div className="text-slate-400 text-xs italic p-3 text-center">
                         {selectedCategory
                           ? `Sin etiquetas en "${selectedCategory}"`
                           : "Sin etiquetas disponibles"}
                       </div>
                     ) : (
-                      contextualTags.map((facet) => {
+                      dropdownTagFacets.map((facet) => {
                         const isPinned = pinnedFilters.some(
                           (f) => f.type === "tag" && f.value.toLowerCase() === facet.name.toLowerCase()
                         );
@@ -1473,7 +1534,7 @@ export function SearchProductModal({
                           {/* Badge flotante superior izquierdo: Tipo o Categoría */}
                           {p.isBundle ? (
                             <span className="absolute top-2.5 left-2.5 bg-amber-500 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1">
-                              🎁 COMBO
+                              🎁 PRODUCTO COMPUESTO
                             </span>
                           ) : p.isService ? (
                             <span className="absolute top-2.5 left-2.5 bg-purple-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1">
@@ -1699,7 +1760,7 @@ export function SearchProductModal({
                           ) : p.isBundle ? (
                             <div
                               className="w-8 h-8 rounded-xl bg-amber-50 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-700/60 flex items-center justify-center text-xs mx-auto shadow-2xs"
-                              title="Combo / Paquete"
+                              title="Producto Compuesto"
                             >
                               🎁
                             </div>
@@ -1739,7 +1800,7 @@ export function SearchProductModal({
                             {p.name}
                           </div>
                           <div className="text-[10px] text-slate-400 dark:text-slate-500 font-normal">
-                            {p.unit ? `Unidad: ${p.unit}` : ""} {p.isBundle ? "• Combo" : ""}
+                            {p.unit ? `Unidad: ${p.unit}` : ""} {p.isBundle ? "• Producto Compuesto" : ""}
                           </div>
                         </td>
 

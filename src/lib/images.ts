@@ -77,7 +77,7 @@ export function getDefaultProductImage(kind?: ProductKind | string | null): stri
   if (kind === "bundle") {
     return createPlaceholderSvg({
       icon: "🍱",
-      title: "COMBO",
+      title: "COMPUESTO",
       subtitle: "Producto Compuesto",
       bgGradient: ["#9333ea", "#6b21a8", "#2e1065"],
       badgeBg: "rgba(147, 51, 234, 0.25)",

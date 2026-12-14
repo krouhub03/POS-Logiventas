@@ -5,6 +5,20 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.12] - 2026-12-13
+### Agregado
+- **Selector Visual de Categorías y Subcategorías por Chips (`ProductsPage.tsx`)**: nueva tarjeta interactiva **Categoría del Producto** dentro del modal Crear/Modificar Producto con buscador rápido, chips seleccionables estilo Etiquetas, subcategorías automáticas en 1 clic, reactivación o creación rápida al vuelo desde el buscador y actualización en vivo de etiquetas sugeridas.
+- **Gestión Dinámica de Categorías y Etiquetas (`TaxonomyManagementModal.tsx`, `api.ts`)**: soporte para crear subcategorías desde el POS (selector de categoría padre), activación/desactivación con 1 clic en la tabla y propagación reactiva instantánea a todas las pantallas abiertas (Catálogo y Búsqueda F10).
+
+### Cambiado
+- **Estandarización a "Producto Compuesto" en todo el POS (`ProductsPage.tsx`, `SearchProductModal.tsx`, `SalesStationPage.tsx`, `images.ts`, `products.rs`, `sales.rs`, `excel_io.rs`, `reservations.rs`)**: se renombraron todas las etiquetas visibles, pestañas, badges, alertas, exportación Excel e imagen predeterminada de "Combo / Kit" a **Producto Compuesto** / **Productos Compuestos**.
+
+### Corregido
+- **Sincronización Bidireccional de Categorías POS ↔ ERP (`sync/catalog.rs`, `sync/daemon.rs`)**: las categorías creadas localmente en el POS (`erp_id IS NULL`) ahora se suben automáticamente al ERP y nunca son desactivadas por la sincronización en segundo plano; además se preserva la categoría y etiquetas locales cuando existen cambios pendientes de subir (`needs_erp_upload = 1`).
+- **Estabilidad del Filtro de Búsqueda F10 (`SearchProductModal.tsx`)**: se eliminó la fuga de listeners asíncronos de `catalog-updated` que reiniciaba los resultados filtrados tras unos segundos mientras el cajero escribía.
+
+---
+
 ## [0.4.11] - 2026-12-13
 ### Corregido
 - **Permisos en Gestor de Categorías y Etiquetas (`TaxonomyManagementModal.tsx`)**: se corrigió el bloqueo que impedía crear o editar categorías y etiquetas incluso con PIN de Administrador o Supervisor; ahora valida correctamente perfiles administradores y los permisos oficiales sincronizados desde Metahabi ERP (`catalogo:categorias`, `catalogo:etiquetas`, `productos:crear`, `productos:editar`).
