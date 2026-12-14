@@ -5,6 +5,19 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.14] - 2026-12-13
+### Cambiado
+- **Rediseño Adaptable de F10 Búsqueda de Productos para Principiantes (`SearchProductModal.tsx`)**: nueva interfaz de 2 paneles con cabecera unificada (buscador protagonista, pestañas de tipo y cambio de vista en 1 sola fila), panel lateral de **Categorías y Subcategorías en acordeón** desplegable en 1 clic (ocultable con `F2`), barra superior unificada con **Favoritos junto a Etiquetas** en chips amplios sin recortes y tarjetas más limpias con placeholder adaptable cuando el producto no tiene foto.
+- **Respeto Integral al Tamaño de Fuente del Sistema (`SearchProductModal.tsx`)**: se reemplazaron todos los tamaños fijos en píxeles por escalas relativas `rem` para que etiquetas, categorías, favoritos y tarjetas escalen fielmente según la fuente configurada en Ajustes.
+
+### Agregado
+- **Separación Automática de Categorías y Etiquetas por Tipo (`products.rs`, `models/product.rs`, `SearchProductModal.tsx`)**: `list_categories_detailed` calcula conteos independientes para **Productos**, **Servicios** y **Productos Compuestos**; al cambiar de pestaña en F10, el panel de categorías, subcategorías, favoritos y etiquetas muestra únicamente los que tienen ítems de ese tipo.
+
+### Corregido
+- **Diferenciación Visual de Pines Fijados y No Fijados (`SearchProductModal.tsx`)**: se reemplazó el emoji fijo por un icono vectorial `PinIcon` (relleno y vertical en pastilla resaltada al fijar vs contorno gris inclinado cuando no está fijado).
+
+---
+
 ## [0.4.13] - 2026-12-13
 ### Agregado
 - **Sincronización Inmediata y Bidireccional Completa de Categorías (`0054_categories_needs_erp_upload.sql`, `products.rs`, `sync/catalog.rs`, `TaxonomyManagementModal.tsx`, `ProductsPage.tsx`)**: al crear, renombrar, mover o activar/desactivar una categoría o subcategoría desde el POS, ahora se marca pendiente con `needs_erp_upload = 1` y se sincroniza automáticamente en segundo plano hacia Metahabi ERP al instante (sin bloquear el modo Offline-First).

@@ -168,6 +168,9 @@ pub struct CategoryDetailedDto {
     pub suggested_tags: Option<String>,
     pub active: bool,
     pub product_count: i64,
+    pub products_count: i64,
+    pub services_count: i64,
+    pub bundles_count: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

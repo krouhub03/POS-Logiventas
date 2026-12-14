@@ -191,15 +191,20 @@ fn normalize_suggested_tags(raw: Option<String>) -> Option<String> {
     }
 }
 
-/// Lista el maestro completo de categorías y subcategorías (2 niveles) con su estado y total de productos asignados.
+/// Lista el maestro completo de categorías y subcategorías (2 niveles) con su estado y conteo de ítems por tipo.
 #[tauri::command]
 pub fn list_categories_detailed(db: State<'_, Db>) -> AppResult<Vec<CategoryDetailedDto>> {
     let conn = db.read_conn()?;
     let mut stmt = conn.prepare(
         "SELECT c.id, c.erp_id, c.name, c.parent_id, parent.name, c.suggested_tags, c.active, \
-                (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.active = 1) AS p_count \
+                COUNT(p.id) AS p_count, \
+                COALESCE(SUM(CASE WHEN p.id IS NOT NULL AND p.is_service = 0 AND p.is_bundle = 0 THEN 1 ELSE 0 END), 0) AS products_count, \
+                COALESCE(SUM(CASE WHEN p.id IS NOT NULL AND p.is_service = 1 THEN 1 ELSE 0 END), 0) AS services_count, \
+                COALESCE(SUM(CASE WHEN p.id IS NOT NULL AND p.is_bundle = 1 THEN 1 ELSE 0 END), 0) AS bundles_count \
          FROM categories c \
          LEFT JOIN categories parent ON parent.id = c.parent_id \
+         LEFT JOIN products p ON p.category_id = c.id AND p.active = 1 \
+         GROUP BY c.id \
          ORDER BY CASE WHEN c.parent_id IS NULL THEN 0 ELSE 1 END ASC, c.name COLLATE NOCASE ASC"
     )?;
     let rows = stmt.query_map([], |r| {
@@ -213,6 +218,9 @@ pub fn list_categories_detailed(db: State<'_, Db>) -> AppResult<Vec<CategoryDeta
             suggested_tags: r.get(5)?,
             active: active_int != 0,
             product_count: r.get(7)?,
+            products_count: r.get(8)?,
+            services_count: r.get(9)?,
+            bundles_count: r.get(10)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -277,6 +285,9 @@ pub fn create_category(
         suggested_tags: clean_suggested,
         active: true,
         product_count: 0,
+        products_count: 0,
+        services_count: 0,
+        bundles_count: 0,
     })
 }
 
@@ -346,11 +357,19 @@ pub fn update_category(
         return Err(AppError::Validation("Categoría no encontrada".into()));
     }
 
-    let (erp_id, p_count): (Option<String>, i64) = tx.query_row(
-        "SELECT erp_id, (SELECT COUNT(*) FROM products WHERE category_id = ?1 AND active = 1) FROM categories WHERE id = ?1",
+    let (erp_id, p_count, products_count, services_count, bundles_count): (Option<String>, i64, i64, i64, i64) = tx.query_row(
+        "SELECT c.erp_id, \
+                COUNT(p.id), \
+                COALESCE(SUM(CASE WHEN p.id IS NOT NULL AND p.is_service = 0 AND p.is_bundle = 0 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN p.id IS NOT NULL AND p.is_service = 1 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN p.id IS NOT NULL AND p.is_bundle = 1 THEN 1 ELSE 0 END), 0) \
+         FROM categories c \
+         LEFT JOIN products p ON p.category_id = c.id AND p.active = 1 \
+         WHERE c.id = ?1 \
+         GROUP BY c.id",
         params![id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ).unwrap_or((None, 0));
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).unwrap_or((None, 0, 0, 0, 0));
 
     tx.commit()?;
 
@@ -363,6 +382,9 @@ pub fn update_category(
         suggested_tags: clean_suggested,
         active,
         product_count: p_count,
+        products_count,
+        services_count,
+        bundles_count,
     })
 }
 

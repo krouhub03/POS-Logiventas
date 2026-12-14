@@ -67,6 +67,9 @@ export interface CategoryDetailed {
   suggestedTags?: string | null;
   active: boolean;
   productCount: number;
+  productsCount?: number;
+  servicesCount?: number;
+  bundlesCount?: number;
 }
 
 /** Espejo de `models::product::ProductTag` (Rust). */
