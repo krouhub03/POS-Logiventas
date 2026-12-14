@@ -5,6 +5,12 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.11] - 2026-12-13
+### Corregido
+- **Permisos en Gestor de Categorías y Etiquetas (`TaxonomyManagementModal.tsx`)**: se corrigió el bloqueo que impedía crear o editar categorías y etiquetas incluso con PIN de Administrador o Supervisor; ahora valida correctamente perfiles administradores y los permisos oficiales sincronizados desde Metahabi ERP (`catalogo:categorias`, `catalogo:etiquetas`, `productos:crear`, `productos:editar`).
+
+---
+
 ## [0.4.10] - 2026-12-13
 ### Agregado
 - **Comprobantes Térmicos ESC/POS para Devoluciones y Ventas Remotas (`printers.rs`, `ReceiptModal.tsx`, `SaleReturnModal.tsx`)**: nuevos comandos `print_sale_return_ticket` y `print_sale_receipt_snapshot` que permiten imprimir comprobantes térmicos de devoluciones, estados de cuenta y reimpresiones fieles de ventas consultadas en la nube desde otras cajas.

@@ -2,8 +2,30 @@ import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { ModalRoot, ModalHeader, ModalBody, ModalFooter } from "../ui/modal";
 import { useModals } from "../../contexts/ModalContext";
 import { api } from "../../services/api";
-import { hasPermission } from "../../lib/permissions";
+import { hasPermission, isAdminUser } from "../../lib/permissions";
 import type { CashierUser, CategoryDetailed, ProductTag } from "../../types";
+
+function userCanManageCategories(user: CashierUser | null): boolean {
+  if (!user) return false;
+  return (
+    isAdminUser(user) ||
+    hasPermission(user, "catalogo:categorias") ||
+    hasPermission(user, "catalogo:categorias:gestionar") ||
+    hasPermission(user, "productos:crear") ||
+    hasPermission(user, "productos:editar")
+  );
+}
+
+function userCanManageTags(user: CashierUser | null): boolean {
+  if (!user) return false;
+  return (
+    isAdminUser(user) ||
+    hasPermission(user, "catalogo:etiquetas") ||
+    hasPermission(user, "catalogo:etiquetas:gestionar") ||
+    hasPermission(user, "productos:crear") ||
+    hasPermission(user, "productos:editar")
+  );
+}
 
 interface TaxonomyManagementModalProps {
   isOpen: boolean;
@@ -40,12 +62,12 @@ export function TaxonomyManagementModal({
 
   const canManageCategories = useMemo(() => {
     if (supervisorUnlocked) return true;
-    return hasPermission(cashier, "catalogo:categorias:gestionar");
+    return userCanManageCategories(cashier);
   }, [cashier, supervisorUnlocked]);
 
   const canManageTags = useMemo(() => {
     if (supervisorUnlocked) return true;
-    return hasPermission(cashier, "catalogo:etiquetas:gestionar");
+    return userCanManageTags(cashier);
   }, [cashier, supervisorUnlocked]);
 
   // Estados de Categorías
@@ -115,7 +137,7 @@ export function TaxonomyManagementModal({
     try {
       setSupervisorError(null);
       const user = await api.auth.loginPin(supervisorPin.trim());
-      if (hasPermission(user, "catalogo:categorias:gestionar")) {
+      if (userCanManageCategories(user) || userCanManageTags(user)) {
         setSupervisorUnlocked(true);
         setShowSupervisorPrompt(false);
         setSupervisorPin("");
