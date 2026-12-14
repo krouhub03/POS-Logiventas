@@ -35,22 +35,24 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
     // Sincronizar catálogo de bodegas
     let _ = sync_warehouses_internal(db).await;
 
-    // 1.0 Extraer categorías creadas localmente en el POS (erp_id IS NULL) para subirlas al ERP
+    // 1.0 Extraer categorías creadas o modificadas localmente en el POS para subirlas al ERP
     let mut unsynced_categories: Vec<serde_json::Value> = {
         let conn = db.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT c.id, c.name, p.erp_id, p.name \
+            "SELECT c.id, c.erp_id, c.name, c.active, p.erp_id, p.name \
              FROM categories c \
              LEFT JOIN categories p ON p.id = c.parent_id \
-             WHERE c.active = 1 AND c.erp_id IS NULL \
+             WHERE (c.active = 1 AND c.erp_id IS NULL) OR COALESCE(c.needs_erp_upload, 0) = 1 \
              ORDER BY CASE WHEN c.parent_id IS NULL THEN 0 ELSE 1 END ASC, c.id ASC",
         )?;
         stmt.query_map([], |r| {
             Ok(serde_json::json!({
                 "localId": r.get::<_, i64>(0)?,
-                "name": r.get::<_, String>(1)?,
-                "parentErpId": r.get::<_, Option<String>>(2)?,
-                "parentName": r.get::<_, Option<String>>(3)?,
+                "erpId": r.get::<_, Option<String>>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "active": r.get::<_, i64>(3).unwrap_or(1) == 1,
+                "parentErpId": r.get::<_, Option<String>>(4)?,
+                "parentName": r.get::<_, Option<String>>(5)?,
             }))
         })?
         .filter_map(|r| r.ok())
@@ -201,7 +203,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     if res.status().is_success() {
                         if let Ok(json) = res.json::<Value>().await {
                             let conn = db.conn()?;
-                            // Vincular erp_id de categorías recién subidas desde el POS
+                            // Vincular erp_id y limpiar needs_erp_upload de categorías recién subidas desde el POS
                             if let Some(cat_arr) = json["data"]["categorias"].as_array() {
                                 for c_item in cat_arr {
                                     let c_erp_id = c_item["erpId"].as_str().unwrap_or_default();
@@ -210,12 +212,12 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                                     if !c_erp_id.is_empty() {
                                         if let Some(lid) = c_local_id {
                                             let _ = conn.execute(
-                                                "UPDATE categories SET erp_id = ?1, active = 1 WHERE id = ?2",
+                                                "UPDATE categories SET erp_id = ?1, needs_erp_upload = 0 WHERE id = ?2",
                                                 params![c_erp_id, lid],
                                             );
                                         } else if !c_name.is_empty() {
                                             let _ = conn.execute(
-                                                "UPDATE categories SET erp_id = ?1, active = 1 WHERE erp_id IS NULL AND name = ?2 COLLATE NOCASE",
+                                                "UPDATE categories SET erp_id = ?1, needs_erp_upload = 0 WHERE erp_id IS NULL AND name = ?2 COLLATE NOCASE",
                                                 params![c_erp_id, c_name],
                                             );
                                         }
@@ -362,7 +364,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
 
                     if let Some(cid) = existing_by_erp {
                         let _ = tx.execute(
-                            "UPDATE categories SET name = ?1, parent_id = ?2, suggested_tags = ?3, active = 1 WHERE id = ?4",
+                            "UPDATE categories SET name = ?1, parent_id = ?2, suggested_tags = ?3, active = 1 WHERE id = ?4 AND COALESCE(needs_erp_upload, 0) = 0",
                             params![c_name, parent_local_id, c_suggested_tags, cid],
                         );
                     } else {
@@ -375,12 +377,12 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                             .ok();
                         if let Some(cid) = existing_by_name {
                             let _ = tx.execute(
-                                "UPDATE categories SET erp_id = ?1, parent_id = ?2, suggested_tags = ?3, active = 1 WHERE id = ?4",
+                                "UPDATE categories SET erp_id = ?1, parent_id = ?2, suggested_tags = ?3, active = 1, needs_erp_upload = 0 WHERE id = ?4 AND COALESCE(needs_erp_upload, 0) = 0",
                                 params![c_erp_id, parent_local_id, c_suggested_tags, cid],
                             );
                         } else {
                             let _ = tx.execute(
-                                "INSERT INTO categories (erp_id, name, parent_id, suggested_tags, active) VALUES (?1, ?2, ?3, ?4, 1)",
+                                "INSERT INTO categories (erp_id, name, parent_id, suggested_tags, active, needs_erp_upload) VALUES (?1, ?2, ?3, ?4, 1, 0)",
                                 params![c_erp_id, c_name, parent_local_id, c_suggested_tags],
                             );
                         }
@@ -389,10 +391,10 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
             }
 
             // Desactivar SOLO categorías que ya venían sincronizadas del ERP (erp_id IS NOT NULL)
-            // y fueron eliminadas/desactivadas en el ERP. Nunca desactivar categorías nuevas creadas localmente en el POS.
+            // y sin cambios locales pendientes (needs_erp_upload = 0). Nunca desactivar categorías creadas o reactivadas localmente.
             if !active_erp_cat_ids.is_empty() {
                 let local_cats: Vec<(i64, String)> = tx
-                    .prepare("SELECT id, erp_id FROM categories WHERE active = 1 AND erp_id IS NOT NULL")
+                    .prepare("SELECT id, erp_id FROM categories WHERE active = 1 AND erp_id IS NOT NULL AND COALESCE(needs_erp_upload, 0) = 0")
                     .and_then(|mut st| {
                         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                             .map(|rows| rows.filter_map(|x| x.ok()).collect())

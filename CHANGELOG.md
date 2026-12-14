@@ -5,6 +5,15 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.13] - 2026-12-13
+### Agregado
+- **Sincronización Inmediata y Bidireccional Completa de Categorías (`0054_categories_needs_erp_upload.sql`, `products.rs`, `sync/catalog.rs`, `TaxonomyManagementModal.tsx`, `ProductsPage.tsx`)**: al crear, renombrar, mover o activar/desactivar una categoría o subcategoría desde el POS, ahora se marca pendiente con `needs_erp_upload = 1` y se sincroniza automáticamente en segundo plano hacia Metahabi ERP al instante (sin bloquear el modo Offline-First).
+
+### Corregido
+- **Protección de Cambios Locales en Categorías durante Sync (`sync/catalog.rs`, `sync/daemon.rs`)**: las categorías creadas, editadas o reactivadas localmente se preservan frente a descargas de catálogo hasta confirmar su sincronización con el ERP, y la eliminación de categorías sin productos notifica de inmediato a todas las pantallas abiertas.
+
+---
+
 ## [0.4.12] - 2026-12-13
 ### Agregado
 - **Selector Visual de Categorías y Subcategorías por Chips (`ProductsPage.tsx`)**: nueva tarjeta interactiva **Categoría del Producto** dentro del modal Crear/Modificar Producto con buscador rápido, chips seleccionables estilo Etiquetas, subcategorías automáticas en 1 clic, reactivación o creación rápida al vuelo desde el buscador y actualización en vivo de etiquetas sugeridas.

@@ -194,6 +194,15 @@ export function TaxonomyManagementModal({
       await loadCategories();
       notifyTaxonomyChanged();
       onChanged?.();
+      // Sincronización inmediata hacia el ERP sin bloquear operación Offline-First
+      api.sync
+        .syncCatalog()
+        .then(() => {
+          loadCategories();
+          notifyTaxonomyChanged();
+          onChanged?.();
+        })
+        .catch(() => {});
     } catch (err: unknown) {
       modalAlert({
         title: "Error al guardar categoría",
@@ -243,6 +252,15 @@ export function TaxonomyManagementModal({
       await loadCategories();
       notifyTaxonomyChanged();
       onChanged?.();
+      // Propagar activación/desactivación al ERP sin bloquear Offline-First
+      api.sync
+        .syncCatalog()
+        .then(() => {
+          loadCategories();
+          notifyTaxonomyChanged();
+          onChanged?.();
+        })
+        .catch(() => {});
     } catch (err: unknown) {
       modalAlert({
         title: "Error al cambiar estado",
@@ -275,6 +293,7 @@ export function TaxonomyManagementModal({
         try {
           await api.categories.delete(c.id);
           await loadCategories();
+          notifyTaxonomyChanged();
           onChanged?.();
         } catch (err: unknown) {
           modalAlert({

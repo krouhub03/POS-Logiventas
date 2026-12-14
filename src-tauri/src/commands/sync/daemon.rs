@@ -143,7 +143,7 @@ pub fn start_sync_daemon(app: tauri::AppHandle, db: Db) {
                 .ok()
                 .and_then(|c| {
                     c.query_row(
-                        "SELECT (SELECT COUNT(*) FROM products WHERE active = 1 AND needs_erp_upload = 1) + (SELECT COUNT(*) FROM categories WHERE active = 1 AND erp_id IS NULL)",
+                        "SELECT (SELECT COUNT(*) FROM products WHERE active = 1 AND needs_erp_upload = 1) + (SELECT COUNT(*) FROM categories WHERE (active = 1 AND erp_id IS NULL) OR COALESCE(needs_erp_upload, 0) = 1)",
                         [],
                         |r| r.get::<_, i64>(0),
                     )

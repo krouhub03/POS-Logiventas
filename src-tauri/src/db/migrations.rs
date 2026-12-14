@@ -75,6 +75,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0051_customer_payments_client_tx_id.sql"),
     include_str!("../../migrations/0052_categories_subcategories.sql"),
     include_str!("../../migrations/0053_category_suggested_tags.sql"),
+    include_str!("../../migrations/0054_categories_needs_erp_upload.sql"),
 ];
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {

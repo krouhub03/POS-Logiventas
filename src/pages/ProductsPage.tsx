@@ -542,6 +542,13 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       setFormCategoryId(cat.id);
       setFormCategorySearch("");
       showNotification(`✓ Categoría "${cat.name}" reactivada y seleccionada.`);
+      api.sync
+        .syncCatalog()
+        .then(() => {
+          refreshTaxonomyOnly();
+          notifyTaxonomyChanged();
+        })
+        .catch(() => {});
     } catch (err: unknown) {
       modalAlert({
         title: "No se pudo reactivar la categoría",
@@ -564,6 +571,13 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       setFormCategoryId(created.id);
       setFormCategorySearch("");
       showNotification(`✓ Categoría "${created.name}" creada y seleccionada.`);
+      api.sync
+        .syncCatalog()
+        .then(() => {
+          refreshTaxonomyOnly();
+          notifyTaxonomyChanged();
+        })
+        .catch(() => {});
     } catch (err: unknown) {
       modalAlert({
         title: "No se pudo crear la categoría",

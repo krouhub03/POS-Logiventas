@@ -262,7 +262,7 @@ pub fn create_category(
     }
 
     tx.execute(
-        "INSERT INTO categories (name, parent_id, suggested_tags, active) VALUES (?1, ?2, ?3, 1)",
+        "INSERT INTO categories (name, parent_id, suggested_tags, active, needs_erp_upload) VALUES (?1, ?2, ?3, 1, 1)",
         params![name_clean, parent_id, clean_suggested],
     )?;
     let id = tx.last_insert_rowid();
@@ -338,7 +338,7 @@ pub fn update_category(
 
     let active_int = if active { 1 } else { 0 };
     let affected = tx.execute(
-        "UPDATE categories SET name = ?1, active = ?2, parent_id = ?3, suggested_tags = ?4 WHERE id = ?5",
+        "UPDATE categories SET name = ?1, active = ?2, parent_id = ?3, suggested_tags = ?4, needs_erp_upload = 1 WHERE id = ?5",
         params![name_clean, active_int, parent_id, clean_suggested, id],
     )?;
 
