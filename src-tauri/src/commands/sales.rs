@@ -370,8 +370,51 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         }
     }
 
+    // Calcular siguiente consecutivo de folio sin colisiones tras reinstalaciones o cambios de PC:
+    // usa el máximo entre los folios locales de esta caja, el piso sincronizado del ERP (multi-empresa) y el conteo local.
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))?;
-    let folio = format!("{}-{:06}", caja_codigo, count + 1);
+    let erp_min_seq: i64 = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'erp_min_sale_seq'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+
+    let prefix_with_dash = format!("{caja_codigo}-");
+    let mut local_max_seq: i64 = 0;
+    {
+        let mut stmt = conn.prepare("SELECT folio FROM sales WHERE folio LIKE ?1")?;
+        let pattern = format!("{prefix_with_dash}%");
+        let rows = stmt.query_map(params![pattern], |r| r.get::<_, String>(0))?;
+        for row in rows.flatten() {
+            if let Some(suffix) = row.strip_prefix(&prefix_with_dash) {
+                if let Ok(n) = suffix.parse::<i64>() {
+                    if n > local_max_seq {
+                        local_max_seq = n;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut next_seq = local_max_seq.max(erp_min_seq).max(count) + 1;
+    let folio = loop {
+        let candidate = format!("{}-{:06}", caja_codigo, next_seq);
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sales WHERE folio = ?1",
+                params![&candidate],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            break candidate;
+        }
+        next_seq += 1;
+    };
 
     // 3. Validar pagos
     if input.payments.is_empty() {
@@ -483,6 +526,13 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     )?;
 
     let sale_id = tx.last_insert_rowid();
+
+    // Persistir piso de consecutivo de folio dentro de la misma transacción ACID
+    tx.execute(
+        "INSERT INTO settings (key, value) VALUES ('erp_min_sale_seq', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![next_seq.to_string()],
+    )?;
 
     // Pre-validación transversal de inventario para Combos/Kits e insumos compartidos en el mismo ticket:
     let mut bundle_children_ids = std::collections::HashSet::<i64>::new();

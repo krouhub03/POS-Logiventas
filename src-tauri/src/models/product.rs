@@ -207,13 +207,15 @@ pub struct SaveProductComponentItem {
     pub order_index: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProductSearchPagedInput {
     pub query: Option<String>,
     pub type_filter: Option<String>,
     pub category: Option<String>,
     pub tag: Option<String>,
+    #[serde(default)]
+    pub hide_out_of_stock: Option<bool>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
@@ -226,6 +228,7 @@ pub struct ProductSearchPagedResult {
     pub products_count: i64,
     pub services_count: i64,
     pub bundles_count: i64,
+    pub out_of_stock_count: i64,
     pub has_more: bool,
 }
 

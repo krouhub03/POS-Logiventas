@@ -5,6 +5,20 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.4.15] - 2026-12-14
+### Agregado
+- **Filtro "Ocultar Agotados" en Búsqueda de Productos (`SearchProductModal.tsx`, `products.rs`, `models/product.rs`, `types/index.ts`)**: nuevo interruptor rápido en la barra de resultados con contador de artículos ocultos, atajo de teclado **`Alt+A`**, preferencia persistente en `localStorage` y estado vacío con botón directo para volver a mostrar los agotados. Los servicios, artículos sin control de stock y productos compuestos con componentes disponibles permanecen siempre visibles.
+- **Nombre Real del Cajero en Historial de Compras y Abonos del Cliente (`CustomerModal.tsx`, `customers.rs`, `types/index.ts`)**: las compras fiadas, abonos y movimientos de extracto Kardex sincronizados desde otras cajas/ERP ahora muestran el **nombre real del cajero** que atendió la operación (en lugar del texto fijo *"Otra Caja / ERP"*) y refrescan automáticamente la caché remota al abrir el detalle del cliente.
+
+### Cambiado
+- **Cabecera más Limpia en Búsqueda de Productos (`SearchProductModal.tsx`)**: se removió el badge `F10` junto al título **Buscar Producto** para despejar la barra superior.
+- **Fechas Legibles en Historial de Clientes (`CustomerModal.tsx`)**: las marcas de tiempo ISO recibidas desde el servidor ahora se muestran formateadas en hora local (`AAAA-MM-DD HH:mm`).
+
+### Corregido
+- **Sincronización Multi-Empresa de Consecutivos de Folio de Venta (`auth.rs`, `sales.rs`)**: la terminal ahora sincroniza el último consecutivo real registrado en el ERP (`erp_min_sale_seq`) para evitar colisiones de folios tras reinstalaciones o cambios de equipo, garantizando que las compras fiadas se contabilicen correctamente en la cuenta del cliente y disparen sus notificaciones.
+
+---
+
 ## [0.4.14] - 2026-12-13
 ### Cambiado
 - **Rediseño Adaptable de F10 Búsqueda de Productos para Principiantes (`SearchProductModal.tsx`)**: nueva interfaz de 2 paneles con cabecera unificada (buscador protagonista, pestañas de tipo y cambio de vista en 1 sola fila), panel lateral de **Categorías y Subcategorías en acordeón** desplegable en 1 clic (ocultable con `F2`), barra superior unificada con **Favoritos junto a Etiquetas** en chips amplios sin recortes y tarjetas más limpias con placeholder adaptable cuando el producto no tiene foto.

@@ -20,6 +20,7 @@ interface SearchProductModalProps {
 
 const STORAGE_PINNED_KEY = "pos_pinned_search_filters";
 const STORAGE_VIEW_MODE_KEY = "pos_search_view_mode";
+const STORAGE_HIDE_OUT_OF_STOCK_KEY = "pos_search_hide_out_of_stock";
 
 const DEFAULT_PINNED_FILTERS: PinnedFilter[] = [];
 
@@ -77,6 +78,7 @@ export function SearchProductModal({
   const [productsCount, setProductsCount] = useState(0);
   const [servicesCount, setServicesCount] = useState(0);
   const [bundlesCount, setBundlesCount] = useState(0);
+  const [outOfStockCount, setOutOfStockCount] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -140,6 +142,38 @@ export function SearchProductModal({
     inputRef.current?.focus();
   }, []);
 
+  // Preferencia persistente: ocultar productos agotados
+  const [hideOutOfStock, setHideOutOfStock] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_HIDE_OUT_OF_STOCK_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  const handleSetHideOutOfStock = useCallback((value: boolean) => {
+    setHideOutOfStock(value);
+    try {
+      localStorage.setItem(STORAGE_HIDE_OUT_OF_STOCK_KEY, String(value));
+    } catch {
+      // ignore
+    }
+    inputRef.current?.focus();
+  }, []);
+
+  const handleToggleHideOutOfStock = useCallback(() => {
+    setHideOutOfStock((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(STORAGE_HIDE_OUT_OF_STOCK_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    inputRef.current?.focus();
+  }, []);
+
   const inputRef = useRef<HTMLInputElement>(null);
   const tableContainerRef = useRef<HTMLDivElement>(null);
   const cardsGridRef = useRef<HTMLDivElement>(null);
@@ -187,6 +221,7 @@ export function SearchProductModal({
           typeFilter,
           category: selectedCategory || undefined,
           tag: selectedTag || undefined,
+          hideOutOfStock,
           limit: 30,
           offset,
         });
@@ -205,6 +240,7 @@ export function SearchProductModal({
           setProductsCount(res.productsCount);
           setServicesCount(res.servicesCount);
           setBundlesCount(res.bundlesCount || 0);
+          setOutOfStockCount(res.outOfStockCount ?? 0);
           setHasMore(res.hasMore);
         }
       } catch (err) {
@@ -216,7 +252,7 @@ export function SearchProductModal({
         }
       }
     },
-    [isOpen, debouncedSearch, typeFilter, selectedCategory, selectedTag]
+    [isOpen, debouncedSearch, typeFilter, selectedCategory, selectedTag, hideOutOfStock]
   );
 
   loadPageRef.current = loadPage;
@@ -254,7 +290,7 @@ export function SearchProductModal({
     if (isOpen) {
       loadPage(0, true);
     }
-  }, [isOpen, debouncedSearch, typeFilter, selectedCategory, selectedTag, loadPage]);
+  }, [isOpen, debouncedSearch, typeFilter, selectedCategory, selectedTag, hideOutOfStock, loadPage]);
 
   // Recargar categorías y etiquetas maestras desde SQLite
   const reloadTaxonomy = useCallback(async () => {
@@ -616,6 +652,15 @@ export function SearchProductModal({
         return;
       }
 
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) {
+          handleToggleHideOutOfStock();
+        }
+        return;
+      }
+
       if (
         (e.code === "Space" || e.key === " ") &&
         !e.ctrlKey &&
@@ -663,6 +708,7 @@ export function SearchProductModal({
     search,
     onClose,
     handleToggleViewMode,
+    handleToggleHideOutOfStock,
     handleClearFilters,
     handleSelectProduct,
   ]);
@@ -755,7 +801,7 @@ export function SearchProductModal({
             Compacta 3 barras en 1 para maximizar el espacio de productos.
             ==================================================================== */}
         <header className="shrink-0 px-4 py-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2.5 sm:gap-3">
-          {/* Identidad F10 + botón de panel lateral */}
+          {/* Botón de panel lateral + título del buscador */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
@@ -777,18 +823,13 @@ export function SearchProductModal({
               </kbd>
             </button>
 
-            <div className="flex items-center gap-2">
-              <span className="bg-sky-100 dark:bg-sky-950/80 text-sky-700 dark:text-sky-300 border border-sky-300 dark:border-sky-800 text-xs px-2 py-0.5 rounded-lg font-mono font-black">
-                F10
-              </span>
-              <div className="hidden lg:block leading-tight">
-                <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  Buscar Producto
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                  {totalCount} resultado{totalCount === 1 ? "" : "s"}
-                </p>
-              </div>
+            <div className="hidden lg:block leading-tight">
+              <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                Buscar Producto
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
+                {totalCount} resultado{totalCount === 1 ? "" : "s"}
+              </p>
             </div>
           </div>
 
@@ -1203,6 +1244,54 @@ export function SearchProductModal({
                     </button>
                   )}
                 </div>
+
+                {/* Toggle compacto: Ocultar / Mostrar productos agotados */}
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={hideOutOfStock}
+                  onClick={handleToggleHideOutOfStock}
+                  title={
+                    hideOutOfStock
+                      ? "Mostrando solo artículos disponibles (servicios y sin control de stock siempre visibles). Pulsa Alt+A para mostrar agotados."
+                      : "Ocultar productos con existencia en cero (servicios y sin control de stock siempre visibles). Atajo: Alt+A."
+                  }
+                  className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full border text-xs font-bold transition-all cursor-pointer shrink-0 ${
+                    hideOutOfStock
+                      ? "bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700/80 text-emerald-700 dark:text-emerald-300 shadow-2xs"
+                      : "bg-slate-50 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                      hideOutOfStock
+                        ? "bg-emerald-500 dark:bg-emerald-500"
+                        : "bg-slate-300 dark:bg-slate-600"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                        hideOutOfStock ? "translate-x-3.5" : "translate-x-0.5"
+                      }`}
+                    />
+                  </span>
+                  <span>Ocultar agotados</span>
+                  {hideOutOfStock && outOfStockCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/70 border border-amber-200 dark:border-amber-800/80 text-amber-700 dark:text-amber-300 font-mono text-[11px] leading-none">
+                      {outOfStockCount} oculto{outOfStockCount === 1 ? "" : "s"}
+                    </span>
+                  )}
+                  <kbd
+                    className={`px-1.5 py-0.5 rounded border font-mono text-[11px] leading-none ${
+                      hideOutOfStock
+                        ? "bg-white/90 dark:bg-slate-900/70 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300"
+                        : "bg-white dark:bg-slate-900/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400"
+                    }`}
+                  >
+                    Alt+A
+                  </kbd>
+                </button>
               </div>
 
               {/* Fila 2: Favoritos y Etiquetas juntos con el mismo estilo de chips amplios */}
@@ -1431,22 +1520,41 @@ export function SearchProductModal({
             >
               {products.length === 0 ? (
                 <div className="py-20 text-center text-slate-400 dark:text-slate-500 font-sans">
-                  <div className="text-4xl mb-3">🔍</div>
+                  <div className="text-4xl mb-3">
+                    {!loading && hideOutOfStock && outOfStockCount > 0 ? "📦" : "🔍"}
+                  </div>
                   <p className="font-bold text-base text-slate-700 dark:text-slate-300">
-                    {loading ? "Buscando productos…" : "No se encontraron productos coincidentes"}
+                    {loading
+                      ? "Buscando productos…"
+                      : hideOutOfStock && outOfStockCount > 0
+                      ? "No hay productos disponibles con existencia"
+                      : "No se encontraron productos coincidentes"}
                   </p>
                   <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
-                    Prueba ajustando el término de búsqueda o cambiando los filtros seleccionados.
+                    {!loading && hideOutOfStock && outOfStockCount > 0
+                      ? `Hay ${outOfStockCount} producto${outOfStockCount === 1 ? "" : "s"} agotado${outOfStockCount === 1 ? "" : "s"} oculto${outOfStockCount === 1 ? "" : "s"} por el filtro actual.`
+                      : "Prueba ajustando el término de búsqueda o cambiando los filtros seleccionados."}
                   </p>
-                  {hasActiveFilters && (
-                    <button
-                      type="button"
-                      onClick={handleClearFilters}
-                      className="mt-4 px-4 py-2 rounded-xl bg-sky-50 dark:bg-sky-950 text-sky-600 dark:text-sky-400 border border-sky-200 dark:border-sky-800 text-xs font-bold hover:bg-sky-100 transition-colors cursor-pointer shadow-xs"
-                    >
-                      Limpiar filtros aplicados
-                    </button>
-                  )}
+                  <div className="mt-4 flex items-center justify-center gap-2.5 flex-wrap">
+                    {!loading && hideOutOfStock && outOfStockCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleSetHideOutOfStock(false)}
+                        className="px-4 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors cursor-pointer shadow-xs"
+                      >
+                        Mostrar agotados ({outOfStockCount})
+                      </button>
+                    )}
+                    {hasActiveFilters && (
+                      <button
+                        type="button"
+                        onClick={handleClearFilters}
+                        className="px-4 py-2 rounded-xl bg-sky-50 dark:bg-sky-950 text-sky-600 dark:text-sky-400 border border-sky-200 dark:border-sky-800 text-xs font-bold hover:bg-sky-100 transition-colors cursor-pointer shadow-xs"
+                      >
+                        Limpiar filtros aplicados
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : viewMode === "cards" ? (
                 <>
@@ -1901,6 +2009,13 @@ export function SearchProductModal({
                 Alt+1..9
               </kbd>
               <span>Favoritos</span>
+            </span>
+
+            <span className="flex items-center gap-1.5">
+              <kbd className="px-1.5 py-0.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded text-xs font-mono font-bold text-slate-700 dark:text-slate-300 shadow-2xs">
+                Alt+A
+              </kbd>
+              <span>Agotados</span>
             </span>
 
             <span className="flex items-center gap-1.5">

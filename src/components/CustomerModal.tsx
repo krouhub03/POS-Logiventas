@@ -36,6 +36,21 @@ function parsePosDateMs(raw?: string | null): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+function formatPosDateTime(raw?: string | null): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  // Si ya viene en formato local SQLite (YYYY-MM-DD HH:MM:SS), lo mostramos tal cual sin segundos extra innecesarios
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+    return trimmed.slice(0, 16);
+  }
+  const ms = parsePosDateMs(trimmed);
+  if (!ms) return trimmed;
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function CustomerModal({
   isOpen,
   currentCustomer,
@@ -152,15 +167,20 @@ export function CustomerModal({
       .then(async ([localSales, localPayments, remote]) => {
         const mergedSales = [...localSales];
         if (remote?.creditSales?.length) {
-          const seenFolios = new Set(localSales.map((s) => s.folio));
+          const indexByFolio = new Map<string, number>();
+          mergedSales.forEach((s, idx) => indexByFolio.set(s.folio, idx));
           for (const rs of remote.creditSales) {
-            if (!seenFolios.has(rs.folio)) {
-              const remoteItems = Array.isArray(rs.items) ? rs.items : [];
+            const remoteItems = Array.isArray(rs.items) ? rs.items : [];
+            const resolvedCashierName =
+              rs.cashierName?.trim() || rs.cajaNombre?.trim() || "Otra Caja / ERP";
+            const existingIdx = indexByFolio.get(rs.folio);
+            if (existingIdx === undefined) {
+              const nextIdx = mergedSales.length;
               mergedSales.push({
-                id: -Math.abs(mergedSales.length + 1),
+                id: -Math.abs(nextIdx + 1),
                 folio: rs.folio,
                 customerId: customer.id,
-                cashierName: "Otra Caja / ERP",
+                cashierName: resolvedCashierName,
                 subtotalCents: rs.totalCents,
                 discountCents: 0,
                 taxCents: 0,
@@ -173,6 +193,19 @@ export function CustomerModal({
                 itemsCount: rs.itemsCount ?? remoteItems.length,
                 items: remoteItems,
               });
+              indexByFolio.set(rs.folio, nextIdx);
+            } else if (mergedSales[existingIdx].id < 0) {
+              // Refrescar caché remota previa con los datos recién descargados del ERP (ej. cajero real)
+              mergedSales[existingIdx] = {
+                ...mergedSales[existingIdx],
+                cashierName: resolvedCashierName,
+                totalCents: rs.totalCents,
+                creditAmountCents: rs.creditAmountCents,
+                otherPaymentsCents: Math.max(0, rs.totalCents - rs.creditAmountCents),
+                createdAt: rs.createdAt,
+                itemsCount: rs.itemsCount ?? remoteItems.length,
+                items: remoteItems,
+              };
             }
           }
           mergedSales.sort((a, b) => parsePosDateMs(b.createdAt) - parsePosDateMs(a.createdAt));
@@ -184,16 +217,21 @@ export function CustomerModal({
 
         const mergedPayments = [...localPayments];
         if (remote?.payments?.length) {
-          const seenPaymentFolios = new Set(localPayments.map((p) => p.folio));
+          const paymentIdxByFolio = new Map<string, number>();
+          mergedPayments.forEach((p, idx) => paymentIdxByFolio.set(p.folio, idx));
           for (const rp of remote.payments) {
-            if (!seenPaymentFolios.has(rp.folio)) {
+            const resolvedCashierName = rp.cashierName?.trim() || rp.cajaNombre?.trim() || null;
+            const existingIdx = paymentIdxByFolio.get(rp.folio);
+            if (existingIdx === undefined) {
+              const nextIdx = mergedPayments.length;
               mergedPayments.push({
-                id: -Math.abs(mergedPayments.length + 1),
+                id: -Math.abs(nextIdx + 1),
                 folio: rp.folio,
                 customerId: customer.id,
                 customerName: customer.name,
                 sessionId: null,
                 userId: 0,
+                cashierName: resolvedCashierName,
                 paymentMethodId: null,
                 method: rp.method,
                 amountCents: rp.amountCents,
@@ -203,6 +241,16 @@ export function CustomerModal({
                 notes: rp.notes ?? null,
                 createdAt: rp.createdAt,
               });
+              paymentIdxByFolio.set(rp.folio, nextIdx);
+            } else if (mergedPayments[existingIdx].id < 0) {
+              mergedPayments[existingIdx] = {
+                ...mergedPayments[existingIdx],
+                cashierName: resolvedCashierName,
+                method: rp.method,
+                amountCents: rp.amountCents,
+                notes: rp.notes ?? null,
+                createdAt: rp.createdAt,
+              };
             }
           }
           mergedPayments.sort((a, b) => parsePosDateMs(b.createdAt) - parsePosDateMs(a.createdAt));
@@ -1312,16 +1360,17 @@ export function CustomerModal({
                               {isExpanded ? "▼" : "►"}
                             </span>
                             <div>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <span className="font-mono font-bold text-xs text-slate-900 dark:text-white">
                                   {sale.folio}
                                 </span>
                                 <span className="text-xs text-slate-400">
-                                  {sale.createdAt}
+                                  {formatPosDateTime(sale.createdAt)}
                                 </span>
                                 {sale.cashierName && (
-                                  <span className="text-[0.7rem] bg-slate-100 dark:bg-slate-800 text-slate-500 px-1.5 py-0.2 rounded font-mono">
-                                    Cajero: {sale.cashierName}
+                                  <span className="inline-flex items-center gap-1 text-[0.7rem] bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-800/80 px-2 py-0.5 rounded-md font-medium">
+                                    <span className="text-slate-400 dark:text-sky-400/80">Cajero:</span>
+                                    <strong className="font-bold">{sale.cashierName}</strong>
                                   </span>
                                 )}
                               </div>
@@ -1431,10 +1480,17 @@ export function CustomerModal({
                                 </table>
                               </div>
 
-                              <div className="flex items-center justify-between pt-1 border-t border-slate-200 dark:border-slate-800 text-xs">
-                                <span className="text-slate-500">
-                                  Folio Ticket: <strong className="font-mono text-slate-800 dark:text-slate-200">{sale.folio}</strong>
-                                </span>
+                              <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-slate-200 dark:border-slate-800 text-xs">
+                                <div className="flex items-center gap-3 flex-wrap text-slate-500">
+                                  <span>
+                                    Folio Ticket: <strong className="font-mono text-slate-800 dark:text-slate-200">{sale.folio}</strong>
+                                  </span>
+                                  {sale.cashierName && (
+                                    <span>
+                                      Atendió: <strong className="text-slate-800 dark:text-slate-200">{sale.cashierName}</strong>
+                                    </span>
+                                  )}
+                                </div>
                                 {sale.id > 0 ? (
                                   <button
                                     type="button"
@@ -1479,16 +1535,21 @@ export function CustomerModal({
                         className="px-3.5 py-2.5 flex items-center justify-between bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
                       >
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
                               {pay.folio}
                             </span>
                             <span className="text-[0.7rem] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 px-1.5 py-0.2 rounded font-semibold">
                               {pay.method || "Efectivo"}
                             </span>
+                            {pay.cashierName && (
+                              <span className="text-[0.7rem] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 px-1.5 py-0.2 rounded font-medium">
+                                Cajero: {pay.cashierName}
+                              </span>
+                            )}
                           </div>
                           <span className="text-slate-400 text-xs block mt-0.5">
-                            {pay.createdAt} {pay.reference ? `• Ref: ${pay.reference}` : ""} {pay.notes ? `• ${pay.notes}` : ""}
+                            {formatPosDateTime(pay.createdAt)} {pay.reference ? `• Ref: ${pay.reference}` : ""} {pay.notes ? `• ${pay.notes}` : ""}
                           </span>
                         </div>
                         <div className="flex items-center gap-3">
@@ -1531,6 +1592,7 @@ export function CustomerModal({
                         type: "DEBITO" as const,
                         folio: s.folio,
                         date: s.createdAt,
+                        cashierName: s.cashierName ?? null,
                         description: `Compra a crédito (${s.itemsCount} productos)`,
                         amountCents: s.creditAmountCents,
                       })),
@@ -1539,10 +1601,11 @@ export function CustomerModal({
                         type: "CREDITO" as const,
                         folio: p.folio,
                         date: p.createdAt,
+                        cashierName: p.cashierName ?? null,
                         description: `Abono en caja (${p.method || "Efectivo"})`,
                         amountCents: p.amountCents,
                       })),
-                    ].sort((a, b) => b.date.localeCompare(a.date));
+                    ].sort((a, b) => parsePosDateMs(b.date) - parsePosDateMs(a.date));
 
                     if (movements.length === 0) {
                       return (
@@ -1568,16 +1631,21 @@ export function CustomerModal({
                             {mov.type === "DEBITO" ? "+" : "-"}
                           </span>
                           <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
                                 {mov.folio}
                               </span>
                               <span className="text-xs text-slate-500 font-sans">
                                 {mov.description}
                               </span>
+                              {mov.cashierName && (
+                                <span className="text-[0.7rem] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 px-1.5 py-0.2 rounded font-medium">
+                                  Cajero: {mov.cashierName}
+                                </span>
+                              )}
                             </div>
                             <span className="text-[0.7rem] text-slate-400 font-mono">
-                              {mov.date}
+                              {formatPosDateTime(mov.date)}
                             </span>
                           </div>
                         </div>

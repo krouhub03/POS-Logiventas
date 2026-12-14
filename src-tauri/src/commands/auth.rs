@@ -100,6 +100,7 @@ pub fn reset_terminal_settings(conn: &rusqlite::Connection) -> rusqlite::Result<
     set_setting(conn, "erp_api_url", "https://metahabi.com")?;
     set_setting(conn, "is_disconnected", "0")?;
     set_setting(conn, "last_sync_at", "")?;
+    set_setting(conn, "erp_min_sale_seq", "0")?;
     set_setting(conn, "last_sync_timestamp", "")?;
     set_setting(conn, "last_customers_sync_at", "")?;
     conn.execute(
@@ -1277,6 +1278,18 @@ pub async fn validate_terminal_session(
                 if let Ok(json) = res.json::<Value>().await {
                     let is_active = json["data"]["activo"].as_bool().unwrap_or(true);
                     let caja_estado = json["data"]["caja"]["estado"].as_str().unwrap_or("ACTIVA");
+                    if let Some(erp_seq) = json["data"]["caja"]["ultimoConsecutivoVenta"].as_i64() {
+                        if erp_seq > 0 {
+                            if let Ok(conn) = db.conn() {
+                                let current_min = get_setting(&conn, "erp_min_sale_seq")
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                    .unwrap_or(0);
+                                if erp_seq > current_min {
+                                    let _ = set_setting(&conn, "erp_min_sale_seq", &erp_seq.to_string());
+                                }
+                            }
+                        }
+                    }
                     if !is_active || caja_estado != "ACTIVA" {
                         let _ = try_silent_reconnect(&db).await;
                     }

@@ -28,12 +28,13 @@ export interface Product {
   components?: ProductComponent[];
 }
 
-/** Parámetros para la búsqueda paginada y progresiva de productos/servicios/combos (F10). */
+/** Parámetros para la búsqueda paginada y progresiva de productos/servicios/combos. */
 export interface ProductSearchPagedInput {
   query?: string;
   typeFilter?: "all" | "products" | "services" | "bundles";
   category?: string | null;
   tag?: string | null;
+  hideOutOfStock?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -45,6 +46,7 @@ export interface ProductSearchPagedResult {
   productsCount: number;
   servicesCount: number;
   bundlesCount: number;
+  outOfStockCount: number;
   hasMore: boolean;
 }
 
@@ -689,6 +691,8 @@ export interface UpdateCustomerInput {
 export interface RemoteCustomerCreditSale {
   id: string;
   folio: string;
+  cashierName?: string | null;
+  cajaNombre?: string | null;
   totalCents: number;
   creditAmountCents: number;
   createdAt: string;
@@ -700,6 +704,8 @@ export interface RemoteCustomerCreditSale {
 export interface RemoteCustomerPayment {
   id: string;
   folio: string;
+  cashierName?: string | null;
+  cajaNombre?: string | null;
   amountCents: number;
   method: string;
   createdAt: string;
@@ -732,6 +738,7 @@ export interface CustomerPayment {
   customerName: string;
   sessionId?: number | null;
   userId: number;
+  cashierName?: string | null;
   paymentMethodId?: string | null;
   method?: string | null;
   amountCents: number;

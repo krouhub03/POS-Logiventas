@@ -472,6 +472,29 @@ pub fn list_products(db: State<'_, Db>, search: Option<String>) -> AppResult<Vec
 }
 
 /// Búsqueda paginada y optimizada de productos, servicios y combos con filtros y conteos dinámicos.
+const IS_IN_STOCK_SQL: &str = "(
+    p.is_service = 1
+    OR p.controls_stock = 0
+    OR (p.is_bundle = 0 AND p.stock > 0)
+    OR (
+        p.is_bundle = 1
+        AND EXISTS (
+            SELECT 1 FROM product_components pc
+            JOIN products ch ON ch.id = pc.child_product_id
+            WHERE pc.parent_product_id = p.id
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM product_components pc
+            JOIN products ch ON ch.id = pc.child_product_id
+            WHERE pc.parent_product_id = p.id
+              AND pc.quantity > 0
+              AND ch.is_service = 0
+              AND ch.controls_stock = 1
+              AND ch.stock < pc.quantity
+        )
+    )
+)";
+
 /// Soporta búsqueda insensible a mayúsculas, minúsculas y tildes en nombres, códigos y categorías.
 #[tauri::command]
 pub fn search_products_paged(
@@ -479,11 +502,18 @@ pub fn search_products_paged(
     input: ProductSearchPagedInput,
 ) -> AppResult<ProductSearchPagedResult> {
     let conn = db.read_conn()?;
+    search_products_paged_in_conn(&conn, input)
+}
 
+pub(crate) fn search_products_paged_in_conn(
+    conn: &rusqlite::Connection,
+    input: ProductSearchPagedInput,
+) -> AppResult<ProductSearchPagedResult> {
     let limit = input.limit.unwrap_or(30).clamp(1, 200) as i64;
     let offset = input.offset.unwrap_or(0) as i64;
+    let hide_out_of_stock = input.hide_out_of_stock.unwrap_or(false);
 
-    // 1. Construir condiciones WHERE base (sin filtro de tipo para obtener conteos globales)
+    // 1. Construir condiciones WHERE base (sin filtro de tipo ni agotados para calcular out_of_stock_count exacto)
     let mut base_conditions = vec!["p.active = 1".to_string()];
     let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -536,9 +566,32 @@ pub fn search_products_paged(
         }
     }
 
+    let type_filter = input.type_filter.as_deref().unwrap_or("all");
+
+    // 2. Calcular cuántos productos están agotados para el conjunto filtrado actual
+    let oos_type_clause = match type_filter {
+        "products" => " AND p.is_service = 0 AND p.is_bundle = 0",
+        "services" => " AND p.is_service = 1",
+        "bundles" => " AND p.is_bundle = 1",
+        _ => "",
+    };
+    let pre_stock_where_sql = base_conditions.join(" AND ");
+    let oos_sql = format!(
+        "SELECT COALESCE(SUM(CASE WHEN NOT {IS_IN_STOCK_SQL} THEN 1 ELSE 0 END), 0) \
+         FROM {PRODUCT_FROM} \
+         WHERE {pre_stock_where_sql}{oos_type_clause}"
+    );
+    let out_of_stock_count: i64 = conn
+        .prepare(&oos_sql)?
+        .query_row(rusqlite::params_from_iter(base_params.iter()), |r| r.get(0))?;
+
+    if hide_out_of_stock {
+        base_conditions.push(IS_IN_STOCK_SQL.to_string());
+    }
+
     let base_where_sql = base_conditions.join(" AND ");
 
-    // 2. Ejecutar conteos en una sola consulta rápida (incluyendo combos)
+    // 3. Ejecutar conteos en una sola consulta rápida (incluyendo combos)
     let count_sql = format!(
         "SELECT \
             COUNT(*), \
@@ -556,7 +609,6 @@ pub fn search_products_paged(
     )?;
 
     // Determinar total_count según el type_filter
-    let type_filter = input.type_filter.as_deref().unwrap_or("all");
     let total_count = match type_filter {
         "products" => products_count,
         "services" => services_count,
@@ -564,7 +616,7 @@ pub fn search_products_paged(
         _ => all_count,
     };
 
-    // 3. Construir consulta paginada de ítems
+    // 4. Construir consulta paginada de ítems
     let mut item_conditions = base_conditions;
     let mut item_params = base_params;
 
@@ -592,9 +644,9 @@ pub fn search_products_paged(
         .query_map(rusqlite::params_from_iter(item_params.iter()), map_product)?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // 4. Enriquecer combos solo para los ítems devueltos en esta página
+    // 5. Enriquecer combos solo para los ítems devueltos en esta página
     for p in &mut items {
-        enrich_bundle_product(&conn, p);
+        enrich_bundle_product(conn, p);
     }
 
     let has_more = (offset + items.len() as i64) < total_count;
@@ -605,6 +657,7 @@ pub fn search_products_paged(
         products_count,
         services_count,
         bundles_count,
+        out_of_stock_count,
         has_more,
     })
 }
@@ -1906,6 +1959,92 @@ mod tests {
                 .collect()
         };
         assert_eq!(matched_ids, vec![11], "Solo PAN-2 tiene la etiqueta exacta Pan; PAN-3 (Empanada) no debe coincidir");
+    }
+
+    #[test]
+    fn test_search_products_paged_hide_out_of_stock_handles_physical_services_and_bundles() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let conn = db.conn().unwrap();
+
+        // 1. Físico con stock (visible siempre)
+        conn.execute(
+            "INSERT INTO products (id, sku, name, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active)
+             VALUES (101, 'BEB-1', 'CANADA DRY 1.5L', 'pza', 500000, 350000, 23.0, 0, 0, 1, 1)",
+            [],
+        ).unwrap();
+        // 2. Físico agotado (oculto cuando hide_out_of_stock = true)
+        conn.execute(
+            "INSERT INTO products (id, sku, name, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active)
+             VALUES (102, 'BEB-2', 'CANADA DRY 1.75L', 'pza', 300000, 200000, 0.0, 0, 0, 1, 1)",
+            [],
+        ).unwrap();
+        // 3. Servicio con stock 0 (visible siempre)
+        conn.execute(
+            "INSERT INTO products (id, sku, name, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active)
+             VALUES (103, 'SRV-1', 'CANADA DOMICILIO', 'srv', 400000, 0, 0.0, 1, 0, 0, 1)",
+            [],
+        ).unwrap();
+        // 4. Físico sin control de stock (visible siempre)
+        conn.execute(
+            "INSERT INTO products (id, sku, name, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active)
+             VALUES (104, 'GEN-1', 'CANADA BOLSA', 'pza', 10000, 5000, 0.0, 0, 0, 0, 1)",
+            [],
+        ).unwrap();
+        // 5. Combo agotado (requiere 2x BEB-2 que tiene 0)
+        conn.execute(
+            "INSERT INTO products (id, sku, name, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active)
+             VALUES (105, 'CMB-1', 'CANADA COMBO AGOTADO', 'pza', 550000, 400000, 0.0, 0, 1, 1, 1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO product_components (parent_product_id, child_product_id, quantity, order_index)
+             VALUES (105, 102, 2.0, 0)",
+            [],
+        ).unwrap();
+        // 6. Combo disponible (requiere 2x BEB-1 que tiene 23)
+        conn.execute(
+            "INSERT INTO products (id, sku, name, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active)
+             VALUES (106, 'CMB-2', 'CANADA COMBO DISPONIBLE', 'pza', 900000, 700000, 0.0, 0, 1, 1, 1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO product_components (parent_product_id, child_product_id, quantity, order_index)
+             VALUES (106, 101, 2.0, 0)",
+            [],
+        ).unwrap();
+
+        // Con hide_out_of_stock = false: aparecen los 6, y out_of_stock_count = 2 (102 y 105)
+        let res_all = search_products_paged_in_conn(
+            &conn,
+            ProductSearchPagedInput {
+                query: Some("canada".into()),
+                hide_out_of_stock: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res_all.total_count, 6);
+        assert_eq!(res_all.out_of_stock_count, 2);
+
+        // Con hide_out_of_stock = true: aparecen 4 (101, 103, 104, 106) y out_of_stock_count sigue siendo 2
+        let res_in_stock = search_products_paged_in_conn(
+            &conn,
+            ProductSearchPagedInput {
+                query: Some("canada".into()),
+                hide_out_of_stock: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res_in_stock.total_count, 4);
+        assert_eq!(res_in_stock.out_of_stock_count, 2);
+        let ids: Vec<i64> = res_in_stock.items.iter().map(|p| p.id).collect();
+        assert!(ids.contains(&101));
+        assert!(!ids.contains(&102));
+        assert!(ids.contains(&103));
+        assert!(ids.contains(&104));
+        assert!(!ids.contains(&105));
+        assert!(ids.contains(&106));
     }
 }
 

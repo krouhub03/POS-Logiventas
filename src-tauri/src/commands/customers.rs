@@ -67,6 +67,10 @@ pub struct RemoteCustomerCreditSaleDto {
     #[serde(default)]
     pub folio: String,
     #[serde(default)]
+    pub cashier_name: Option<String>,
+    #[serde(default)]
+    pub caja_nombre: Option<String>,
+    #[serde(default)]
     pub total_cents: i64,
     #[serde(default)]
     pub credit_amount_cents: i64,
@@ -87,6 +91,10 @@ pub struct RemoteCustomerPaymentDto {
     pub id: String,
     #[serde(default)]
     pub folio: String,
+    #[serde(default)]
+    pub cashier_name: Option<String>,
+    #[serde(default)]
+    pub caja_nombre: Option<String>,
     #[serde(default)]
     pub amount_cents: i64,
     #[serde(default)]
@@ -135,6 +143,7 @@ pub struct CustomerPaymentDto {
     pub customer_name: String,
     pub session_id: Option<i64>,
     pub user_id: i64,
+    pub cashier_name: Option<String>,
     pub payment_method_id: Option<String>,
     pub method: Option<String>,
     pub amount_cents: i64,
@@ -658,12 +667,13 @@ fn load_customer_payment_by_id(
     payment_id: i64,
 ) -> Result<CustomerPaymentDto, String> {
     conn.query_row(
-        "SELECT cp.id, cp.folio, cp.customer_id, c.name, cp.session_id, cp.user_id, \
+        "SELECT cp.id, cp.folio, cp.customer_id, c.name, cp.session_id, cp.user_id, u.full_name, \
                 cp.payment_method_id, COALESCE(pm.name, cp.method_name, 'Efectivo'), cp.amount_cents, \
                 cp.previous_balance_cents, cp.new_balance_cents, cp.reference, cp.notes, \
                 COALESCE(datetime(cp.created_at, 'localtime'), cp.created_at) \
          FROM customer_payments cp \
          JOIN customers c ON c.id = cp.customer_id \
+         LEFT JOIN users u ON u.id = cp.user_id \
          LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id \
          WHERE cp.id = ?1",
         params![payment_id],
@@ -675,14 +685,15 @@ fn load_customer_payment_by_id(
                 customer_name: r.get(3)?,
                 session_id: r.get(4)?,
                 user_id: r.get(5)?,
-                payment_method_id: r.get(6)?,
-                method: r.get(7)?,
-                amount_cents: r.get(8)?,
-                previous_balance_cents: r.get(9)?,
-                new_balance_cents: r.get(10)?,
-                reference: r.get(11)?,
-                notes: r.get(12)?,
-                created_at: r.get(13)?,
+                cashier_name: r.get(6)?,
+                payment_method_id: r.get(7)?,
+                method: r.get(8)?,
+                amount_cents: r.get(9)?,
+                previous_balance_cents: r.get(10)?,
+                new_balance_cents: r.get(11)?,
+                reference: r.get(12)?,
+                notes: r.get(13)?,
+                created_at: r.get(14)?,
             })
         },
     )
@@ -937,15 +948,14 @@ pub fn record_customer_payment_in_conn(
         )
         .unwrap_or_else(|_| ("now".into(), "".into()));
 
-    // Resolver erp_user_id del cajero si existe
-    let erp_user_id: Option<String> = tx
+    // Resolver erp_user_id y nombre del cajero si existe
+    let (erp_user_id, cashier_name): (Option<String>, Option<String>) = tx
         .query_row(
-            "SELECT erp_user_id FROM users WHERE id = ?1",
+            "SELECT erp_user_id, full_name FROM users WHERE id = ?1",
             params![resolved_user_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .ok()
-        .flatten();
+        .unwrap_or((None, None));
 
     // 6. Encolar en sync_queue para reportar el ingreso a tesorería en el ERP
     let sync_payload = serde_json::json!({
@@ -989,6 +999,7 @@ pub fn record_customer_payment_in_conn(
         customer_name,
         session_id: Some(active_shift_id),
         user_id: resolved_user_id,
+        cashier_name,
         payment_method_id: resolved_pm_id.or(input.payment_method_id),
         method: Some(resolved_pm_name),
         amount_cents: input.amount_cents,
@@ -1008,11 +1019,12 @@ pub async fn get_customer_payments(
     let conn = db.read_conn().map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
-            "SELECT cp.id, cp.folio, cp.customer_id, c.name, cp.session_id, cp.user_id, \
+            "SELECT cp.id, cp.folio, cp.customer_id, c.name, cp.session_id, cp.user_id, u.full_name, \
                     cp.payment_method_id, COALESCE(pm.name, cp.method_name, 'Efectivo'), cp.amount_cents, cp.previous_balance_cents, \
                     cp.new_balance_cents, cp.reference, cp.notes, COALESCE(datetime(cp.created_at, 'localtime'), cp.created_at) \
              FROM customer_payments cp \
              JOIN customers c ON c.id = cp.customer_id \
+             LEFT JOIN users u ON u.id = cp.user_id \
              LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id \
              WHERE cp.customer_id = ?1 \
              ORDER BY cp.created_at DESC, cp.id DESC LIMIT 50",
@@ -1028,14 +1040,15 @@ pub async fn get_customer_payments(
                 customer_name: r.get(3)?,
                 session_id: r.get(4)?,
                 user_id: r.get(5)?,
-                payment_method_id: r.get(6)?,
-                method: r.get(7)?,
-                amount_cents: r.get(8)?,
-                previous_balance_cents: r.get(9)?,
-                new_balance_cents: r.get(10)?,
-                reference: r.get(11)?,
-                notes: r.get(12)?,
-                created_at: r.get(13)?,
+                cashier_name: r.get(6)?,
+                payment_method_id: r.get(7)?,
+                method: r.get(8)?,
+                amount_cents: r.get(9)?,
+                previous_balance_cents: r.get(10)?,
+                new_balance_cents: r.get(11)?,
+                reference: r.get(12)?,
+                notes: r.get(13)?,
+                created_at: r.get(14)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1059,6 +1072,19 @@ pub async fn get_customer_payments(
                     if let Ok(rp) = serde_json::from_value::<RemoteCustomerPaymentDto>(rp_val.clone()) {
                         if !rp.folio.is_empty() && !seen_folios.contains(&rp.folio) {
                             seen_folios.insert(rp.folio.clone());
+                            let remote_cashier = rp
+                                .cashier_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    rp.caja_nombre
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                });
                             list.push(CustomerPaymentDto {
                                 id: -((list.len() as i64) + 1),
                                 folio: rp.folio,
@@ -1066,6 +1092,7 @@ pub async fn get_customer_payments(
                                 customer_name: customer_name.clone(),
                                 session_id: None,
                                 user_id: 0,
+                                cashier_name: remote_cashier,
                                 payment_method_id: None,
                                 method: Some(if rp.method.is_empty() { "Efectivo".to_string() } else { rp.method }),
                                 amount_cents: rp.amount_cents,
@@ -1252,11 +1279,25 @@ pub fn get_customer_credit_sales_in_conn(
                         if !rs.folio.is_empty() && !seen_folios.contains(&rs.folio) {
                             seen_folios.insert(rs.folio.clone());
                             let items_len = rs.items.len() as i64;
+                            let resolved_cashier = rs
+                                .cashier_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    rs.caja_nombre
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                })
+                                .or_else(|| Some("Otra Caja / ERP".to_string()));
                             sales.push(CustomerCreditSaleDto {
                                 id: -((sales.len() as i64) + 1),
                                 folio: rs.folio,
                                 customer_id,
-                                cashier_name: Some("Otra Caja / ERP".to_string()),
+                                cashier_name: resolved_cashier,
                                 subtotal_cents: rs.total_cents,
                                 discount_cents: 0,
                                 tax_cents: 0,
@@ -2233,6 +2274,64 @@ mod tests {
             },
         );
         assert!(double_err.is_err(), "No debe permitir doble cobro tras sincronizar el abono");
+    }
+
+    #[test]
+    fn test_get_customer_credit_sales_preserves_remote_cashier_name() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let conn = db.conn().unwrap();
+
+        conn.execute(
+            "INSERT INTO customers (id, erp_id, name, credit_limit_cents, current_balance_cents, active)
+             VALUES (91, 'erp-cust-91', 'PAULA', 65000000, 1500000, 1)",
+            [],
+        )
+        .unwrap();
+
+        let cached = serde_json::json!({
+            "currentBalanceCents": 1500000,
+            "creditLimitCents": 65000000,
+            "isCreditBlocked": false,
+            "creditSales": [
+                {
+                    "id": "ing-1",
+                    "folio": "CAJA-02-008321",
+                    "cashierName": "Cigarreria MG",
+                    "cajaNombre": "CAJA 2",
+                    "totalCents": 450000,
+                    "creditAmountCents": 450000,
+                    "createdAt": "2026-12-06T23:18:46.000Z",
+                    "concepto": "Venta POS",
+                    "itemsCount": 1,
+                    "items": []
+                },
+                {
+                    "id": "ing-2",
+                    "folio": "CAJA-02-008320",
+                    "cashierName": null,
+                    "cajaNombre": "CAJA 2",
+                    "totalCents": 1050000,
+                    "creditAmountCents": 1050000,
+                    "createdAt": "2026-12-06T22:18:46.000Z",
+                    "concepto": "Venta POS",
+                    "itemsCount": 2,
+                    "items": []
+                }
+            ],
+            "payments": []
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('customer_remote_movements_91', ?1)",
+            params![cached.to_string()],
+        )
+        .unwrap();
+
+        let sales = get_customer_credit_sales_in_conn(&conn, 91, Some(20)).unwrap();
+        assert_eq!(sales.len(), 2);
+        assert_eq!(sales[0].folio, "CAJA-02-008321");
+        assert_eq!(sales[0].cashier_name.as_deref(), Some("Cigarreria MG"));
+        assert_eq!(sales[1].folio, "CAJA-02-008320");
+        assert_eq!(sales[1].cashier_name.as_deref(), Some("CAJA 2"));
     }
 }
 
