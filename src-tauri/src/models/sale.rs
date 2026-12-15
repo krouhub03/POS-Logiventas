@@ -11,6 +11,7 @@ pub struct CartItemInput {
     pub quantity: f64,
     pub unit_price_cents: i64,
     pub tax_rate_bp: Option<i64>,
+    pub impoconsumo_rate_bp: Option<i64>,
     pub tax_fixed_cents: Option<i64>,
     pub discount_cents: Option<i64>,
 }
@@ -32,6 +33,9 @@ pub struct CreateSaleInput {
     pub payments: Vec<PaymentInput>,
     #[serde(default)]
     pub client_tx_id: Option<String>,
+    /// Tipo de documento electrónico solicitado en caja: 'DE_POS' (default) o 'FEV'
+    #[serde(default)]
+    pub dian_doc_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +138,18 @@ pub struct SaleReceipt {
     #[serde(default)]
     pub returns: Vec<SaleReturnDto>,
     pub created_at: String,
+    #[serde(default)]
+    pub dian_doc_type: Option<String>,
+    #[serde(default)]
+    pub dian_status: Option<String>,
+    #[serde(default)]
+    pub cufe_or_cude: Option<String>,
+    #[serde(default)]
+    pub qr_url: Option<String>,
+    #[serde(default)]
+    pub dian_validated_at: Option<String>,
+    #[serde(default)]
+    pub is_contingency: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -121,6 +121,7 @@ pub fn run() {
             commands::auth::reconnect_terminal,
             commands::auth::disconnect_terminal_temporarily,
             commands::sales::create_sale,
+            commands::sales::emit_sale_dian_or_contingency,
             commands::sales::get_last_sale,
             commands::sales::get_today_summary,
             commands::sales::list_recent_sales,

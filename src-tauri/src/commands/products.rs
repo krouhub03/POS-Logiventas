@@ -11,7 +11,7 @@ use crate::models::product::{
 
 const PRODUCT_COLUMNS: &str = "p.id, p.sku, p.barcode, p.name, p.category_id, p.unit, p.price_cents, p.cost_cents, \
      p.tax_rate_bp, p.stock, p.min_stock, p.is_service, p.active, p.controls_stock, p.allow_negative_stock, p.is_bundle, p.tags, p.tax_fixed_cents, c.name, \
-     p.image_url, p.image_local_path, p.image_hash, p.image_sync_status, p.wholesale_price_cents, p.max_stock";
+     p.image_url, p.image_local_path, p.image_hash, p.image_sync_status, p.wholesale_price_cents, p.max_stock, p.impoconsumo_rate_bp";
 const PRODUCT_FROM: &str = "products p LEFT JOIN categories c ON c.id = p.category_id";
 
 /// Existencia máxima admitida por producto en una sola bodega.
@@ -127,6 +127,7 @@ fn map_product(r: &Row<'_>) -> rusqlite::Result<Product> {
     let image_sync_status: Option<String> = r.get(22).ok();
     let wholesale_price_cents: i64 = r.get(23).unwrap_or(0);
     let max_stock: f64 = r.get(24).unwrap_or(0.0);
+    let impoconsumo_rate_bp: i64 = r.get(25).unwrap_or(0);
 
     Ok(Product {
         id,
@@ -140,6 +141,7 @@ fn map_product(r: &Row<'_>) -> rusqlite::Result<Product> {
         wholesale_price_cents,
         cost_cents,
         tax_rate_bp,
+        impoconsumo_rate_bp,
         stock,
         min_stock,
         max_stock,
@@ -743,6 +745,7 @@ pub fn create_product(db: State<'_, Db>, input: NewProduct) -> AppResult<Product
     let allow_negative_stock = false;
     let tags_val = input.tags.as_deref().unwrap_or("").trim().to_string();
     let tax_fixed_cents = input.tax_fixed_cents.unwrap_or(0);
+    let impoconsumo_rate_bp = input.impoconsumo_rate_bp.unwrap_or(0).max(0);
 
     let mut conn = db.conn()?;
     let tx = conn.transaction()?;
@@ -761,8 +764,8 @@ pub fn create_product(db: State<'_, Db>, input: NewProduct) -> AppResult<Product
         "INSERT INTO products (sku, barcode, name, category_id, unit, price_cents, cost_cents, \
          tax_rate_bp, stock, min_stock, is_service, active, needs_erp_upload, \
          controls_stock, allow_negative_stock, is_bundle, tags, tax_fixed_cents, \
-         image_url, image_local_path, image_hash, image_sync_status, wholesale_price_cents, max_stock) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+         image_url, image_local_path, image_hash, image_sync_status, wholesale_price_cents, max_stock, impoconsumo_rate_bp) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             input.sku.trim(),
             barcode_clean,
@@ -786,6 +789,7 @@ pub fn create_product(db: State<'_, Db>, input: NewProduct) -> AppResult<Product
             image_sync_status,
             wholesale_price_cents,
             max_stock,
+            impoconsumo_rate_bp,
         ],
     )?;
 
@@ -863,7 +867,9 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
     let controls_stock = !is_service;
     let allow_negative_stock = false;
     let tags_val = input.tags.as_deref().unwrap_or("").trim().to_string();
-    let tax_fixed_cents = input.tax_fixed_cents.unwrap_or(0);
+    // P1 / P2: Preservar tax_fixed_cents e impoconsumo_rate_bp existentes cuando el frontend envía None
+    let tax_fixed_cents_opt = input.tax_fixed_cents.map(|v| v.max(0));
+    let impoconsumo_rate_bp_opt = input.impoconsumo_rate_bp.map(|v| v.max(0));
 
     let stock = if !controls_stock || is_bundle { 0.0 } else { input.stock.unwrap_or(0.0).max(0.0) };
     validate_stock_quantity(stock, "Existencia")?;
@@ -912,10 +918,12 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
          sku = ?1, barcode = ?2, name = ?3, category_id = ?4, unit = ?5, \
          price_cents = ?6, cost_cents = ?7, tax_rate_bp = ?8, stock = ?9, \
          min_stock = ?10, is_service = ?11, active = ?12, needs_erp_upload = 1, \
-         controls_stock = ?13, allow_negative_stock = ?14, is_bundle = ?15, tags = ?16, tax_fixed_cents = ?17, \
+         controls_stock = ?13, allow_negative_stock = ?14, is_bundle = ?15, tags = ?16, \
+         tax_fixed_cents = COALESCE(?17, tax_fixed_cents), \
          wholesale_price_cents = ?18, max_stock = ?19, \
+         impoconsumo_rate_bp = COALESCE(?20, impoconsumo_rate_bp), \
          updated_at = datetime('now') \
-         WHERE id = ?20",
+         WHERE id = ?21",
         params![
             input.sku.trim(),
             barcode_clean,
@@ -933,9 +941,10 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
             if allow_negative_stock { 1 } else { 0 },
             if is_bundle { 1 } else { 0 },
             tags_val,
-            tax_fixed_cents,
+            tax_fixed_cents_opt,
             wholesale_price_cents,
             max_stock,
+            impoconsumo_rate_bp_opt,
             input.id,
         ],
     )?;

@@ -11,6 +11,7 @@ export interface Product {
   wholesalePriceCents?: number;
   costCents: number;
   taxRateBp: number;
+  impoconsumoRateBp?: number;
   stock: number;
   minStock: number;
   maxStock?: number;
@@ -107,6 +108,7 @@ export interface NewProduct {
   wholesalePriceCents?: number;
   costCents?: number;
   taxRateBp?: number;
+  impoconsumoRateBp?: number;
   stock?: number;
   minStock?: number;
   maxStock?: number;
@@ -133,6 +135,7 @@ export interface UpdateProductInput {
   wholesalePriceCents?: number;
   costCents?: number;
   taxRateBp?: number;
+  impoconsumoRateBp?: number;
   stock?: number;
   minStock?: number;
   maxStock?: number;
@@ -313,6 +316,7 @@ export interface CartItemInput {
   quantity: number;
   unitPriceCents: number;
   taxRateBp?: number;
+  impoconsumoRateBp?: number;
   taxFixedCents?: number;
   discountCents?: number;
 }
@@ -329,6 +333,7 @@ export interface CreateSaleInput {
   items: CartItemInput[];
   payments: PaymentInput[];
   clientTxId?: string;
+  dianDocType?: "DE_POS" | "FEV";
 }
 
 export interface SaleItemDto {
@@ -411,6 +416,12 @@ export interface SaleReceipt {
   payments: SalePaymentDto[];
   returns: SaleReturnDto[];
   createdAt: string;
+  dianDocType?: "DE_POS" | "FEV" | string | null;
+  dianStatus?: string | null;
+  cufeOrCude?: string | null;
+  qrUrl?: string | null;
+  dianValidatedAt?: string | null;
+  isContingency?: boolean;
 }
 
 export interface SaleSummaryItem {

@@ -204,6 +204,8 @@ export const api = {
   sales: {
     create: (input: CreateSaleInput) =>
       invoke<SaleReceipt>("create_sale", { input }),
+    emitDianOrContingency: (saleId: number) =>
+      invoke<SaleReceipt>("emit_sale_dian_or_contingency", { saleId }),
     getLast: () => invoke<SaleReceipt | null>("get_last_sale"),
     getTodaySummary: () => invoke<TodaySalesSummary>("get_today_summary"),
     listRecent: (params?: { query?: string; statusFilter?: string; limit?: number }) =>

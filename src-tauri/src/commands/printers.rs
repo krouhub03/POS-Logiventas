@@ -877,6 +877,54 @@ pub fn build_sale_escpos_payload_from_receipt(
     payload.extend_from_slice(separator.as_bytes());
     payload.push(b'\n');
 
+    // Bloque Legal DIAN (Res. Única 000227/2025 — DE-POS 1.0 / FEV 1.9 / Contingencia Tipo 03)
+    let has_dian_qr = receipt.qr_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let has_cufe = receipt.cufe_or_cude.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    if has_dian_qr || has_cufe || receipt.is_contingency {
+        payload.extend_from_slice(b"\x1B\x61\x01"); // Centrado
+        let doc_title = if receipt.is_contingency {
+            "CONTINGENCIA TIPO 03 (PLAZO 48H DIAN)"
+        } else if receipt.dian_doc_type.as_deref() == Some("FEV") {
+            "FACTURA ELECTRONICA DE VENTA"
+        } else {
+            "DOCUMENTO EQUIVALENTE ELECTRONICO POS"
+        };
+        payload.extend_from_slice(b"\x1B\x45\x01");
+        payload.extend_from_slice(&encode_escpos_text(doc_title));
+        payload.extend_from_slice(b"\x1B\x45\x00\n");
+
+        if receipt.is_contingency {
+            payload.extend_from_slice(&encode_escpos_text(
+                "Emitido en contingencia tecnologica.\nTransmision a DIAN dentro de las proximas 48h.\n",
+            ));
+        }
+
+        if let Some(ref qr) = receipt.qr_url {
+            if !qr.trim().is_empty() {
+                append_escpos_qr_code(&mut payload, qr.trim());
+                payload.push(b'\n');
+            }
+        }
+
+        if let Some(ref cufe) = receipt.cufe_or_cude {
+            if !cufe.trim().is_empty() {
+                let label = if receipt.dian_doc_type.as_deref() == Some("FEV") { "CUFE:" } else { "CUDE:" };
+                payload.extend_from_slice(&encode_escpos_text(&format!("{}\n", label)));
+                for chunk in cufe.as_bytes().chunks(col_width.max(24)) {
+                    if let Ok(s) = std::str::from_utf8(chunk) {
+                        payload.extend_from_slice(&encode_escpos_text(s));
+                        payload.push(b'\n');
+                    }
+                }
+            }
+        }
+
+        payload.extend_from_slice(&encode_escpos_text("Software: Metahabi POS/ERP\n"));
+        payload.extend_from_slice(b"\x1B\x61\x00");
+        payload.extend_from_slice(separator.as_bytes());
+        payload.push(b'\n');
+    }
+
     // Pie de página centrado
     payload.extend_from_slice(b"\x1B\x61\x01");
     for line in cfg.footer_text.split('\n') {
@@ -890,6 +938,29 @@ pub fn build_sale_escpos_payload_from_receipt(
 
     append_feed_and_cut(&mut payload, auto_cut);
     payload
+}
+
+/// Genera comandos ESC/POS nativos de código QR (`GS ( k`, `0x1D 0x28 0x6B`) — Model 2, módulo 4, corrección M.
+/// Cumple con el estándar térmico requerido por Art. 19/20 Res. 000165/2023 (Res. Única 000227/2025).
+pub fn append_escpos_qr_code(payload: &mut Vec<u8>, data: &str) {
+    let bytes = data.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    // 1. Seleccionar Modelo 2: GS ( k pL=4 pH=0 cn=49 fn=65 n1=50 n2=0
+    payload.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00]);
+    // 2. Tamaño de módulo (4 dots): GS ( k pL=3 pH=0 cn=49 fn=67 n=4
+    payload.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x43, 0x04]);
+    // 3. Nivel de corrección de error M (49): GS ( k pL=3 pH=0 cn=49 fn=69 n=49
+    payload.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x45, 0x31]);
+    // 4. Almacenar datos en buffer QR: pL, pH = len + 3
+    let store_len = bytes.len() + 3;
+    let p_l = (store_len & 0xFF) as u8;
+    let p_h = ((store_len >> 8) & 0xFF) as u8;
+    payload.extend_from_slice(&[0x1D, 0x28, 0x6B, p_l, p_h, 0x31, 0x50, 0x30]);
+    payload.extend_from_slice(bytes);
+    // 5. Imprimir símbolo QR almacenado: GS ( k pL=3 pH=0 cn=49 fn=81 m=48
+    payload.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x51, 0x30]);
 }
 
 /// Imprime un comprobante de venta local en la impresora térmica configurada (ESC/POS).
@@ -2036,6 +2107,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: None,
@@ -2045,6 +2117,7 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 1500000, // $15,000.00
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2226,6 +2299,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: None,
@@ -2235,6 +2309,7 @@ mod tests {
                     quantity: 2.0,
                     unit_price_cents: 500000, // $5,000 c/u
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(100000), // $1,000 desc
                 }],
@@ -2294,6 +2369,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: Some(12),
                 items: vec![CartItemInput {
                     product_id: None,
@@ -2303,6 +2379,7 @@ mod tests {
                     quantity: 2.0,
                     unit_price_cents: 1000000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],

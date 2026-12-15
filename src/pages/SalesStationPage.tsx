@@ -27,6 +27,7 @@ interface CartLine {
   unitPriceCents: number;
   quantity: number;
   taxRateBp: number;
+  impoconsumoRateBp?: number;
   taxFixedCents?: number;
   subtotalCents: number;
   taxCents: number;
@@ -135,7 +136,7 @@ function getInitialTickets(): TicketTab[] {
                     const qty = l.currentStock;
                     const subtotal = Math.round(l.unitPriceCents * qty);
                     const fixedTax = Math.round((l.taxFixedCents || 0) * qty);
-                    const tax = calculateTaxCents(subtotal, l.taxRateBp) + fixedTax;
+                    const tax = calculateTaxCents(subtotal, l.taxRateBp) + calculateTaxCents(subtotal, l.impoconsumoRateBp || 0) + fixedTax;
                     return {
                       ...l,
                       quantity: qty,
@@ -364,7 +365,7 @@ export function SalesStationPage({
                   changed = true;
                   const newSubtotal = Math.round(line.unitPriceCents * clampedQty);
                   const fixedTax = Math.round((line.taxFixedCents || 0) * clampedQty);
-                  const newTax = calculateTaxCents(newSubtotal, line.taxRateBp) + fixedTax;
+                  const newTax = calculateTaxCents(newSubtotal, line.taxRateBp) + calculateTaxCents(newSubtotal, line.impoconsumoRateBp || 0) + fixedTax;
                   nextLines.push({
                     ...line,
                     quantity: clampedQty,
@@ -863,7 +864,7 @@ export function SalesStationPage({
 
       const newSubtotal = Math.round(activeUnitPrice * newQty);
       const fixedTax = Math.round((existing.taxFixedCents || 0) * newQty);
-      const newTax = calculateTaxCents(newSubtotal, existing.taxRateBp) + fixedTax;
+      const newTax = calculateTaxCents(newSubtotal, existing.taxRateBp) + calculateTaxCents(newSubtotal, existing.impoconsumoRateBp || 0) + fixedTax;
       const newTotal = newSubtotal + newTax;
 
       updatedLines[existingIndex] = {
@@ -888,10 +889,11 @@ export function SalesStationPage({
       return true;
     } else {
       const prodTaxFixed = product.taxFixedCents || 0;
+      const prodImpoconsumoBp = product.impoconsumoRateBp || 0;
       const regularPrice = product.priceCents;
       const wholesalePrice = product.wholesalePriceCents || 0;
       const unitSubtotal = Math.round(regularPrice * quantity);
-      const unitTax = calculateTaxCents(unitSubtotal, product.taxRateBp) + Math.round(prodTaxFixed * quantity);
+      const unitTax = calculateTaxCents(unitSubtotal, product.taxRateBp) + calculateTaxCents(unitSubtotal, prodImpoconsumoBp) + Math.round(prodTaxFixed * quantity);
       const newLine: CartLine = {
         id: `line-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
         productId: product.id,
@@ -903,6 +905,7 @@ export function SalesStationPage({
         isWholesale: false,
         quantity,
         taxRateBp: product.taxRateBp,
+        impoconsumoRateBp: prodImpoconsumoBp,
         taxFixedCents: prodTaxFixed,
         subtotalCents: unitSubtotal,
         taxCents: unitTax,
@@ -1085,7 +1088,7 @@ export function SalesStationPage({
     const updated = [...cartLines];
     const newSubtotal = Math.round(target.unitPriceCents * newQty);
     const targetTaxFixed = target.taxFixedCents || 0;
-    const newTax = calculateTaxCents(newSubtotal, target.taxRateBp) + Math.round(targetTaxFixed * newQty);
+    const newTax = calculateTaxCents(newSubtotal, target.taxRateBp) + calculateTaxCents(newSubtotal, target.impoconsumoRateBp || 0) + Math.round(targetTaxFixed * newQty);
 
     updated[idx] = {
       ...target,
@@ -1144,7 +1147,7 @@ export function SalesStationPage({
         const updated = [...cartLines];
         const newSubtotal = Math.round(target.unitPriceCents * parsed);
         const targetTaxFixed = target.taxFixedCents || 0;
-        const newTax = calculateTaxCents(newSubtotal, target.taxRateBp) + Math.round(targetTaxFixed * parsed);
+        const newTax = calculateTaxCents(newSubtotal, target.taxRateBp) + calculateTaxCents(newSubtotal, target.impoconsumoRateBp || 0) + Math.round(targetTaxFixed * parsed);
 
         updated[idx] = {
           ...target,
@@ -1229,7 +1232,7 @@ export function SalesStationPage({
     const newUnitPrice = willBeWholesale ? wholesaleCents : regularCents;
     const newSubtotal = Math.round(newUnitPrice * line.quantity);
     const fixedTax = Math.round((line.taxFixedCents || 0) * line.quantity);
-    const newTax = calculateTaxCents(newSubtotal, line.taxRateBp) + fixedTax;
+    const newTax = calculateTaxCents(newSubtotal, line.taxRateBp) + calculateTaxCents(newSubtotal, line.impoconsumoRateBp || 0) + fixedTax;
     const newTotal = newSubtotal + newTax;
 
     const updatedLines = [...cartLines];
@@ -1283,7 +1286,8 @@ export function SalesStationPage({
   const handleProcessSale = async (
     payments: PaymentInput[],
     customerId?: number,
-    shouldPrint: boolean = false
+    shouldPrint: boolean = false,
+    dianDocType: "DE_POS" | "FEV" = "DE_POS"
   ) => {
     if (isProcessingSaleRef.current || cartLines.length === 0) return;
     isProcessingSaleRef.current = true;
@@ -1297,6 +1301,7 @@ export function SalesStationPage({
       quantity: l.quantity,
       unitPriceCents: l.unitPriceCents,
       taxRateBp: l.taxRateBp,
+      impoconsumoRateBp: l.impoconsumoRateBp || 0,
       taxFixedCents: l.taxFixedCents,
       discountCents: 0,
     }));
@@ -1315,13 +1320,18 @@ export function SalesStationPage({
         };
       }
       const clientTxId = checkoutClientTxIdRef.current.txId;
-      const receipt = await api.sales.create({
+      const createdReceipt = await api.sales.create({
         userId: cashier.id,
         customerId: finalCustomerId,
         items,
         payments,
         clientTxId,
+        dianDocType,
       });
+      // Validación previa DIAN online con fallback automático a Contingencia Tipo 03 offline (no bloquea la caja)
+      const receipt = await api.sales
+        .emitDianOrContingency(createdReceipt.id)
+        .catch(() => createdReceipt);
       checkoutClientTxIdRef.current = null;
 
       // Gestión de tickets tras cerrar la venta:
@@ -1522,7 +1532,7 @@ export function SalesStationPage({
                   const newQty = disp;
                   const newSubtotal = Math.round(l.unitPriceCents * newQty);
                   const fixedTax = Math.round((l.taxFixedCents || 0) * newQty);
-                  const newTax = calculateTaxCents(newSubtotal, l.taxRateBp) + fixedTax;
+                  const newTax = calculateTaxCents(newSubtotal, l.taxRateBp) + calculateTaxCents(newSubtotal, l.impoconsumoRateBp || 0) + fixedTax;
                   return {
                     ...l,
                     quantity: newQty,

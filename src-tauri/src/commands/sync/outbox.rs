@@ -774,7 +774,8 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                             total_synced += 1;
                         } else {
                             let err_msg = err.unwrap_or_else(|| "Fallo al procesar devolución en ERP".to_string());
-                            let is_permanent = err_msg.contains("NO_EXISTE") || err_msg.contains("inválido") || err_msg.contains("no encontrad");
+                            // P5: Permitir reintentos cuando un producto aún está en cola de sincronización ("no encontrad")
+                            let is_permanent = err_msg.contains("inválido") || err_msg.contains("DUPLICADO");
                             let _ = conn.execute(
                                 "UPDATE sync_queue
                                  SET attempts = attempts + 1,

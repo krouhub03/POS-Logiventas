@@ -253,6 +253,22 @@ pub fn build_sale_receipt(conn: &Connection, sale_id: i64) -> AppResult<SaleRece
 
     let items_count = items.len();
 
+    let (dian_doc_type, dian_status, cufe_or_cude, qr_url, dian_validated_at, is_contingency_int): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT dian_doc_type, dian_status, cufe_or_cude, qr_url, dian_validated_at, COALESCE(is_contingency, 0)
+             FROM sales WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap_or((Some("DE_POS".into()), Some("PENDING".into()), None, None, None, 0));
+
     Ok(SaleReceipt {
         id,
         folio,
@@ -275,6 +291,12 @@ pub fn build_sale_receipt(conn: &Connection, sale_id: i64) -> AppResult<SaleRece
         payments,
         returns,
         created_at,
+        dian_doc_type,
+        dian_status,
+        cufe_or_cude,
+        qr_url,
+        dian_validated_at,
+        is_contingency: is_contingency_int != 0,
     })
 }
 
@@ -302,6 +324,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     let mut subtotal_cents: i64 = 0;
     let mut tax_cents: i64 = 0;
     let mut total_percent_tax_cents: i64 = 0;
+    let mut total_impoconsumo_cents: i64 = 0;
     let mut total_fixed_tax_cents: i64 = 0;
     let mut discount_cents: i64 = 0;
     let mut calculated_items = Vec::new();
@@ -328,25 +351,44 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
             )));
         }
         let taxable_base = (item_subtotal - item_discount).max(0);
-        let tax_bp = it.tax_rate_bp.unwrap_or(0);
-        let tax_fixed = it.tax_fixed_cents.unwrap_or(0);
-        // Base gravable neta (Art. 454 E.T.): descuento comercial en factura reduce la base del IVA
+        let tax_bp = it.tax_rate_bp.unwrap_or(0).max(0);
+        let inc_bp = it.impoconsumo_rate_bp.unwrap_or(0).max(0);
+        let tax_fixed = it.tax_fixed_cents.unwrap_or(0).max(0);
+        // Base gravable neta (Art. 454 E.T.): descuento comercial en factura reduce la base del IVA e Impoconsumo
         let percent_tax = if tax_bp > 0 {
             (taxable_base * tax_bp + 5000) / 10000
         } else {
             0
         };
+        let percent_inc = if inc_bp > 0 {
+            (taxable_base * inc_bp + 5000) / 10000
+        } else {
+            0
+        };
         let fixed_tax = (tax_fixed as f64 * it.quantity).round() as i64;
-        let item_tax = percent_tax + fixed_tax;
+        let item_impoconsumo = percent_inc + fixed_tax;
+        let item_tax = percent_tax + item_impoconsumo;
         let item_total = taxable_base + item_tax;
 
         subtotal_cents += item_subtotal;
         tax_cents += item_tax;
         total_percent_tax_cents += percent_tax;
+        total_impoconsumo_cents += item_impoconsumo;
         total_fixed_tax_cents += fixed_tax;
         discount_cents += item_discount;
 
-        calculated_items.push((it, item_subtotal, item_discount, percent_tax, fixed_tax, item_tax, item_total));
+        calculated_items.push((
+            it,
+            item_subtotal,
+            item_discount,
+            percent_tax,
+            fixed_tax,
+            item_impoconsumo,
+            item_tax,
+            item_total,
+            tax_bp,
+            inc_bp,
+        ));
     }
 
     let total_cents = subtotal_cents + tax_cents - discount_cents;
@@ -470,11 +512,11 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     // 4. Transacción atómica ACID
     let tx = conn.transaction()?;
 
-    let active_shift_id: i64 = tx
+    let (active_shift_id, active_shift_folio, active_shift_erp_id): (i64, String, Option<String>) = tx
         .query_row(
-            "SELECT id FROM cash_sessions WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1",
+            "SELECT id, folio, erp_turno_id FROM cash_sessions WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|_| {
             AppError::Validation(
@@ -507,9 +549,14 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
             .ok()
     });
 
+    let resolved_dian_doc_type = match input.dian_doc_type.as_deref().map(str::trim) {
+        Some("FEV") => "FEV",
+        _ => "DE_POS",
+    };
+
     tx.execute(
-        "INSERT INTO sales (folio, customer_id, user_id, cash_session_id, subtotal_cents, discount_cents, tax_cents, total_cents, paid_cents, change_cents, client_tx_id, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'completed')",
+        "INSERT INTO sales (folio, customer_id, user_id, cash_session_id, subtotal_cents, discount_cents, tax_cents, total_cents, paid_cents, change_cents, client_tx_id, status, dian_doc_type, dian_status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'completed', ?12, 'PENDING')",
         params![
             folio,
             resolved_customer_id,
@@ -521,7 +568,8 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
             total_cents,
             paid_cents,
             change_cents,
-            input.client_tx_id
+            input.client_tx_id,
+            resolved_dian_doc_type
         ],
     )?;
 
@@ -538,7 +586,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     let mut bundle_children_ids = std::collections::HashSet::<i64>::new();
     let mut total_physical_demand = std::collections::HashMap::<i64, f64>::new();
 
-    for (it, _, _, _, _, _, _) in &calculated_items {
+    for (it, _, _, _, _, _, _, _, _, _) in &calculated_items {
         if let Some(pid) = it.product_id {
             let is_bundle: i64 = tx
                 .query_row("SELECT is_bundle FROM products WHERE id = ?1", params![pid], |r| r.get(0))
@@ -565,7 +613,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     }
 
     if !bundle_children_ids.is_empty() {
-        for (it, _, _, _, _, _, _) in &calculated_items {
+        for (it, _, _, _, _, _, _, _, _, _) in &calculated_items {
             if let Some(pid) = it.product_id {
                 if bundle_children_ids.contains(&pid) {
                     *total_physical_demand.entry(pid).or_insert(0.0) += it.quantity;
@@ -592,11 +640,14 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         }
     }
 
-    for (it, _item_subtotal, item_discount, _percent_tax, fixed_tax, item_tax, item_total) in &calculated_items {
+    for (it, _item_subtotal, item_discount, _percent_tax, fixed_tax, item_impoconsumo, item_tax, item_total, tax_bp, inc_bp) in &calculated_items {
         let item_discount = *item_discount;
         let fixed_tax = *fixed_tax;
+        let item_impoconsumo = *item_impoconsumo;
         let item_tax = *item_tax;
         let item_total = *item_total;
+        let tax_bp = *tax_bp;
+        let inc_bp = *inc_bp;
         let (mut unit_cost_cents, is_bundle_item): (i64, i64) = if let Some(pid) = it.product_id {
             tx.query_row(
                 "SELECT cost_cents, is_bundle FROM products WHERE id = ?1",
@@ -641,8 +692,8 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         }
 
         tx.execute(
-            "INSERT INTO sale_items (sale_id, product_id, description, quantity, unit_price_cents, discount_cents, tax_cents, tax_fixed_cents, total_cents, unit_cost_cents)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO sale_items (sale_id, product_id, description, quantity, unit_price_cents, discount_cents, tax_cents, tax_fixed_cents, total_cents, unit_cost_cents, tax_rate_bp, impoconsumo_rate_bp, impoconsumo_cents)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 sale_id,
                 it.product_id,
@@ -653,7 +704,10 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
                 item_tax,
                 fixed_tax,
                 item_total,
-                unit_cost_cents
+                unit_cost_cents,
+                tax_bp,
+                inc_bp,
+                item_impoconsumo
             ],
         )?;
 
@@ -913,7 +967,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     )?;
 
     // 5. Inserción en outbox (sync_queue) dentro de la misma transacción ACID
-    let payload_items: Vec<serde_json::Value> = calculated_items.iter().map(|(it, _item_subtotal, item_discount, percent_tax, fixed_tax, item_tax, item_total)| {
+    let payload_items: Vec<serde_json::Value> = calculated_items.iter().map(|(it, _item_subtotal, item_discount, percent_tax, fixed_tax, item_impoconsumo, item_tax, item_total, tax_bp, inc_bp)| {
         let (erp_id, sku, barcode, cost_cents): (Option<String>, Option<String>, Option<String>, i64) = if let Some(pid) = it.product_id {
             tx.query_row(
                 "SELECT erp_id, sku, barcode, cost_cents FROM products WHERE id = ?1",
@@ -938,9 +992,11 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
             "quantity": it.quantity,
             "unitPriceCents": it.unit_price_cents,
             "unitCostCents": cost_cents,
-            "taxRateBp": it.tax_rate_bp.unwrap_or(0),
+            "taxRateBp": *tax_bp,
+            "impoconsumoRateBp": *inc_bp,
             "discountCents": *item_discount,
             "ivaCents": *percent_tax,
+            "impoconsumoCents": *item_impoconsumo,
             "taxFixedCents": *fixed_tax,
             "taxCents": *item_tax,
             "totalCents": *item_total
@@ -980,6 +1036,8 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     let sale_payload = serde_json::json!({
         "id": sale_id,
         "folio": &folio,
+        "folioTurno": &active_shift_folio,
+        "erpTurnoId": &active_shift_erp_id,
         "userId": input.user_id,
         "erpUserId": cajero_erp_id,
         "cajeroNombre": cajero_nombre,
@@ -990,6 +1048,7 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
         "subtotalCents": subtotal_cents,
         "discountCents": discount_cents,
         "ivaCents": total_percent_tax_cents,
+        "impoconsumoCents": total_impoconsumo_cents,
         "taxFixedCents": total_fixed_tax_cents,
         "taxCents": tax_cents,
         "totalCents": total_cents,
@@ -1008,6 +1067,168 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     )?;
 
     tx.commit()?;
+
+    build_sale_receipt(&conn, sale_id)
+}
+
+/// Fase 2 (Bloque 2.4): Validación previa síncrona DIAN (DE-POS o FEV) con fallback automático
+/// a **Contingencia Tipo 03** offline (plazo legal 48 h) sin bloquear jamás la operación de caja.
+#[tauri::command]
+pub async fn emit_sale_dian_or_contingency(
+    db: State<'_, Db>,
+    sale_id: i64,
+) -> AppResult<SaleReceipt> {
+    let (erp_cfg, payload_opt) = {
+        let conn = db.conn()?;
+        let erp_cfg = crate::erp_client::resolve_erp_config(&conn);
+        let permite_cloud: bool = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'permite_sync_cloud'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|v| v != "0" && v.to_lowercase() != "false")
+            .unwrap_or(true);
+
+        if !permite_cloud {
+            return build_sale_receipt(&conn, sale_id);
+        }
+
+        let receipt = build_sale_receipt(&conn, sale_id)?;
+        let doc_type = receipt.dian_doc_type.clone().unwrap_or_else(|| "DE_POS".to_string());
+
+        let adq_json = if let Some(cid) = receipt.customer_id {
+            conn.query_row(
+                "SELECT name, tax_id, email, COALESCE(tipo_documento_dian, '13'), dv, COALESCE(tipo_persona, '2')
+                 FROM customers WHERE id = ?1",
+                params![cid],
+                |r| {
+                    Ok(serde_json::json!({
+                        "nombreCompleto": r.get::<_, String>(0)?,
+                        "numeroDocumento": r.get::<_, Option<String>>(1)?,
+                        "email": r.get::<_, Option<String>>(2)?,
+                        "tipoDocumentoDian": r.get::<_, String>(3)?,
+                        "dv": r.get::<_, Option<String>>(4)?,
+                        "tipoPersona": r.get::<_, String>(5)?,
+                    }))
+                },
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(p.sku, CAST(si.id AS TEXT)), si.description, si.quantity,
+                    si.unit_price_cents, si.discount_cents, COALESCE(si.tax_rate_bp, 0),
+                    COALESCE(si.impoconsumo_rate_bp, 0), COALESCE(p.tax_fixed_cents, 0),
+                    COALESCE(p.tratamiento_iva, CASE WHEN COALESCE(si.tax_rate_bp, 0) > 0 THEN 'GRAVADO' ELSE 'EXCLUIDO' END),
+                    COALESCE(p.unidad_medida_dian, '94')
+             FROM sale_items si
+             LEFT JOIN products p ON p.id = si.product_id
+             WHERE si.sale_id = ?1
+             ORDER BY si.id ASC",
+        )?;
+        let items_json: Vec<serde_json::Value> = stmt
+            .query_map(params![sale_id], |r| {
+                Ok(serde_json::json!({
+                    "codigoItem": r.get::<_, String>(0)?,
+                    "descripcion": r.get::<_, String>(1)?,
+                    "cantidad": r.get::<_, f64>(2)?,
+                    "precioUnitario": (r.get::<_, i64>(3)? as f64) / 100.0,
+                    "descuento": (r.get::<_, i64>(4)? as f64) / 100.0,
+                    "tarifaIva": (r.get::<_, i64>(5)? as f64) / 100.0,
+                    "tarifaImpoconsumo": (r.get::<_, i64>(6)? as f64) / 100.0,
+                    "impuestoNominalUnit": (r.get::<_, i64>(7)? as f64) / 100.0,
+                    "tratamientoIva": r.get::<_, String>(8)?,
+                    "unidadMedidaDian": r.get::<_, String>(9)?,
+                }))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let is_credit = receipt.payments.iter().any(|p| {
+            let m = p.method.to_lowercase();
+            m.contains("credit") || m.contains("credito") || m.contains("fiado")
+        });
+
+        let payload = serde_json::json!({
+            "tipoDocumento": doc_type,
+            "formaPagoDian": if is_credit { "2" } else { "1" },
+            "medioPagoDian": if is_credit { "ZZZ" } else { "10" },
+            "adquirente": adq_json,
+            "items": items_json,
+        });
+        (erp_cfg, Some(payload))
+    };
+
+    let Some(payload) = payload_opt else {
+        let conn = db.conn()?;
+        return build_sale_receipt(&conn, sale_id);
+    };
+    if erp_cfg.base_url.trim().is_empty() || erp_cfg.token.trim().is_empty() {
+        let conn = db.conn()?;
+        return build_sale_receipt(&conn, sale_id);
+    }
+
+    let url = format!("{}/api/pos/v1/facturacion/emitir", erp_cfg.base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .map_err(|e| AppError::Validation(e.to_string()))?;
+
+    let send_res = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", erp_cfg.token))
+        .json(&payload)
+        .send()
+        .await;
+
+    let (status_code_opt, body_opt) = match send_res {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let body = if resp.status().is_success() {
+                resp.json::<serde_json::Value>().await.ok()
+            } else {
+                None
+            };
+            (Some(code), body)
+        }
+        Err(_) => (None, None),
+    };
+
+    let conn = db.conn()?;
+    match (status_code_opt, body_opt) {
+        (Some(code), Some(body)) if (200..300).contains(&code) => {
+            let data = body.get("data").unwrap_or(&body);
+            let cufe = data["cufeOCude"].as_str();
+            let qr = data["qrUrl"].as_str();
+            let estado = data["estado"].as_str().unwrap_or("ACEPTADA");
+            if cufe.is_some() || qr.is_some() {
+                let _ = conn.execute(
+                    "UPDATE sales
+                     SET dian_status = ?1, cufe_or_cude = ?2, qr_url = ?3,
+                         dian_validated_at = datetime('now'), is_contingency = 0
+                     WHERE id = ?4",
+                    params![estado, cufe, qr, sale_id],
+                );
+            }
+        }
+        (Some(409 | 402), _) => {
+            let _ = conn.execute(
+                "UPDATE sales SET dian_status = 'NO_CONFIGURADA', is_contingency = 0 WHERE id = ?1",
+                params![sale_id],
+            );
+        }
+        _ => {
+            let _ = conn.execute(
+                "UPDATE sales
+                 SET dian_status = 'CONTINGENCIA_PENDIENTE', is_contingency = 1
+                 WHERE id = ?1",
+                params![sale_id],
+            );
+        }
+    }
 
     build_sale_receipt(&conn, sale_id)
 }
@@ -1036,6 +1257,7 @@ pub fn get_sale_detail(db: State<'_, Db>, sale_id: i64) -> AppResult<SaleReceipt
     build_sale_receipt(&conn, sale_id)
 }
 
+
 #[tauri::command]
 pub fn register_sale_reprint(db: State<'_, Db>, sale_id: i64) -> AppResult<SaleReceipt> {
     let conn = db.conn()?;
@@ -1048,6 +1270,7 @@ pub fn register_sale_reprint(db: State<'_, Db>, sale_id: i64) -> AppResult<SaleR
     )?;
     build_sale_receipt(&conn, sale_id)
 }
+
 
 #[tauri::command]
 pub fn list_recent_sales(
@@ -1471,6 +1694,12 @@ pub async fn get_remote_sale_detail(
         payments,
         returns: Vec::new(),
         created_at: venta.created_at.unwrap_or_default(),
+        dian_doc_type: None,
+        dian_status: None,
+        cufe_or_cude: None,
+        qr_url: None,
+        dian_validated_at: None,
+        is_contingency: false,
     })
 }
 
@@ -1545,7 +1774,7 @@ pub fn create_sale_return_in_conn(
         ));
     }
 
-    // 3. Generar consecutivo local de Nota Crédito POS
+    // 3. Generar consecutivo local anti-colisión de Nota Crédito POS (P5)
     let caja_codigo: String = tx
         .query_row(
             "SELECT value FROM settings WHERE key = 'caja_codigo'",
@@ -1555,12 +1784,43 @@ pub fn create_sale_return_in_conn(
         .unwrap_or_else(|_| "CAJA-01".into());
 
     let return_count: i64 = tx.query_row("SELECT COUNT(*) FROM sale_returns", [], |r| r.get(0))?;
-    let return_folio = format!("NC-{}-{:05}", caja_codigo, return_count + 1);
+    let nc_prefix = format!("NC-{}-", caja_codigo);
+    let local_max_nc_seq: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(CAST(SUBSTR(folio, LENGTH(?1) + 1) AS INTEGER)), 0)
+             FROM sale_returns
+             WHERE folio LIKE (?1 || '%')",
+            params![&nc_prefix],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let erp_min_return_seq: i64 = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'erp_min_return_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let next_nc_seq = return_count.max(local_max_nc_seq).max(erp_min_return_seq) + 1;
+    let return_folio = format!("{}{:05}", nc_prefix, next_nc_seq);
+
+    let active_return_shift: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT folio, erp_turno_id FROM cash_sessions WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let (return_folio_turno, return_erp_turno_id) = match active_return_shift {
+        Some((f, eid)) => (Some(f), eid),
+        None => (None, None),
+    };
 
     // 4. Validar cada línea y calcular importes exactos en centavos enteros
     let mut return_subtotal_cents: i64 = 0;
     let mut return_discount_cents: i64 = 0;
     let mut return_tax_cents: i64 = 0;
+    let mut return_impoconsumo_cents: i64 = 0;
     let mut return_total_cents: i64 = 0;
 
     struct ValidatedReturnLine {
@@ -1573,7 +1833,10 @@ pub fn create_sale_return_in_conn(
         line_discount_cents: i64,
         line_tax_cents: i64,
         line_tax_fixed_cents: i64,
+        line_impoconsumo_cents: i64,
         line_total_cents: i64,
+        tax_rate_bp: i64,
+        impoconsumo_rate_bp: i64,
         disposition: String,
     }
 
@@ -1597,10 +1860,14 @@ pub fn create_sale_return_in_conn(
             orig_tax_fixed_cents,
             orig_total_cents,
             unit_cost_cents,
-        ): (i64, Option<i64>, String, f64, f64, i64, i64, i64, i64, i64, i64) = tx
+            orig_tax_rate_bp,
+            orig_impoconsumo_rate_bp,
+            orig_impoconsumo_cents,
+        ): (i64, Option<i64>, String, f64, f64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = tx
             .query_row(
                 "SELECT id, product_id, description, quantity, COALESCE(returned_quantity, 0.0),
-                        unit_price_cents, discount_cents, tax_cents, COALESCE(tax_fixed_cents, 0), total_cents, COALESCE(unit_cost_cents, 0)
+                        unit_price_cents, discount_cents, tax_cents, COALESCE(tax_fixed_cents, 0), total_cents, COALESCE(unit_cost_cents, 0),
+                        COALESCE(tax_rate_bp, 0), COALESCE(impoconsumo_rate_bp, 0), COALESCE(impoconsumo_cents, 0)
                  FROM sale_items
                  WHERE id = ?1 AND sale_id = ?2",
                 params![req_item.sale_item_id, sale_id],
@@ -1617,6 +1884,9 @@ pub fn create_sale_return_in_conn(
                         r.get(8)?,
                         r.get(9)?,
                         r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
                     ))
                 },
             )
@@ -1635,18 +1905,24 @@ pub fn create_sale_return_in_conn(
             )));
         }
 
+        let orig_effective_impoconsumo = if orig_impoconsumo_cents > 0 {
+            orig_impoconsumo_cents
+        } else {
+            orig_tax_fixed_cents
+        };
         let is_full_line = (req_item.quantity - orig_qty).abs() < 1e-6 && already_returned < 1e-6;
-        let (line_sub, line_disc, line_tax, line_tax_fixed, line_tot) = if is_full_line {
+        let (line_sub, line_disc, line_tax, line_tax_fixed, line_impoconsumo, line_tot) = if is_full_line {
             let sub = (orig_qty * unit_price_cents as f64).round() as i64;
-            (sub, orig_discount_cents, orig_tax_cents, orig_tax_fixed_cents, orig_total_cents)
+            (sub, orig_discount_cents, orig_tax_cents, orig_tax_fixed_cents, orig_effective_impoconsumo, orig_total_cents)
         } else {
             let ratio = req_item.quantity / orig_qty;
             let sub = (req_item.quantity * unit_price_cents as f64).round() as i64;
             let disc = (orig_discount_cents as f64 * ratio).round() as i64;
             let tax = (orig_tax_cents as f64 * ratio).round() as i64;
             let tax_fixed = (orig_tax_fixed_cents as f64 * ratio).round() as i64;
+            let impoconsumo = (orig_effective_impoconsumo as f64 * ratio).round() as i64;
             let tot = sub + tax - disc;
-            (sub, disc, tax, tax_fixed, tot)
+            (sub, disc, tax, tax_fixed, impoconsumo, tot)
         };
 
         let raw_disp = req_item
@@ -1664,6 +1940,7 @@ pub fn create_sale_return_in_conn(
         return_discount_cents += line_disc;
         return_tax_cents += line_tax;
         return_tax_fixed_cents += line_tax_fixed;
+        return_impoconsumo_cents += line_impoconsumo;
         return_total_cents += line_tot;
 
         validated_lines.push(ValidatedReturnLine {
@@ -1676,7 +1953,10 @@ pub fn create_sale_return_in_conn(
             line_discount_cents: line_disc,
             line_tax_cents: line_tax,
             line_tax_fixed_cents: line_tax_fixed,
+            line_impoconsumo_cents: line_impoconsumo,
             line_total_cents: line_tot,
+            tax_rate_bp: orig_tax_rate_bp,
+            impoconsumo_rate_bp: orig_impoconsumo_rate_bp,
             disposition,
         });
     }
@@ -1959,7 +2239,7 @@ pub fn create_sale_return_in_conn(
             inventory_disposition: final_disp.clone(),
         });
 
-        let (erp_id, sku, barcode, tax_rate_bp): (Option<String>, Option<String>, Option<String>, i64) =
+        let (erp_id, sku, barcode, catalog_tax_rate_bp): (Option<String>, Option<String>, Option<String>, i64) =
             if let Some(pid) = line.product_id {
                 tx.query_row(
                     "SELECT erp_id, sku, barcode, COALESCE(tax_rate_bp, 0) FROM products WHERE id = ?1",
@@ -1971,6 +2251,14 @@ pub fn create_sale_return_in_conn(
                 (None, None, None, 0)
             };
 
+        // P5: Usar tarifa congelada en sale_items (fallback a catálogo solo para ventas previas a migración 0055)
+        let line_iva_cents = (line.line_tax_cents - line.line_impoconsumo_cents).max(0);
+        let effective_tax_rate_bp = if line.tax_rate_bp > 0 || line_iva_cents == 0 {
+            line.tax_rate_bp
+        } else {
+            catalog_tax_rate_bp
+        };
+
         outbox_items.push(serde_json::json!({
             "erpProductId": erp_id,
             "localProductId": line.product_id,
@@ -1981,11 +2269,13 @@ pub fn create_sale_return_in_conn(
             "unitPriceCents": line.unit_price_cents,
             "unitCostCents": line.unit_cost_cents,
             "discountCents": line.line_discount_cents,
-            "ivaCents": (line.line_tax_cents - line.line_tax_fixed_cents).max(0),
+            "ivaCents": line_iva_cents,
+            "impoconsumoCents": line.line_impoconsumo_cents,
             "taxFixedCents": line.line_tax_fixed_cents,
             "taxCents": line.line_tax_cents,
             "totalCents": line.line_total_cents,
-            "taxRateBp": tax_rate_bp,
+            "taxRateBp": effective_tax_rate_bp,
+            "impoconsumoRateBp": line.impoconsumo_rate_bp,
             "inventoryDisposition": final_disp
         }));
     }
@@ -2022,6 +2312,8 @@ pub fn create_sale_return_in_conn(
     let return_payload = serde_json::json!({
         "id": return_id,
         "folio": &return_folio,
+        "folioTurno": &return_folio_turno,
+        "erpTurnoId": &return_erp_turno_id,
         "saleId": sale_id,
         "saleFolio": &sale_folio,
         "returnType": return_type,
@@ -2036,7 +2328,8 @@ pub fn create_sale_return_in_conn(
         "cashierName": &cashier_name,
         "subtotalCents": return_subtotal_cents,
         "discountCents": return_discount_cents,
-        "ivaCents": (return_tax_cents - return_tax_fixed_cents).max(0),
+        "ivaCents": (return_tax_cents - return_impoconsumo_cents).max(0),
+        "impoconsumoCents": return_impoconsumo_cents,
         "taxFixedCents": return_tax_fixed_cents,
         "taxCents": return_tax_cents,
         "totalCents": return_total_cents,
@@ -2185,6 +2478,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(10),
@@ -2194,6 +2488,7 @@ mod tests {
                     quantity: 2.0,
                     unit_price_cents: 5000000,
                     tax_rate_bp: Some(1900),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(15000),
                     discount_cents: Some(50000),
                 }],
@@ -2242,6 +2537,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(11),
@@ -2251,6 +2547,7 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 310000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2300,6 +2597,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(12),
@@ -2309,6 +2607,7 @@ mod tests {
                     quantity: 3.0,
                     unit_price_cents: 250000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2332,6 +2631,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(12),
@@ -2341,6 +2641,7 @@ mod tests {
                     quantity: 3.0,
                     unit_price_cents: 250000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2388,6 +2689,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![
                     CartItemInput {
@@ -2398,6 +2700,7 @@ mod tests {
                         quantity: 1.0,
                         unit_price_cents: 1800000,
                         tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                         tax_fixed_cents: Some(0),
                         discount_cents: Some(0),
                     },
@@ -2409,6 +2712,7 @@ mod tests {
                         quantity: 5.0,
                         unit_price_cents: 350000,
                         tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                         tax_fixed_cents: Some(0),
                         discount_cents: Some(0),
                     },
@@ -2431,6 +2735,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![
                     CartItemInput {
@@ -2441,6 +2746,7 @@ mod tests {
                         quantity: 1.0,
                         unit_price_cents: 1800000,
                         tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                         tax_fixed_cents: Some(0),
                         discount_cents: Some(0),
                     },
@@ -2452,6 +2758,7 @@ mod tests {
                         quantity: 2.0,
                         unit_price_cents: 350000,
                         tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                         tax_fixed_cents: Some(0),
                         discount_cents: Some(0),
                     },
@@ -2503,6 +2810,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: Some(1),
                 items: vec![CartItemInput {
                     product_id: Some(30),
@@ -2512,6 +2820,7 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 2000000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2530,6 +2839,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: Some(1),
                 items: vec![CartItemInput {
                     product_id: Some(30),
@@ -2539,6 +2849,7 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 2000000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2580,6 +2891,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: Some(9),
                 items: vec![CartItemInput {
                     product_id: Some(30),
@@ -2589,6 +2901,7 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 2000000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2621,6 +2934,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(40),
@@ -2630,6 +2944,7 @@ mod tests {
                     quantity: 4.0,
                     unit_price_cents: 400000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2737,6 +3052,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: Some(2),
                 items: vec![CartItemInput {
                     product_id: Some(50),
@@ -2746,6 +3062,7 @@ mod tests {
                     quantity: 2.0,
                     unit_price_cents: 900000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -2820,6 +3137,7 @@ mod tests {
             user_id: Some(1),
             customer_id: None,
             client_tx_id: Some("tx-anti-dup-12345".into()),
+                dian_doc_type: None,
             items: vec![CartItemInput {
                 product_id: Some(99),
                 sku: None,
@@ -2828,6 +3146,7 @@ mod tests {
                 quantity: 2.0,
                 unit_price_cents: 500000,
                 tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                 tax_fixed_cents: Some(0),
                 discount_cents: Some(0),
             }],
@@ -2877,6 +3196,7 @@ mod tests {
                 user_id: Some(1),
                 customer_id: None,
                 client_tx_id: None,
+                dian_doc_type: None,
                 items: vec![CartItemInput {
                     product_id: Some(120),
                     sku: Some("SKU-F1".into()),
@@ -2885,6 +3205,7 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 1000000,
                     tax_rate_bp: Some(1900),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(5000),
                     discount_cents: Some(50000),
                 }],
@@ -2923,6 +3244,7 @@ mod tests {
                 user_id: Some(1),
                 customer_id: None,
                 client_tx_id: None,
+                dian_doc_type: None,
                 items: vec![CartItemInput {
                     product_id: Some(120),
                     sku: Some("SKU-F1".into()),
@@ -2931,6 +3253,7 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 1000000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],

@@ -71,6 +71,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         price_cents: i64,
         cost_cents: i64,
         tax_rate_bp: i64,
+        impoconsumo_rate_bp: i64,
         tax_fixed_cents: i64,
         stock: f64,
         min_stock: f64,
@@ -86,7 +87,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         let conn = db.conn()?;
         let mut stmt = conn.prepare(
             "SELECT p.id, p.erp_id, p.sku, p.barcode, p.name, p.unit, p.is_service, p.price_cents, p.cost_cents, \
-                    p.tax_rate_bp, COALESCE(p.tax_fixed_cents, 0), p.stock, p.min_stock, p.tags, p.is_bundle, COALESCE(c.name, 'General'), c.erp_id, p.active, p.updated_at \
+                    p.tax_rate_bp, COALESCE(p.impoconsumo_rate_bp, 0), COALESCE(p.tax_fixed_cents, 0), p.stock, p.min_stock, p.tags, p.is_bundle, COALESCE(c.name, 'General'), c.erp_id, p.active, p.updated_at \
              FROM products p \
              LEFT JOIN categories c ON c.id = p.category_id \
              WHERE p.needs_erp_upload = 1",
@@ -104,15 +105,16 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     price_cents: r.get(7)?,
                     cost_cents: r.get(8)?,
                     tax_rate_bp: r.get(9)?,
-                    tax_fixed_cents: r.get(10)?,
-                    stock: r.get(11)?,
-                    min_stock: r.get(12)?,
-                    tags: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
-                    is_bundle: r.get::<_, i64>(14).unwrap_or(0),
-                    category_name: r.get::<_, String>(15).unwrap_or_else(|_| "General".to_string()),
-                    category_erp_id: r.get(16)?,
-                    active: r.get::<_, i64>(17).unwrap_or(1),
-                    updated_at: r.get(18)?,
+                    impoconsumo_rate_bp: r.get(10)?,
+                    tax_fixed_cents: r.get(11)?,
+                    stock: r.get(12)?,
+                    min_stock: r.get(13)?,
+                    tags: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                    is_bundle: r.get::<_, i64>(15).unwrap_or(0),
+                    category_name: r.get::<_, String>(16).unwrap_or_else(|_| "General".to_string()),
+                    category_erp_id: r.get(17)?,
+                    active: r.get::<_, i64>(18).unwrap_or(1),
+                    updated_at: r.get(19)?,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -150,6 +152,8 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 "price_cents": row.price_cents,
                 "cost_cents": row.cost_cents,
                 "tax_rate_bp": row.tax_rate_bp,
+                "impoconsumo_rate_bp": row.impoconsumo_rate_bp,
+                "impoconsumoRateBp": row.impoconsumo_rate_bp,
                 "tax_fixed_cents": row.tax_fixed_cents,
                 "taxFixedCents": row.tax_fixed_cents,
                 "stock": row.stock,
@@ -433,6 +437,10 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
             let price_cents = p["price_cents"].as_i64().unwrap_or(0);
             let cost_cents = p["cost_cents"].as_i64().unwrap_or(0);
             let tax_rate_bp = p["tax_rate_bp"].as_i64().unwrap_or(0);
+            let impoconsumo_rate_bp = p["impoconsumo_rate_bp"].as_i64().unwrap_or(0);
+            let tratamiento_iva = p["tratamiento_iva"].as_str().unwrap_or(if tax_rate_bp > 0 { "GRAVADO" } else { "EXCLUIDO" });
+            let codigo_tributo_dian = p["codigo_tributo_dian"].as_str().unwrap_or("01");
+            let unidad_medida_dian = p["unidad_medida_dian"].as_str().unwrap_or("94");
             let stock = p["stock"].as_f64().unwrap_or(0.0);
             let min_stock = p["min_stock"].as_f64().unwrap_or(0.0);
             let active = p["active"].as_i64().unwrap_or(1);
@@ -564,19 +572,22 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
             local_cost_cents,
             local_category_id,
             local_tags,
-        ): (Option<String>, Option<String>, Option<String>, i64, f64, i64, i64, Option<i64>, String) = if let Some(lid) = local_match {
+            local_tax_rate_bp,
+            local_tax_fixed_cents,
+            local_impoconsumo_rate_bp,
+        ): (Option<String>, Option<String>, Option<String>, i64, f64, i64, i64, Option<i64>, String, i64, i64, i64) = if let Some(lid) = local_match {
             tx.query_row(
-                "SELECT image_hash, image_local_path, image_sync_status, COALESCE(needs_erp_upload, 0), COALESCE(stock, 0), COALESCE(price_cents, 0), COALESCE(cost_cents, 0), category_id, COALESCE(tags, '') FROM products WHERE id = ?1",
+                "SELECT image_hash, image_local_path, image_sync_status, COALESCE(needs_erp_upload, 0), COALESCE(stock, 0), COALESCE(price_cents, 0), COALESCE(cost_cents, 0), category_id, COALESCE(tags, ''), COALESCE(tax_rate_bp, 0), COALESCE(tax_fixed_cents, 0), COALESCE(impoconsumo_rate_bp, 0) FROM products WHERE id = ?1",
                 params![lid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
             )
-            .unwrap_or((None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string()))
+            .unwrap_or((None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string(), tax_rate_bp, tax_fixed_cents, impoconsumo_rate_bp))
         } else {
-            (None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string())
+            (None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string(), tax_rate_bp, tax_fixed_cents, impoconsumo_rate_bp)
         };
 
         // Si el producto aún tiene cambios locales pendientes de subir al ERP (needs_erp_upload == 1),
-        // preservamos por fila su precio, costo, stock, categoría y etiquetas locales para jamás revertir
+        // preservamos por fila su precio, costo, stock, categoría, etiquetas y tarifas fiscales locales para jamás revertir
         // ediciones del cajero ante un fallo temporal de red, sin bloquear la descarga del resto del catálogo.
         let (final_stock, final_needs_upload) = if local_needs_upload == 1 {
             (local_stock, 1_i64)
@@ -594,6 +605,9 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         let final_cost_cents = if local_needs_upload == 1 { local_cost_cents } else { cost_cents };
         let final_category_id = if local_needs_upload == 1 { local_category_id } else { category_id };
         let final_tags = if local_needs_upload == 1 { local_tags } else { tags.to_string() };
+        let final_tax_rate_bp = if local_needs_upload == 1 { local_tax_rate_bp } else { tax_rate_bp };
+        let final_tax_fixed_cents = if local_needs_upload == 1 { local_tax_fixed_cents } else { tax_fixed_cents };
+        let final_impoconsumo_rate_bp = if local_needs_upload == 1 { local_impoconsumo_rate_bp } else { impoconsumo_rate_bp };
 
         let (final_img_url, final_local_path, final_img_hash, final_sync_status) = if current_sync_status.as_deref() == Some("pending_upload") {
             (None, current_local_path, current_img_hash, current_sync_status)
@@ -634,8 +648,12 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     image_local_path = ?21,
                     image_hash = ?22,
                     image_sync_status = ?23,
+                    impoconsumo_rate_bp = ?24,
+                    tratamiento_iva = ?25,
+                    codigo_tributo_dian = ?26,
+                    unidad_medida_dian = ?27,
                     updated_at = CASE WHEN ?13 = 1 THEN updated_at ELSE datetime('now') END
-                 WHERE id = ?24",
+                 WHERE id = ?28",
             )?
             .execute(params![
                 erp_id,
@@ -646,7 +664,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 is_service,
                 final_price_cents,
                 final_cost_cents,
-                tax_rate_bp,
+                final_tax_rate_bp,
                 final_stock,
                 min_stock,
                 active,
@@ -655,12 +673,16 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 allow_negative_stock,
                 is_bundle,
                 final_tags,
-                tax_fixed_cents,
+                final_tax_fixed_cents,
                 final_category_id,
                 final_img_url,
                 final_local_path,
                 final_img_hash,
                 final_sync_status,
+                final_impoconsumo_rate_bp,
+                tratamiento_iva,
+                codigo_tributo_dian,
+                unidad_medida_dian,
                 local_id
             ]);
             if let Err(e) = upd_res {
@@ -673,8 +695,9 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     erp_id, sku, barcode, name, unit, is_service,
                     price_cents, cost_cents, tax_rate_bp, stock, min_stock, active, needs_erp_upload,
                     controls_stock, allow_negative_stock, is_bundle, tags, tax_fixed_cents, category_id,
-                    image_url, image_local_path, image_hash, image_sync_status
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                    image_url, image_local_path, image_hash, image_sync_status, impoconsumo_rate_bp,
+                    tratamiento_iva, codigo_tributo_dian, unidad_medida_dian
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             )?
             .execute(params![
                 erp_id,
@@ -699,6 +722,10 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 final_local_path,
                 final_img_hash,
                 final_sync_status,
+                impoconsumo_rate_bp,
+                tratamiento_iva,
+                codigo_tributo_dian,
+                unidad_medida_dian,
             ]);
             if let Err(e) = ins_res {
                 eprintln!("[sync_catalog] Error insertando producto SKU {sku}: {e}");

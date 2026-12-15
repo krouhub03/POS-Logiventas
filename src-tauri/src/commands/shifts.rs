@@ -244,15 +244,15 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
                 WHEN LOWER(p.method) IN ('card', 'tarjeta') OR UPPER(COALESCE(pm.type, '')) = 'TARJETA'
                 THEN p.amount_cents ELSE 0 END), 0) as card_cents,
             COALESCE(SUM(CASE 
-                WHEN LOWER(p.method) IN ('transfer', 'transferencia') OR UPPER(COALESCE(pm.type, '')) = 'TRANSFERENCIA'
+                WHEN LOWER(p.method) IN ('transfer', 'transferencia', 'banco') OR UPPER(COALESCE(pm.type, '')) IN ('TRANSFERENCIA', 'BANCO')
                 THEN p.amount_cents ELSE 0 END), 0) as transfer_cents,
             COALESCE(SUM(CASE 
                 WHEN LOWER(p.method) IN ('credit', 'credito', 'fiado') OR UPPER(COALESCE(pm.type, '')) = 'CREDITO'
                 THEN p.amount_cents ELSE 0 END), 0) as credit_cents,
             COALESCE(SUM(CASE 
                 WHEN NOT (
-                    LOWER(p.method) IN ('cash', 'efectivo', 'card', 'tarjeta', 'transfer', 'transferencia', 'credit', 'credito', 'fiado')
-                    OR UPPER(COALESCE(pm.type, '')) IN ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA', 'CREDITO')
+                    LOWER(p.method) IN ('cash', 'efectivo', 'card', 'tarjeta', 'transfer', 'transferencia', 'banco', 'credit', 'credito', 'fiado')
+                    OR UPPER(COALESCE(pm.type, '')) IN ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA', 'BANCO', 'CREDITO')
                 )
                 THEN p.amount_cents ELSE 0 END), 0) as other_cents
          FROM payments p
@@ -631,6 +631,19 @@ pub fn close_shift_in_conn(
         |r| r.get(0),
     )?;
 
+    // P4: Separar IVA e Impoconsumo (porcentual + nominal fijo) en el Z-Report del turno
+    let total_impoconsumo_cents: i64 = tx
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN COALESCE(si.impoconsumo_cents, 0) > 0 THEN si.impoconsumo_cents ELSE COALESCE(si.tax_fixed_cents, 0) END), 0)
+             FROM sale_items si
+             JOIN sales s ON s.id = si.sale_id
+             WHERE s.cash_session_id = ?1 AND s.status = 'completed'",
+            params![shift_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let total_iva_cents = (summary.total_tax_cents - total_impoconsumo_cents).max(0);
+
     // Encolar en sync_queue dentro de la misma transacción ACID con fechas UTC consistentes y totalCredito separado
     let sync_payload = json!({
         "folioTurno": folio,
@@ -650,7 +663,8 @@ pub fn close_shift_in_conn(
         "totalDevolucionesEfectivo": (cash_returns_cents as f64) / 100.0,
         "totalEntradasEfectivo": (summary.cash_in_cents as f64) / 100.0,
         "totalSalidasEfectivo": (summary.cash_out_cents as f64) / 100.0,
-        "totalIva": (summary.total_tax_cents as f64) / 100.0
+        "totalIva": (total_iva_cents as f64) / 100.0,
+        "totalImpoconsumo": (total_impoconsumo_cents as f64) / 100.0
     });
 
     tx.execute(
@@ -1203,6 +1217,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(1),
@@ -1212,6 +1227,7 @@ mod tests {
                     quantity: 2.0,
                     unit_price_cents: 1000000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -1273,6 +1289,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(1),
@@ -1282,6 +1299,7 @@ mod tests {
                     quantity: 3.0,
                     unit_price_cents: 1000000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],

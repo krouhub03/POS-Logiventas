@@ -12,7 +12,12 @@ interface CobroModalProps {
   currentUserId?: number;
   cashier?: CashierUser | null;
   onClose: () => void;
-  onConfirm: (payments: PaymentInput[], customerId?: number, shouldPrint?: boolean) => Promise<void>;
+  onConfirm: (
+    payments: PaymentInput[],
+    customerId?: number,
+    shouldPrint?: boolean,
+    dianDocType?: "DE_POS" | "FEV"
+  ) => Promise<void>;
 }
 
 export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId, cashier, onClose, onConfirm }: CobroModalProps) {
@@ -29,6 +34,8 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
 
   // Impresión opcional de ticket (apagada por defecto en cada venta; solo imprime si se selecciona)
   const [autoPrint, setAutoPrint] = useState<boolean>(false);
+  // Selector fiscal DIAN (Res. Única 000227/2025): DE-POS por defecto, FEV si el cliente la solicita
+  const [dianDocType, setDianDocType] = useState<"DE_POS" | "FEV">("DE_POS");
 
   const handleToggleAutoPrint = () => {
     setAutoPrint((prev) => !prev);
@@ -58,6 +65,7 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
       setPagoInput((totalCents / 100).toString());
       setRefInput("");
       setAutoPrint(false);
+      setDianDocType("DE_POS");
       api.settings
         .getAll()
         .then((sets) => {
@@ -432,10 +440,15 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
         return;
       }
 
+      if (dianDocType === "FEV" && (!activeCustomer || !activeCustomer.taxId?.trim())) {
+        setError("Para Factura Electrónica (FEV) selecciona un cliente con documento (NIT/CC) y nombre (Res. 000202/2025).");
+        return;
+      }
+
       isSubmittingRef.current = true;
       setLoading(true);
       try {
-        await onConfirm(paymentsToSend, activeCustomer?.id, autoPrint);
+        await onConfirm(paymentsToSend, activeCustomer?.id, autoPrint, dianDocType);
         onClose();
       } catch (err: unknown) {
         setError(String(err));
@@ -457,6 +470,11 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
       return;
     }
 
+    if (dianDocType === "FEV" && (!activeCustomer || !activeCustomer.taxId?.trim())) {
+      setError("Para Factura Electrónica (FEV) selecciona un cliente con documento (NIT/CC) y nombre (Res. 000202/2025).");
+      return;
+    }
+
     isSubmittingRef.current = true;
     setLoading(true);
     try {
@@ -466,7 +484,7 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
           amountCents: pagoCents,
           reference: refInput.trim() || undefined,
         },
-      ], activeCustomer?.id, autoPrint);
+      ], activeCustomer?.id, autoPrint, dianDocType);
       onClose();
     } catch (err: unknown) {
       setError(String(err));
@@ -1151,6 +1169,21 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
           </button>
 
           <div className="flex items-center gap-3">
+            {/* SELECTOR FISCAL DIAN: DE-POS vs FEV (Res. 000227/2025) */}
+            <button
+              type="button"
+              onClick={() => setDianDocType((prev) => (prev === "DE_POS" ? "FEV" : "DE_POS"))}
+              className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                dianDocType === "FEV"
+                  ? "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-300 dark:border-indigo-700"
+                  : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700"
+              }`}
+              title="Cambiar entre Documento Equivalente POS (DE-POS) y Factura Electrónica de Venta (FEV)"
+            >
+              <span>DIAN:</span>
+              <strong className="font-mono">{dianDocType === "FEV" ? "FEV" : "DE-POS"}</strong>
+            </button>
+
             {/* TOGGLE OPCIONAL DE IMPRESIÓN DE TICKET */}
             <button
               type="button"

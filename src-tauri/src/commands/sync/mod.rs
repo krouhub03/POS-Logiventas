@@ -132,6 +132,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(77),
@@ -141,6 +142,7 @@ mod tests {
                     quantity: 5.0,
                     unit_price_cents: 500000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
@@ -214,6 +216,7 @@ mod tests {
             &mut conn,
             CreateSaleInput {
                 user_id: Some(1),
+                dian_doc_type: None,
                 customer_id: None,
                 items: vec![CartItemInput {
                     product_id: Some(88),
@@ -223,6 +226,7 @@ mod tests {
                     quantity: 1.0,
                     unit_price_cents: 250000,
                     tax_rate_bp: Some(0),
+                        impoconsumo_rate_bp: None,
                     tax_fixed_cents: Some(0),
                     discount_cents: Some(0),
                 }],
