@@ -5,6 +5,17 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.5.0] - 2026-12-15
+
+### Agregado
+- Tarifas de IVA e impoconsumo por producto y línea de venta, conservadas en la base local del POS.
+- Metadatos fiscales DIAN y sincronización de la información tributaria entre POS y ERP.
+
+### Cambiado
+- El cálculo y envío de ventas conserva los impuestos desglosados por línea para su procesamiento fiscal en el ERP.
+
+---
+
 ## [0.4.15] - 2026-12-14
 ### Agregado
 - **Filtro "Ocultar Agotados" en Búsqueda de Productos (`SearchProductModal.tsx`, `products.rs`, `models/product.rs`, `types/index.ts`)**: nuevo interruptor rápido en la barra de resultados con contador de artículos ocultos, atajo de teclado **`Alt+A`**, preferencia persistente en `localStorage` y estado vacío con botón directo para volver a mostrar los agotados. Los servicios, artículos sin control de stock y productos compuestos con componentes disponibles permanecen siempre visibles.
