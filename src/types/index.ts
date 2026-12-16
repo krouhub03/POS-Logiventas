@@ -564,6 +564,13 @@ export interface OpenShiftInput {
 export interface CloseShiftInput {
   declaredCents: number;
   notes?: string;
+  paymentReconciliation?: CloseShiftPaymentInput[];
+}
+
+export interface CloseShiftPaymentInput {
+  code: string;
+  declaredCents: number;
+  notes?: string;
 }
 
 export interface ShiftPaymentBreakdown {

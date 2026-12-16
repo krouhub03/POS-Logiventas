@@ -9,7 +9,7 @@ Guía visual y paso a paso para cajeros, supervisores y administradores del punt
 1. [Desbloqueo de Caja con PIN](#1-desbloqueo-de-caja-con-pin)
 2. [Apertura de Turno de Caja (Base Inicial)](#2-apertura-de-turno-de-caja-base-inicial)
 3. [Flujo de Venta Rápida (Estación de Cobro `F1`)](#3-flujo-de-venta-rápida-estación-de-cobro-f1)
-4. [Manejo de Múltiples Clientes en Fila (Tickets en Espera `F6`)](#4-manejo-de-múltiples-clientes-en-fila-tickets-en-espera-f6)
+4. [Manejo de Múltiples Clientes en Fila (Tickets en Espera `Shift+F6`)](#4-manejo-de-múltiples-clientes-en-fila-tickets-en-espera-shiftf6)
 5. [Asignación de Clientes al Ticket (`F2`)](#5-asignación-de-clientes-al-ticket-f2)
 6. [Buscador Rápido (`F10`) y Venta de Artículos Varios (`Insert`)](#6-buscador-rápido-f10-y-venta-de-artículos-varios-insert)
 7. [Cobro y Medios de Pago Dinámicos (`F12`)](#7-cobro-y-medios-de-pago-dinámicos-f12)
@@ -85,11 +85,28 @@ Todas las ventanas y diálogos del sistema (Cobro `F12`, Clientes `F2`, Búsqued
 
 ---
 
-## 4. Manejo de Múltiples Clientes en Fila (Tickets en Espera `F6`)
+### H. Atajos de navegación y caja
+
+| Tecla / Atajo | Acción |
+|---|---|
+| `F5` | Abrir historial de ventas y devoluciones |
+| `F6` | Abrir Inteligencia y Reportes de Ventas |
+| `Shift` + `F6` o `Ctrl+E` | Poner el ticket actual en espera y abrir uno nuevo |
+| `F7` | Abrir configuración de la terminal |
+| `Shift` + `F7` | Registrar una entrada o salida manual de efectivo (según permisos) |
+| `F8` | Abrir Pedidos a Proveedores desde la Estación de Ventas |
+| `F8` o `Alt+N` | Abrir el formulario de producto o servicio desde el Catálogo (requiere `inventario:ajustar`) |
+| `F9` o `Alt+M` | Alternar precio de mayoreo en la línea seleccionada |
+| `Shift` + `F8` | Abrir manualmente el cajón monedero (solo Administrador) |
+| `Alt+R` | Reimprimir el ticket de la última venta |
+
+---
+
+## 4. Manejo de Múltiples Clientes en Fila (Tickets en Espera `Shift+F6`)
 
 Si un cliente está buscando más productos o su medio de pago mientras hay fila en mostrador:
 
-1. Presiona la tecla **`F6`** (o haz clic en el botón **`+`** junto a las pestañas superiores).
+1. Presiona **`Shift` + `F6`** o **`Ctrl+E`** (también puedes hacer clic en el botón **`+`** junto a las pestañas superiores).
 2. El ticket actual quedará guardado en espera y se abrirá un nuevo **`Ticket 2`** limpio para cobrarle de inmediato al siguiente cliente.
 3. Puedes cambiar entre tickets abiertos haciendo clic en sus pestañas superiores e incluso **renombrar una pestaña** haciendo doble clic sobre su título (ej. *"Mesa 3"* o *"Señor Juan"*).
 4. **Persistencia garantizada**: Aunque vayas al catálogo (`F3`), bloquees la pantalla o reinicies la aplicación, los productos de todos tus tickets en espera permanecen intactos.
@@ -159,7 +176,7 @@ Una vez listos los productos del ticket:
 7. **Gestión Automática de Fila al Cerrar la Venta:**
    - Al completarse el cobro, si tienes otros tickets en espera y todos ya contienen productos, el sistema crea y activa automáticamente un **nuevo ticket limpio** para recibir al siguiente cliente de inmediato sin tocar el ratón.
 8. **Apertura Automática del Cajón Monedero:**
-   - Al confirmar un cobro que incluya **Efectivo** o que genere **Cambio / Vueltos**, el sistema dispara automáticamente el pulso RJ11 a través de la impresora para abrir el cajón monedero, garantizando su apertura incluso si elegiste no imprimir el ticket de papel. También puedes abrirlo manualmente en cualquier momento con la tecla rápida **`F8`**.
+   - Al confirmar un cobro que incluya **Efectivo** o que genere **Cambio / Vueltos**, el sistema dispara automáticamente el pulso RJ11 a través de la impresora para abrir el cajón monedero, garantizando su apertura incluso si elegiste no imprimir el ticket de papel. Un administrador también puede abrirlo manualmente con **`Shift+F8`**.
 
 ---
 
@@ -188,7 +205,7 @@ Al terminar tu turno o al cierre del local:
 Presiona **`F3`** para administrar los productos (requiere permiso `inventario:ver`):
 
 - **Búsqueda y Filtros**: Busca por nombre, SKU o código de barras, filtra por *📦 Físicos*, *🛠️ Servicios* o *🍱 Combos*, o despliega el selector de **Etiquetas (`#tags`)** para filtrar por múltiples etiquetas a la vez.
-- **Crear o Editar Producto (`F8` o `Alt+N`)**:
+- **Crear o Editar Producto (`F8` o `Alt+N`, desde el Catálogo)**:
   - Selecciona la tipología adecuada:
     - **📦 Producto Físico**: Artículo simple con control de existencias en almacén.
     - **🛠️ Servicio**: Facturable sin descontar inventario.

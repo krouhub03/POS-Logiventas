@@ -8,7 +8,8 @@ use crate::erp_client::{get_setting, resolve_erp_config, ErpClient};
 use crate::error::{AppError, AppResult};
 use crate::models::shift::{
     CashMovementDto, CashShift, CloseShiftInput, CreateCashMovementInput, OpenShiftInput,
-    ShiftPaymentBreakdown, ShiftSummary, ShiftZReport, VoidCashMovementInput,
+    ShiftPaymentBreakdown, ShiftPaymentReconciliation, ShiftSummary, ShiftZReport,
+    VoidCashMovementInput,
 };
 
 pub fn internal_get_active_shift(conn: &rusqlite::Connection) -> AppResult<Option<CashShift>> {
@@ -344,7 +345,7 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
     // 1. Obtener todas las ventas agrupadas por medio de pago en este turno
     let mut p_stmt = conn.prepare(
         "SELECT 
-            COALESCE(p.method, 'other') as p_method,
+            COALESCE(pm.code, p.method, 'other') as p_method,
             COALESCE(pm.name, CASE 
                 WHEN LOWER(p.method) IN ('cash', 'efectivo') THEN 'Efectivo M/N'
                 WHEN LOWER(p.method) IN ('credit', 'credito', 'fiado') THEN 'Crédito / Fiado'
@@ -381,6 +382,38 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
     for r in rows {
         if let Ok(item) = r {
             breakdown_map.insert(item.code.to_lowercase(), item);
+        }
+    }
+
+    let mut cp_stmt = conn.prepare(
+        "SELECT
+            COALESCE(pm.code, cp.payment_method_id, cp.method_name, 'other') as p_method,
+            COALESCE(pm.name, cp.method_name, cp.payment_method_id, 'Otro medio') as p_name,
+            COALESCE(NULLIF(pm.type, ''), NULLIF(cp.method_type, ''), 'OTRO') as p_type,
+            COALESCE(SUM(cp.amount_cents), 0) as total_cents,
+            COUNT(cp.id) as count_tx
+         FROM customer_payments cp
+         LEFT JOIN payment_methods pm ON pm.id = cp.payment_method_id
+         WHERE cp.session_id = ?1
+         GROUP BY p_method, p_name, p_type",
+    )?;
+    let customer_payment_rows = cp_stmt.query_map(params![shift.id], |r| {
+        Ok(ShiftPaymentBreakdown {
+            code: r.get(0)?,
+            name: r.get(1)?,
+            payment_type: r.get(2)?,
+            amount_cents: r.get(3)?,
+            tx_count: r.get(4)?,
+        })
+    })?;
+    for row in customer_payment_rows {
+        let item = row?;
+        let key = item.code.to_lowercase();
+        if let Some(existing) = breakdown_map.get_mut(&key) {
+            existing.amount_cents += item.amount_cents;
+            existing.tx_count += item.tx_count;
+        } else {
+            breakdown_map.insert(key, item);
         }
     }
 
@@ -472,11 +505,29 @@ pub fn build_shift_z_report(conn: &Connection, shift_id: i64) -> AppResult<Shift
 
     let summary = get_shift_summary_for_shift(conn, &shift)?;
     let movements = list_shift_cash_movements_in_conn(conn, shift.id)?;
+    let payment_reconciliation_json: String = conn.query_row(
+        "SELECT payment_reconciliation_json FROM cash_sessions WHERE id = ?1",
+        params![shift.id],
+        |r| r.get(0),
+    )?;
+    let payment_reconciliation = serde_json::from_str(&payment_reconciliation_json).map_err(|error| {
+        AppError::Validation(format!(
+            "No se pudo leer la conciliación de medios del cierre: {error}"
+        ))
+    })?;
     Ok(ShiftZReport {
         shift,
         summary,
         movements,
+        payment_reconciliation,
     })
+}
+
+fn is_reconcilable_payment_method(method: &ShiftPaymentBreakdown) -> bool {
+    let payment_type = method.payment_type.trim().to_uppercase();
+    let code = method.code.trim().to_lowercase();
+    !matches!(payment_type.as_str(), "EFECTIVO" | "CREDITO")
+        && !matches!(code.as_str(), "cash" | "efectivo" | "credit" | "credito" | "fiado")
 }
 
 pub fn close_shift_in_conn(
@@ -493,6 +544,78 @@ pub fn close_shift_in_conn(
         .ok_or_else(|| AppError::Validation("No hay un turno de caja abierto para cerrar".into()))?;
 
     let summary = get_shift_summary_for_shift(conn, &active)?;
+    let mut reconciled_codes = std::collections::HashSet::new();
+    let mut payment_reconciliation = Vec::new();
+    for payment in &input.payment_reconciliation {
+        let code = payment.code.trim();
+        let key = code.to_lowercase();
+        if code.is_empty() || code.len() > 80 {
+            return Err(AppError::Validation(
+                "El código del medio de pago es inválido".into(),
+            ));
+        }
+        if !reconciled_codes.insert(key) {
+            return Err(AppError::Validation(format!(
+                "El medio de pago {code} está repetido en la conciliación"
+            )));
+        }
+        if payment.declared_cents < 0 {
+            return Err(AppError::Validation(format!(
+                "El valor declarado para {code} no puede ser negativo"
+            )));
+        }
+        let method = summary
+            .payment_breakdown
+            .iter()
+            .find(|method| method.code.trim().eq_ignore_ascii_case(code))
+            .ok_or_else(|| {
+                AppError::Validation(format!(
+                    "El medio de pago {code} no pertenece al resumen del turno"
+                ))
+            })?;
+        if !is_reconcilable_payment_method(method) {
+            return Err(AppError::Validation(format!(
+                "El medio de pago {code} no requiere conciliación física"
+            )));
+        }
+        let notes = payment
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if notes.as_ref().map_or(false, |value| value.len() > 250) {
+            return Err(AppError::Validation(format!(
+                "La observación para {code} supera los 250 caracteres"
+            )));
+        }
+        let difference_cents = payment.declared_cents - method.amount_cents;
+        if difference_cents != 0 && notes.is_none() {
+            return Err(AppError::Validation(format!(
+                "Justifica la diferencia reportada para {code}"
+            )));
+        }
+        payment_reconciliation.push(ShiftPaymentReconciliation {
+            code: method.code.clone(),
+            name: method.name.clone(),
+            payment_type: method.payment_type.clone(),
+            expected_cents: method.amount_cents,
+            declared_cents: payment.declared_cents,
+            difference_cents,
+            notes,
+        });
+    }
+    for method in &summary.payment_breakdown {
+        if is_reconcilable_payment_method(method)
+            && method.amount_cents > 0
+            && !reconciled_codes.contains(&method.code.trim().to_lowercase())
+        {
+            return Err(AppError::Validation(format!(
+                "Debes declarar el valor verificado para {}",
+                method.name
+            )));
+        }
+    }
 
     let shift_id = active.id;
     let folio = active.folio;
@@ -602,6 +725,12 @@ pub fn close_shift_in_conn(
         - cash_returns_cents
         - summary.cash_out_cents;
     let difference_cents = input.declared_cents - expected_cents;
+    let payment_reconciliation_json =
+        serde_json::to_string(&payment_reconciliation).map_err(|error| {
+            AppError::Validation(format!(
+                "No se pudo preparar la conciliación de medios del cierre: {error}"
+            ))
+        })?;
 
     let tx = conn.transaction()?;
 
@@ -613,14 +742,16 @@ pub fn close_shift_in_conn(
              declared_cents = ?3,
              difference_cents = ?4,
              notes = COALESCE(?5, notes),
-             status = 'closed'
-         WHERE id = ?6",
+             status = 'closed',
+             payment_reconciliation_json = ?6
+         WHERE id = ?7",
         params![
             input.declared_cents,
             expected_cents,
             input.declared_cents,
             difference_cents,
             input.notes,
+            payment_reconciliation_json,
             shift_id
         ],
     )?;
@@ -664,7 +795,8 @@ pub fn close_shift_in_conn(
         "totalEntradasEfectivo": (summary.cash_in_cents as f64) / 100.0,
         "totalSalidasEfectivo": (summary.cash_out_cents as f64) / 100.0,
         "totalIva": (total_iva_cents as f64) / 100.0,
-        "totalImpoconsumo": (total_impoconsumo_cents as f64) / 100.0
+        "totalImpoconsumo": (total_impoconsumo_cents as f64) / 100.0,
+        "conciliacionMedios": payment_reconciliation
     });
 
     tx.execute(
@@ -1171,6 +1303,7 @@ mod tests {
     use super::*;
     use crate::commands::customers::{record_customer_payment_in_conn, RecordCustomerPaymentInput};
     use crate::commands::sales::{create_sale_in_conn, create_sale_return_in_conn};
+    use crate::models::shift::CloseShiftPaymentInput;
     use crate::models::sale::{
         CartItemInput, CreateSaleInput, CreateSaleReturnInput, CreateSaleReturnItemInput,
         PaymentInput,
@@ -1358,6 +1491,7 @@ mod tests {
             &CloseShiftInput {
                 declared_cents: 8500000,
                 notes: Some("Cuadre perfecto".into()),
+                payment_reconciliation: vec![],
             },
         )
         .unwrap();
@@ -1442,12 +1576,55 @@ mod tests {
         // Ninguno de los abonos no-efectivo debe sumarse al cajón ni a customer_payments_cash_cents
         assert_eq!(summary.customer_payments_cash_cents, 0);
         assert_eq!(summary.expected_cash_cents, 5000000);
+        assert_eq!(
+            summary
+                .payment_breakdown
+                .iter()
+                .find(|method| method.code.eq_ignore_ascii_case("transfer"))
+                .map(|method| method.amount_cents),
+            Some(1200000)
+        );
+        assert_eq!(
+            summary
+                .payment_breakdown
+                .iter()
+                .find(|method| method.code.eq_ignore_ascii_case("TARJETA_DATAFONO"))
+                .map(|method| method.amount_cents),
+            Some(800000)
+        );
+
+        let missing_reason = close_shift_in_conn(
+            &mut conn,
+            &CloseShiftInput {
+                declared_cents: 5000000,
+                notes: None,
+                payment_reconciliation: vec![CloseShiftPaymentInput {
+                    code: "transfer".into(),
+                    declared_cents: 1100000,
+                    notes: None,
+                }],
+            },
+        )
+        .unwrap_err();
+        assert!(missing_reason.to_string().contains("Justifica"));
 
         let closed = close_shift_in_conn(
             &mut conn,
             &CloseShiftInput {
                 declared_cents: 5000000,
                 notes: None,
+                payment_reconciliation: vec![
+                    CloseShiftPaymentInput {
+                        code: "transfer".into(),
+                        declared_cents: 1200000,
+                        notes: None,
+                    },
+                    CloseShiftPaymentInput {
+                        code: "TARJETA_DATAFONO".into(),
+                        declared_cents: 800000,
+                        notes: None,
+                    },
+                ],
             },
         )
         .unwrap();
@@ -1464,6 +1641,13 @@ mod tests {
         assert_eq!(payload["totalBanco"].as_f64(), Some(12000.0));
         assert_eq!(payload["totalTarjeta"].as_f64(), Some(8000.0));
         assert_eq!(payload["totalDigital"].as_f64(), Some(0.0));
+        assert_eq!(payload["conciliacionMedios"].as_array().unwrap().len(), 2);
+        let report = build_shift_z_report(&conn, closed.id).unwrap();
+        assert_eq!(report.payment_reconciliation.len(), 2);
+        assert!(report
+            .payment_reconciliation
+            .iter()
+            .all(|payment| payment.difference_cents == 0));
     }
 
     #[test]
@@ -1595,6 +1779,7 @@ mod tests {
             &CloseShiftInput {
                 declared_cents: 4000000,
                 notes: Some("Cuadre perfecto con sangría".into()),
+                payment_reconciliation: vec![],
             },
         )
         .unwrap();

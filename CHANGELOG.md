@@ -5,6 +5,22 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.5.1] - 2026-12-15
+
+### Agregado
+- Conciliación de medios de pago no efectivos en el cierre de turno, con registro de diferencias, justificación y sincronización local/ERP.
+- Conteo opcional de efectivo por denominación de billetes y monedas, incluido en el cierre y el comprobante Z.
+
+### Cambiado
+- Rediseño adaptable del cierre de caja para ocupar la pantalla y mantener la información organizada en una vista compacta.
+- Buscador de productos `F10` a pantalla completa.
+- Documentación de atajos de teclado actualizada: `F6` abre reportes y `Shift+F6` o `Ctrl+E` crea un ticket en espera.
+
+### Corregido
+- Los descuadres de tarjeta, transferencia y otros medios digitales se concilian sin alterar el arqueo de efectivo ni su asiento contable.
+- El resumen por medio de pago incluye los abonos de cartera correspondientes.
+
+---
 ## [0.5.0] - 2026-12-15
 
 ### Agregado

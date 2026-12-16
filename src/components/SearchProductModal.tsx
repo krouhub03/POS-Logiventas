@@ -792,10 +792,10 @@ export function SearchProductModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/60 dark:bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 transition-colors"
+      className="fixed inset-0 z-50 bg-black/60 dark:bg-black/80 backdrop-blur-sm flex items-center justify-center transition-colors"
       onKeyDown={handleKeyDown}
     >
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 w-full max-w-6xl h-[92vh] sm:h-[90vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150 transition-colors">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 w-full h-full max-w-none rounded-none shadow-2xl flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150 transition-colors">
         {/* ====================================================================
             1. CABECERA UNIFICADA (BUSCADOR PROTAGONISTA + TIPO + VISTAS)
             Compacta 3 barras en 1 para maximizar el espacio de productos.

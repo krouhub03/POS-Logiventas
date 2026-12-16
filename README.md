@@ -28,7 +28,7 @@ Diseñado para operar en entornos comerciales exigentes (cigarrerías, minimarke
 - **Demonio de Sincronización Continua en Rust**: Tarea concurrente en segundo plano ejecutándose cada 15s que despacha la cola local (`sync_queue`), sube productos creados en caja, descarga catálogo y medios de pago, sincroniza deltas de inventario y gestiona reservas temporales de stock crítico.
 - **Control de Turnos de Caja y Arqueo (Z-Report)**: Apertura obligatoria de turno con base inicial en efectivo, seguimiento en tiempo real de recaudos por medio de pago y cierre de turno con declaración de efectivo contado y cálculo de diferencias (sobrante/faltante).
 - **Estación de Ventas de Alta Velocidad**:
-  - Visor de total a cobrar con soporte de múltiples tickets en espera simultáneos (`F6` / pestañas dinámicas).
+  - Visor de total a cobrar con soporte de múltiples tickets en espera simultáneos (`Shift+F6`, `Ctrl+E` o pestañas dinámicas).
   - Captura inteligente del escáner de código de barras (*Keyboard Wedge Interceptor* global), incluso si el cursor no está enfocado en la barra de búsqueda.
   - Persistencia total: la vista de ventas permanece viva en memoria y los tickets se respaldan en `localStorage`, evitando pérdidas al cambiar de módulo o reiniciar la aplicación.
   - Feedback acústico mediante Web Audio API sintetizado (tonos de éxito, advertencia de existencias y error).
@@ -86,7 +86,7 @@ El sistema utiliza una separación estricta de responsabilidades entre el fronte
 
 ### 1. Estación de Ventas (`F1`)
 - Lectura de códigos de barras (soporta códigos estándar o formato multiplicador `CANTIDAD*CODIGO`, ej. `5*75010001`).
-- Gestión de múltiples tickets en espera (`F6` o botón `+`) para atender a varios clientes simultáneamente.
+- Gestión de múltiples tickets en espera (`Shift+F6`, `Ctrl+E` o botón `+`) para atender a varios clientes simultáneamente.
 - Asignación de cliente al ticket (`F2` para buscar/crear, `Shift+F2` para desvincular).
 - Modal de Búsqueda Rápida de Productos (`F10`) con filtrado por nombre, código o etiquetas de color (`#tags`).
 - Modal de Artículo Común / Varios (`Insert`) para cobros rápidos de ítems no catalogados.
@@ -99,7 +99,7 @@ El sistema utiliza una separación estricta de responsabilidades entre el fronte
 ### 3. Catálogo de Productos, Servicios y Etiquetas (`F3`)
 - Búsqueda reactiva por texto, SKU, código de barras y filtro multi-selección por **Etiquetas (`#tags`)**.
 - Filtros rápidos por tipo (*Todos*, *📦 Físicos*, *🛠️ Servicios*).
-- Creación y edición (`F8` o `Alt+N`) con generador automático de SKU/código de barras, precios, costos, IVA (0%, 5%, 16%, 19%), unidades (`pza`, `kg`, `g`, `lt`, `caja`, `paq`, `serv`) y asignación de etiquetas.
+- Creación y edición (`F8` o `Alt+N`, desde el Catálogo) con generador automático de SKU/código de barras, precios, costos, IVA (0%, 5%, 16%, 19%), unidades (`pza`, `kg`, `g`, `lt`, `caja`, `paq`, `serv`) y asignación de etiquetas.
 - Gestor integrado de **Etiquetas Maestras** con paleta de colores hexadecimales.
 
 ### 4. Control de Existencias y Kardex (`F4`)
@@ -127,12 +127,18 @@ La interfaz está diseñada para operarse el 100% del tiempo sin necesidad de ut
 | **`Shift` + `F2`** | Ventas | Desvincular el cliente asignado al ticket actual |
 | **`F3`** | Global | Ir al Catálogo de Productos, Servicios y Etiquetas (requiere `inventario:ver`) |
 | **`F4`** | Global | Ir al Control de Inventario y Kardex (requiere `inventario:ver` / `inventario:ajustar`) |
-| **`F6`** | Ventas | Poner ticket actual en espera / Crear nueva pestaña de ticket |
+| **`F5`** | Ventas | Abrir historial de ventas y devoluciones |
+| **`F6`** | Ventas | Abrir Inteligencia y Reportes de Ventas |
+| **`Shift` + `F6`** o `Ctrl+E` | Ventas | Poner el ticket actual en espera y abrir uno nuevo |
 | **`F7`** | Global | Ir a Configuración de Hardware y Medios de Pago (requiere `pos:configuracion`) |
-| **`F8`** o `Alt+N` | Productos | Abrir modal para crear nuevo producto o servicio |
+| **`Shift` + `F7`** | Ventas | Registrar una entrada o salida manual de efectivo (según permisos) |
+| **`F8`** | Ventas | Ir a Pedidos a Proveedores |
+| **`F8`** o `Alt+N` | Catálogo | Abrir el formulario de producto o servicio (requiere `inventario:ajustar`) |
+| **`F9`** o `Alt+M` | Ventas | Alternar precio de mayoreo en la línea seleccionada |
 | **`F10`** | Ventas | Abrir buscador rápido de productos por nombre o etiqueta |
 | **`F11`** | Global | Alternar Pantalla Completa (Modo Kiosco sin barra de tareas) |
 | **`F12`** o `Ctrl+Espacio` | Ventas | Verificar stock y abrir modal de cobro del ticket actual |
+| **`Shift` + `F8`** | Ventas | Abrir manualmente el cajón monedero (solo Administrador) |
 | **`Alt` + `R`** | Ventas | Reimprimir inmediatamente el ticket de la última venta cobrada (`🖨️ Ticket Alt+R`) |
 | **`Alt` + `U`** | Ventas | Abrir el perfil del operador activo (cambio de PIN, tema y sonido) |
 | **`Insert`** | Ventas | Agregar artículo común o varios sin código |

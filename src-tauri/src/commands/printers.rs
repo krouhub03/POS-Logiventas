@@ -1394,6 +1394,39 @@ pub fn build_shift_escpos_payload(
         }
     }
 
+    if !z.payment_reconciliation.is_empty() {
+        payload.extend_from_slice(separator.as_bytes());
+        payload.push(b'\n');
+        payload.extend_from_slice(b"\x1B\x45\x01");
+        payload.extend_from_slice(&encode_escpos_text("CONCILIACION DE OTROS MEDIOS\n"));
+        payload.extend_from_slice(b"\x1B\x45\x00");
+        for payment in &z.payment_reconciliation {
+            let name: String = payment.name.chars().take(col_width).collect();
+            payload.extend_from_slice(&encode_escpos_text(&format!("{name}\n")));
+            payload.extend_from_slice(&encode_escpos_text(&format!(
+                "{}\n",
+                pad_cols("  Esperado:", &format_money(payment.expected_cents), col_width)
+            )));
+            payload.extend_from_slice(&encode_escpos_text(&format!(
+                "{}\n",
+                pad_cols("  Verificado:", &format_money(payment.declared_cents), col_width)
+            )));
+            let difference = if payment.difference_cents > 0 {
+                format!("+{}", format_money(payment.difference_cents))
+            } else {
+                format_money(payment.difference_cents)
+            };
+            payload.extend_from_slice(&encode_escpos_text(&format!(
+                "{}\n",
+                pad_cols("  Diferencia:", &difference, col_width)
+            )));
+            if let Some(notes) = payment.notes.as_deref().filter(|value| !value.is_empty()) {
+                let notes: String = notes.chars().take(col_width.saturating_sub(2)).collect();
+                payload.extend_from_slice(&encode_escpos_text(&format!("  Nota: {notes}\n")));
+            }
+        }
+    }
+
     if summary.customer_payments_other_cents > 0 {
         payload.extend_from_slice(&encode_escpos_text(&format!(
             "{}\n",
@@ -2070,7 +2103,7 @@ mod tests {
         use crate::commands::sales::create_sale_in_conn;
         use crate::commands::shifts::{close_shift_in_conn, open_shift_in_conn};
         use crate::models::sale::{CartItemInput, CreateSaleInput, PaymentInput};
-        use crate::models::shift::{CloseShiftInput, OpenShiftInput};
+        use crate::models::shift::{CloseShiftInput, CloseShiftPaymentInput, OpenShiftInput};
 
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
@@ -2152,6 +2185,11 @@ mod tests {
             &CloseShiftInput {
                 declared_cents: 6500000, // $65,000.00 exacto (Nequi no infla efectivo)
                 notes: Some("Turno entregado sin novedad".into()),
+                payment_reconciliation: vec![CloseShiftPaymentInput {
+                    code: "NEQUI".into(),
+                    declared_cents: 400000,
+                    notes: None,
+                }],
             },
         )
         .unwrap();
@@ -2163,6 +2201,8 @@ mod tests {
         assert!(text.contains("ARQUEO DE EFECTIVO EN CAJA"));
         assert!(text.contains("CONTADO FISICO:"));
         assert!(text.contains("$65,000.00"));
+        assert!(text.contains("CONCILIACION DE OTROS MEDIOS"));
+        assert!(text.contains("Verificado:"));
         assert!(text.contains("TOTAL VENTAS:"));
         assert!(text.contains("$15,000.00"));
         assert!(text.contains("Abonos Otros Medios:"));

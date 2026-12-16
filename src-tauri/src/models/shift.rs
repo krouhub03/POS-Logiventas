@@ -31,6 +31,16 @@ pub struct OpenShiftInput {
 pub struct CloseShiftInput {
     pub declared_cents: i64,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub payment_reconciliation: Vec<CloseShiftPaymentInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseShiftPaymentInput {
+    pub code: String,
+    pub declared_cents: i64,
+    pub notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +102,18 @@ pub struct ShiftPaymentBreakdown {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ShiftPaymentReconciliation {
+    pub code: String,
+    pub name: String,
+    pub payment_type: String,
+    pub expected_cents: i64,
+    pub declared_cents: i64,
+    pub difference_cents: i64,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShiftSummary {
     pub shift_id: i64,
     pub folio: String,
@@ -135,4 +157,6 @@ pub struct ShiftZReport {
     pub summary: ShiftSummary,
     #[serde(default)]
     pub movements: Vec<CashMovementDto>,
+    #[serde(default)]
+    pub payment_reconciliation: Vec<ShiftPaymentReconciliation>,
 }

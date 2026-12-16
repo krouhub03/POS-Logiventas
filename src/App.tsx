@@ -385,7 +385,7 @@ function App() {
           </div>
         )}
 
-        {/* VISTA DE INTELIGENCIA Y REPORTES DE VENTAS (F8) */}
+        {/* VISTA DE INTELIGENCIA Y REPORTES DE VENTAS (F6) */}
         {currentView === "reports" && (
           <div className="absolute inset-0 z-40 bg-slate-100 dark:bg-slate-950 overflow-hidden">
             <SalesReportsPage
