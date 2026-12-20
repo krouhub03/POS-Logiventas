@@ -198,14 +198,12 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
   const [formBarcode, setFormBarcode] = useState("");
   const [formName, setFormName] = useState("");
   const [formCategoryId, setFormCategoryId] = useState<number | null>(null);
-  const [formCategorySearch, setFormCategorySearch] = useState("");
-  const [quickCategoryBusy, setQuickCategoryBusy] = useState(false);
   const [formPriceStr, setFormPriceStr] = useState("");
   const [formWholesalePriceStr, setFormWholesalePriceStr] = useState("");
   const [formCostStr, setFormCostStr] = useState("");
   const [formMarkupStr, setFormMarkupStr] = useState("");
   const [formTaxRateBp, setFormTaxRateBp] = useState<number>(0);
-  const [formTaxMode, setFormTaxMode] = useState<"base" | "included">("base");
+  const [formTaxMode, setFormTaxMode] = useState<"base" | "included">("included");
   const [isPackCalcOpen, setIsPackCalcOpen] = useState(false);
   const [packCostStr, setPackCostStr] = useState("");
   const [packUnitsStr, setPackUnitsStr] = useState("12");
@@ -217,11 +215,15 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
   const [formTags, setFormTags] = useState("");
   const [availableSuppliers, setAvailableSuppliers] = useState<Supplier[]>([]);
   const [formSupplierIds, setFormSupplierIds] = useState<string[]>([]);
+  const [isSuggestedTagsOpen, setIsSuggestedTagsOpen] = useState(false);
+  const [isMoreSuppliersOpen, setIsMoreSuppliersOpen] = useState(false);
   const [formSubmitting, setFormSubmitting] = useState(false);
 
   // Estados de Imagen del Producto
   const [formImagePreview, setFormImagePreview] = useState<string | null>(null);
   const [formImageBase64, setFormImageBase64] = useState<string | null>(null);
+  const formImageBase64Ref = useRef<string | null>(null);
+  formImageBase64Ref.current = formImageBase64;
   const [formImageDeleted, setFormImageDeleted] = useState(false);
   const [isDraggingImage, setIsDraggingImage] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -348,10 +350,17 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     return rawCents;
   }, [formPriceStr, formTaxRateBp, formTaxMode]);
 
-  const formTaxBreakdown = useMemo(
-    () => calcPvpFromBaseWithTax(formEffectiveBasePriceCents, formTaxRateBp),
-    [formEffectiveBasePriceCents, formTaxRateBp]
-  );
+  const formTaxBreakdown = useMemo(() => {
+    const ivaBreakdown = calcPvpFromBaseWithTax(formEffectiveBasePriceCents, formTaxRateBp);
+    const incBp = editingProduct?.impoconsumoRateBp ?? 0;
+    const fixedCents = editingProduct?.taxFixedCents ?? 0;
+    const extraPvp = calcProductPvpCents(formEffectiveBasePriceCents, formTaxRateBp, fixedCents, incBp);
+    return {
+      baseCents: ivaBreakdown.baseCents,
+      taxCents: extraPvp - ivaBreakdown.baseCents,
+      pvpCents: extraPvp,
+    };
+  }, [formEffectiveBasePriceCents, formTaxRateBp, editingProduct]);
 
   const formProfitability = useMemo(
     () => calcProfitability(formEffectiveCostCents, formEffectiveBasePriceCents),
@@ -428,6 +437,47 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           ? calcBaseFromPvpWithTax(rawCents, formTaxRateBp)
           : rawCents;
       const nextProf = calcProfitability(formEffectiveCostCents, baseCents);
+      setFormMarkupStr(nextProf.markupPct.toFixed(1));
+    }
+  };
+
+  const handleFormTaxModeChange = (nextMode: "base" | "included") => {
+    if (nextMode === formTaxMode) return;
+    if (formTaxRateBp > 0) {
+      const currentBaseCents = formEffectiveBasePriceCents;
+      if (currentBaseCents > 0) {
+        const nextDisplayPrice =
+          nextMode === "included"
+            ? calcPvpFromBaseWithTax(currentBaseCents, formTaxRateBp).pvpCents
+            : currentBaseCents;
+        setFormPriceStr(centsToInputStr(nextDisplayPrice));
+      }
+
+      const rawWholesaleCents = toCents(formWholesalePriceStr || "0");
+      if (rawWholesaleCents > 0) {
+        const currentWholesaleBase =
+          formTaxMode === "included"
+            ? calcBaseFromPvpWithTax(rawWholesaleCents, formTaxRateBp)
+            : rawWholesaleCents;
+        const nextDisplayWholesale =
+          nextMode === "included"
+            ? calcPvpFromBaseWithTax(currentWholesaleBase, formTaxRateBp).pvpCents
+            : currentWholesaleBase;
+        setFormWholesalePriceStr(centsToInputStr(nextDisplayWholesale));
+      }
+    }
+    setFormTaxMode(nextMode);
+  };
+
+  const handleFormTaxRateChange = (nextBp: number) => {
+    setFormTaxRateBp(nextBp);
+    if (formEffectiveCostCents > 0 && formPriceStr.trim() !== "") {
+      const rawCents = toCents(formPriceStr || "0");
+      const nextBaseCents =
+        nextBp > 0 && formTaxMode === "included"
+          ? calcBaseFromPvpWithTax(rawCents, nextBp)
+          : rawCents;
+      const nextProf = calcProfitability(formEffectiveCostCents, nextBaseCents);
       setFormMarkupStr(nextProf.markupPct.toFixed(1));
     }
   };
@@ -525,69 +575,6 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       if (offSync) offSync();
     };
   }, [refreshTaxonomyOnly]);
-
-  // Reactivar o crear una categoría al instante desde el buscador de chips del modal de producto
-  const handleQuickActivateCategory = async (cat: CategoryDetailed) => {
-    try {
-      setQuickCategoryBusy(true);
-      await api.categories.update(
-        cat.id,
-        cat.name,
-        true,
-        cat.parentId ?? null,
-        cat.suggestedTags ?? null
-      );
-      await refreshTaxonomyOnly();
-      notifyTaxonomyChanged();
-      setFormCategoryId(cat.id);
-      setFormCategorySearch("");
-      showNotification(`✓ Categoría "${cat.name}" reactivada y seleccionada.`);
-      api.sync
-        .syncCatalog()
-        .then(() => {
-          refreshTaxonomyOnly();
-          notifyTaxonomyChanged();
-        })
-        .catch(() => {});
-    } catch (err: unknown) {
-      modalAlert({
-        title: "No se pudo reactivar la categoría",
-        message: String(err),
-        variant: "error",
-      });
-    } finally {
-      setQuickCategoryBusy(false);
-    }
-  };
-
-  const handleQuickCreateCategory = async (rawName: string) => {
-    const cleanName = rawName.trim();
-    if (!cleanName) return;
-    try {
-      setQuickCategoryBusy(true);
-      const created = await api.categories.create(cleanName, null, null);
-      await refreshTaxonomyOnly();
-      notifyTaxonomyChanged();
-      setFormCategoryId(created.id);
-      setFormCategorySearch("");
-      showNotification(`✓ Categoría "${created.name}" creada y seleccionada.`);
-      api.sync
-        .syncCatalog()
-        .then(() => {
-          refreshTaxonomyOnly();
-          notifyTaxonomyChanged();
-        })
-        .catch(() => {});
-    } catch (err: unknown) {
-      modalAlert({
-        title: "No se pudo crear la categoría",
-        message: String(err),
-        variant: "error",
-      });
-    } finally {
-      setQuickCategoryBusy(false);
-    }
-  };
 
   // Mapa de colores por nombre de etiqueta para renderizado instantáneo
   const tagColorMap = useMemo(() => {
@@ -1117,13 +1104,12 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormBarcode("");
     setFormName("");
     setFormCategoryId(null);
-    setFormCategorySearch("");
     setFormPriceStr("");
     setFormWholesalePriceStr("");
     setFormCostStr("");
     setFormMarkupStr("");
     setFormTaxRateBp(0);
-    setFormTaxMode("base");
+    setFormTaxMode("included");
     setIsPackCalcOpen(false);
     setPackCostStr("");
     setPackUnitsStr("12");
@@ -1134,6 +1120,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormMaxStock(0);
     setFormTags("");
     setFormSupplierIds([]);
+    setIsSuggestedTagsOpen(false);
+    setIsMoreSuppliersOpen(false);
     setFormImagePreview(null);
     setFormImageBase64(null);
     setFormImageDeleted(false);
@@ -1158,9 +1146,18 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           )?.id ?? null
         : null);
     setFormCategoryId(resolvedCatId);
-    setFormCategorySearch("");
-    setFormPriceStr((p.priceCents / 100).toFixed(2));
-    setFormWholesalePriceStr(((p.wholesalePriceCents ?? 0) / 100).toFixed(2));
+    const savedPriceMode: "base" | "included" = p.priceMode === "base" ? "base" : "included";
+    const displayPriceCents =
+      p.taxRateBp > 0 && savedPriceMode === "included"
+        ? calcPvpFromBaseWithTax(p.priceCents, p.taxRateBp).pvpCents
+        : p.priceCents;
+    const rawWholesale = p.wholesalePriceCents ?? 0;
+    const displayWholesaleCents =
+      rawWholesale > 0 && p.taxRateBp > 0 && savedPriceMode === "included"
+        ? calcPvpFromBaseWithTax(rawWholesale, p.taxRateBp).pvpCents
+        : rawWholesale;
+    setFormPriceStr((displayPriceCents / 100).toFixed(2));
+    setFormWholesalePriceStr((displayWholesaleCents / 100).toFixed(2));
     setFormCostStr((p.costCents / 100).toFixed(2));
     if (p.costCents > 0 && p.priceCents > 0) {
       const initialProf = calcProfitability(p.costCents, p.priceCents);
@@ -1169,7 +1166,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       setFormMarkupStr("");
     }
     setFormTaxRateBp(p.taxRateBp);
-    setFormTaxMode("base");
+    setFormTaxMode(savedPriceMode);
     setIsPackCalcOpen(false);
     setPackCostStr("");
     setPackUnitsStr("12");
@@ -1180,6 +1177,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormMaxStock(p.maxStock ?? 0);
     setFormTags(parseTags(p.tags, dbTags).join(", "));
     setFormSupplierIds([]);
+    setIsSuggestedTagsOpen(false);
+    setIsMoreSuppliersOpen(false);
     if (!p.isService) {
       api.orders.getProductSuppliers({ localProductId: p.id }).then(setFormSupplierIds).catch(() => {});
     }
@@ -1197,7 +1196,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           if (b64) {
             setFormImagePreview((prev) => {
               // No sobrescribir si el usuario ya seleccionó una foto nueva en el formulario
-              return formImageBase64 ? prev : b64;
+              return formImageBase64Ref.current ? prev : b64;
             });
           }
         })
@@ -1249,7 +1248,11 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     }
 
     const priceCents = formEffectiveBasePriceCents;
-    const wholesalePriceCents = toCents(formWholesalePriceStr || "0");
+    const rawWholesaleCents = toCents(formWholesalePriceStr || "0");
+    const wholesalePriceCents =
+      rawWholesaleCents > 0 && formTaxRateBp > 0 && formTaxMode === "included"
+        ? calcBaseFromPvpWithTax(rawWholesaleCents, formTaxRateBp)
+        : rawWholesaleCents;
     const costCents = formIsBundle ? bundleTotalCostCents : toCents(formCostStr);
 
     if (priceCents < 0) {
@@ -1312,6 +1315,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           name: formName.trim(),
           categoryId: formCategoryId,
           priceCents,
+          priceMode: formTaxMode,
           wholesalePriceCents,
           costCents,
           taxRateBp: formTaxRateBp,
@@ -1356,6 +1360,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           name: formName.trim(),
           categoryId: formCategoryId,
           priceCents,
+          priceMode: formTaxMode,
           wholesalePriceCents,
           costCents,
           taxRateBp: formTaxRateBp,
@@ -3539,19 +3544,19 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           MODAL: CREAR O EDITAR PRODUCTO / SERVICIO / COMBO
           ============================================================== */}
       {isFormOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-4xl lg:max-w-5xl max-h-[92vh] shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95">
-            <header className="px-6 py-3.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-2.5">
-                <span className="text-xl">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-stretch justify-stretch p-2 sm:p-3">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full h-full shadow-2xl flex flex-col overflow-hidden animate-in fade-in duration-150">
+            <header className="px-5 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800/60 flex items-center justify-center text-lg shrink-0">
                   {editingProduct ? "✏️" : formIsBundle ? "🍱" : formIsService ? "🛠️" : "✨"}
-                </span>
+                </div>
                 <div>
-                  <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <h2 className="text-base sm:text-lg font-black text-slate-900 dark:text-white flex items-center gap-1.5 leading-tight">
                     <span>{editingProduct ? "Modificar" : "Nuevo"}</span>
                     <span>{formIsBundle ? "Producto Compuesto" : formIsService ? "Servicio" : "Producto"}</span>
                   </h2>
-                  <p className="text-[11px] text-slate-400 font-medium">
+                  <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
                     {formIsBundle
                       ? "Configura la receta de componentes con descuento atómico de inventario"
                       : formIsService
@@ -3560,232 +3565,85 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setIsFormOpen(false)}
-                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-base font-bold cursor-pointer"
-                title="Cerrar (Esc)"
-              >
-                ✕
-              </button>
+
+              <div className="flex items-center gap-2.5 ml-auto">
+                {/* Selector compacto de Tipo de Registro */}
+                <div className="inline-flex items-center p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormIsService(false);
+                      setFormIsBundle(false);
+                      if (["serv", "hr", "día", "mes", "sesión", "cons", "dom", "ev"].includes(formUnit)) {
+                        setFormUnit("pza");
+                      }
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                      !formIsService && !formIsBundle
+                        ? "bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs ring-1 ring-indigo-500/20"
+                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                    }`}
+                  >
+                    <span>Físico</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormIsService(true);
+                      setFormIsBundle(false);
+                      if (["pza", "kg", "g", "lt", "ml", "caja", "paq", "m"].includes(formUnit)) {
+                        setFormUnit("serv");
+                      }
+                      setFormStock(0);
+                      setFormMinStock(0);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                      formIsService
+                        ? "bg-white dark:bg-slate-900 text-cyan-700 dark:text-cyan-300 shadow-xs ring-1 ring-cyan-500/20"
+                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                    }`}
+                  >
+                    <span>Servicio</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormIsService(false);
+                      setFormIsBundle(true);
+                      setFormUnit("pza");
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                      formIsBundle
+                        ? "bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 shadow-xs ring-1 ring-purple-500/20"
+                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                    }`}
+                  >
+                    <span>Producto Compuesto</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setIsFormOpen(false)}
+                  className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors text-base font-bold cursor-pointer"
+                  title="Cerrar (Esc)"
+                >
+                  ✕
+                </button>
+              </div>
             </header>
 
             <form onSubmit={handleSaveProduct} className="flex-1 flex flex-col min-h-0 overflow-hidden">
-              <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
-                {/* SELECTOR DE TIPO (PRODUCTO FÍSICO VS SERVICIO VS COMBO) */}
-                <div className="bg-slate-50 dark:bg-slate-950/60 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-2">
-                    Tipo de Registro
-                  </label>
-                  <div className="grid grid-cols-3 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormIsService(false);
-                        setFormIsBundle(false);
-                        if (["serv", "hr", "día", "mes", "sesión", "cons", "dom", "ev"].includes(formUnit)) {
-                          setFormUnit("pza");
-                        }
-                      }}
-                      className={`py-2 px-2.5 rounded-xl border text-xs font-bold flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
-                        !formIsService && !formIsBundle
-                          ? "bg-indigo-50 dark:bg-indigo-950/60 border-indigo-500 text-indigo-700 dark:text-indigo-300 ring-2 ring-indigo-500/20 shadow-xs"
-                          : "border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-800"
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">📦 Físico</span>
-                      <span className="text-[9px] text-slate-400 font-normal">Stock Directo</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormIsService(true);
-                        setFormIsBundle(false);
-                        if (["pza", "kg", "g", "lt", "ml", "caja", "paq", "m"].includes(formUnit)) {
-                          setFormUnit("serv");
-                        }
-                        setFormStock(0);
-                        setFormMinStock(0);
-                      }}
-                      className={`py-2 px-2.5 rounded-xl border text-xs font-bold flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
-                        formIsService
-                          ? "bg-cyan-50 dark:bg-cyan-950/60 border-cyan-500 text-cyan-700 dark:text-cyan-300 ring-2 ring-cyan-500/20 shadow-xs"
-                          : "border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-800"
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">🛠️ Servicio</span>
-                      <span className="text-[9px] text-slate-400 font-normal">Sin Stock</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormIsService(false);
-                        setFormIsBundle(true);
-                        setFormUnit("pza");
-                      }}
-                      className={`py-2 px-2.5 rounded-xl border text-xs font-bold flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
-                        formIsBundle
-                          ? "bg-purple-50 dark:bg-purple-950/60 border-purple-500 text-purple-700 dark:text-purple-300 ring-2 ring-purple-500/20 shadow-xs"
-                          : "border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-800"
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">🍱 Producto Compuesto</span>
-                      <span className="text-[9px] text-purple-500 font-normal">Receta Hijos</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* GRID PRINCIPAL RESPONSIVO (2 COLUMNAS EN ESCRITORIO/TABLET, 1 EN PANTALLAS PEQUEÑAS) */}
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-                  {/* COLUMNA IZQUIERDA: IDENTIFICACIÓN, NOMBRE Y PRECIOS (lg:col-span-6) */}
-                  <div className="lg:col-span-6 space-y-4">
-                    {/* CÓDIGO DE BARRAS & SKU */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <div className="flex items-center justify-between mb-1">
-                          <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                            Código de Barras
-                          </label>
-                          <button
-                            type="button"
-                            onClick={() => setFormBarcode(Date.now().toString().slice(-8))}
-                            className="text-[10px] text-indigo-600 dark:text-indigo-400 font-semibold hover:underline cursor-pointer"
-                          >
-                            Generar aleatorio
-                          </button>
-                        </div>
-                        <input
-                          type="text"
-                          placeholder="Escanear o ingresar…"
-                          value={formBarcode}
-                          onChange={(e) => setFormBarcode(e.target.value)}
-                          className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                          SKU / Clave Interna *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="Ej. PROD-001"
-                          value={formSku}
-                          onChange={(e) => setFormSku(e.target.value)}
-                          className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                        />
-                      </div>
-                    </div>
-
-                    {/* NOMBRE / DESCRIPCIÓN */}
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                        Nombre del {formIsService ? "Servicio" : formIsBundle ? "Producto Compuesto" : "Producto"} *
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        placeholder={
-                          formIsService
-                            ? "Ej. Mantenimiento Preventivo, Asesoría, Domicilio"
-                            : formIsBundle
-                            ? "Ej. Pack Familiar 2x1, Paquete Escolar Básico"
-                            : "Ej. Coca Cola 600ml, Azúcar 1kg, Cuaderno 100 Hojas"
-                        }
-                        value={formName}
-                        onChange={(e) => setFormName(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
-
-                    {/* FOTOGRAFÍA DEL PRODUCTO (OFFLINE LOCAL + SYNC) */}
+              <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3">
+                {/* GRID PRINCIPAL COMPACTO PANTALLA COMPLETA (7+5 EN ESCRITORIO, 1 COLUMNA EN PANTALLAS PEQUEÑAS) */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+                  {/* COLUMNA IZQUIERDA: FOTO + IDENTIFICACIÓN Y CATEGORÍA (<select>) (lg:col-span-7) */}
+                  <div className="lg:col-span-7 space-y-3">
+                    {/* TARJETA INTEGRADA: FOTO COMPACTA + CÓDIGO/SKU + NOMBRE */}
                     <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800">
-                      <div className="flex items-center justify-between mb-2">
-                        <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                          <span>📷 Fotografía del Producto</span>
-                          <span className="text-[10px] text-slate-400 font-normal">Almacenamiento Local Offline</span>
-                        </label>
-                        {formImagePreview && (
-                          <button
-                            type="button"
-                            onClick={handleRemoveImage}
-                            className="text-[11px] font-bold text-red-600 dark:text-red-400 hover:underline cursor-pointer flex items-center gap-1"
-                          >
-                            ✕ Quitar Foto
-                          </button>
-                        )}
-                      </div>
-
-                      <div
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          setIsDraggingImage(true);
-                        }}
-                        onDragLeave={(e) => {
-                          e.preventDefault();
-                          setIsDraggingImage(false);
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          setIsDraggingImage(false);
-                          const file = e.dataTransfer.files?.[0];
-                          if (file) {
-                            processImageFile(file);
-                          }
-                        }}
-                        className={`p-3 rounded-2xl border-2 transition-all flex items-center gap-3.5 ${
-                          isDraggingImage
-                            ? "border-indigo-500 bg-indigo-50/80 dark:bg-indigo-950/50 scale-[1.01]"
-                            : "border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/40 hover:border-slate-400 dark:hover:border-slate-600"
-                        }`}
-                      >
-                        <div
-                          onClick={() => fileInputRef.current?.click()}
-                          className="w-16 h-16 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 flex items-center justify-center overflow-hidden shrink-0 shadow-xs cursor-pointer hover:opacity-90"
-                          title="Clic para seleccionar imagen"
-                        >
-                          {(() => {
-                            const kind = formIsBundle ? "bundle" : formIsService ? "service" : "product";
-                            const displayPreview = formImagePreview || getDefaultProductImage(kind);
-
-                            return (
-                              <img
-                                src={displayPreview}
-                                alt="Preview"
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  handleOpenLightbox(
-                                    displayPreview,
-                                    formName || "Foto del Producto",
-                                    formSku ? `SKU: ${formSku}` : undefined,
-                                    editingProduct?.id
-                                  );
-                                }}
-                                title="Doble clic para maximizar imagen"
-                                className="w-full h-full object-cover cursor-zoom-in"
-                                onError={async (e) => {
-                                  if (editingProduct?.id && formImagePreview) {
-                                    try {
-                                      const b64 = await api.products.getImageBase64(editingProduct.id);
-                                      if (b64) {
-                                        setFormImagePreview(b64);
-                                        return;
-                                      }
-                                    } catch (err) {
-                                      console.warn("[ProductsPage] Error al cargar fallback Base64:", err);
-                                    }
-                                  }
-                                  (e.currentTarget as HTMLImageElement).src = getDefaultProductImage(kind);
-                                }}
-                              />
-                            );
-                          })()}
-                        </div>
-
-                        <div className="flex-1 space-y-1">
+                      <div className="flex flex-col sm:flex-row gap-3 items-start">
+                        {/* Miniatura Foto Compacta (Clic, Arrastrar o Ctrl+V) */}
+                        <div className="flex sm:flex-col items-center gap-2 sm:gap-1 shrink-0">
                           <input
                             type="file"
                             ref={fileInputRef}
@@ -3793,32 +3651,155 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             onChange={handleImageFileChange}
                             className="hidden"
                           />
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => fileInputRef.current?.click()}
-                              className="px-3 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 font-bold text-xs hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                          <div
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              setIsDraggingImage(true);
+                            }}
+                            onDragLeave={(e) => {
+                              e.preventDefault();
+                              setIsDraggingImage(false);
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              setIsDraggingImage(false);
+                              const file = e.dataTransfer.files?.[0];
+                              if (file) {
+                                processImageFile(file);
+                              }
+                            }}
+                            onClick={() => fileInputRef.current?.click()}
+                            title="Clic para cambiar imagen, arrastra una foto aquí o pega con Ctrl+V"
+                            className={`relative w-20 h-20 sm:w-24 sm:h-24 rounded-xl border-2 bg-white dark:bg-slate-900 flex items-center justify-center overflow-hidden cursor-pointer transition-all group ${
+                              isDraggingImage
+                                ? "border-indigo-500 ring-2 ring-indigo-500/30 scale-105"
+                                : "border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                            }`}
+                          >
+                            {(() => {
+                              const kind = formIsBundle ? "bundle" : formIsService ? "service" : "product";
+                              const displayPreview = formImagePreview || getDefaultProductImage(kind);
+                              return (
+                                <img
+                                  src={displayPreview}
+                                  alt="Preview"
+                                  onDoubleClick={(e) => {
+                                    e.stopPropagation();
+                                    handleOpenLightbox(
+                                      displayPreview,
+                                      formName || "Foto del Producto",
+                                      formSku ? `SKU: ${formSku}` : undefined,
+                                      editingProduct?.id
+                                    );
+                                  }}
+                                  className="w-full h-full object-contain p-1"
+                                  onError={async (e) => {
+                                    if (editingProduct?.id && formImagePreview) {
+                                      try {
+                                        const b64 = await api.products.getImageBase64(editingProduct.id);
+                                        if (b64) {
+                                          setFormImagePreview(b64);
+                                          return;
+                                        }
+                                      } catch (err) {
+                                        console.warn("[ProductsPage] Error al cargar fallback Base64:", err);
+                                      }
+                                    }
+                                    (e.currentTarget as HTMLImageElement).src = getDefaultProductImage(kind);
+                                  }}
+                                />
+                              );
+                            })()}
+                            <span
+                              className="absolute bottom-1 right-1 w-6 h-6 rounded-lg bg-white/95 dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 shadow-xs flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 group-hover:bg-indigo-600 group-hover:text-white group-hover:border-indigo-600 transition-colors"
+                              aria-hidden="true"
                             >
-                              <span>📁 {formImagePreview ? "Cambiar Imagen" : "Examinar..."}</span>
-                            </button>
-                            <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                              o arrastra una foto aquí
+                              📷
                             </span>
+                            {formImagePreview && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRemoveImage();
+                                }}
+                                title="Quitar fotografía"
+                                className="absolute top-1 right-1 w-5 h-5 rounded-md bg-rose-500/90 hover:bg-rose-600 text-white text-[10px] font-black flex items-center justify-center shadow-xs cursor-pointer"
+                              >
+                                ✕
+                              </button>
+                            )}
                           </div>
-                          <p className="text-[10px] text-slate-400 flex items-center gap-1">
-                            <span>💡 También puedes pegar cualquier foto copiada con</span>
-                            <kbd className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono font-bold text-[9px]">
-                              Ctrl + V
-                            </kbd>
-                          </p>
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            Ctrl+V · Arrastra
+                          </span>
+                        </div>
+
+                        {/* Campos de Identificación a la derecha de la foto */}
+                        <div className="flex-1 w-full space-y-2.5 min-w-0">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                                  Código de Barras
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => setFormBarcode(Date.now().toString().slice(-8))}
+                                  className="text-[10px] text-indigo-600 dark:text-indigo-400 font-semibold hover:underline cursor-pointer"
+                                >
+                                  Generar aleatorio
+                                </button>
+                              </div>
+                              <input
+                                type="text"
+                                placeholder="Escanear o ingresar…"
+                                value={formBarcode}
+                                onChange={(e) => setFormBarcode(e.target.value)}
+                                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                                SKU / Clave Interna *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                placeholder="Ej. PROD-001"
+                                value={formSku}
+                                onChange={(e) => setFormSku(e.target.value)}
+                                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                              Nombre del {formIsService ? "Servicio" : formIsBundle ? "Producto Compuesto" : "Producto"} *
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              placeholder={
+                                formIsService
+                                  ? "Ej. Mantenimiento Preventivo, Asesoría, Domicilio"
+                                  : formIsBundle
+                                  ? "Ej. Pack Familiar 2x1, Paquete Escolar Básico"
+                                  : "Ej. Coca Cola 600ml, Azúcar 1kg, Cuaderno 100 Hojas"
+                              }
+                              value={formName}
+                              onChange={(e) => setFormName(e.target.value)}
+                              className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
                         </div>
                       </div>
                     </div>
 
-                    {/* CATEGORÍA DEL PRODUCTO (CHIPS INTERACTIVOS ESTILO ETIQUETAS) */}
+                    {/* CATEGORÍA Y SUBCATEGORÍA (SELECTS SIMPLIFICADOS COMPACTOS) */}
                     {(() => {
-                      const norm = (s: string) =>
-                        s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
                       const activeCats = categoriesDetailed.filter((c) => c.active);
                       const rootCats = activeCats.filter((c) => !c.parentId);
                       const selectedCat = formCategoryId
@@ -3831,31 +3812,10 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         ? categoriesDetailed.find((c) => c.id === selectedRootId) ?? null
                         : null;
 
-                      const baseRoots =
+                      const selectableRoots =
                         selectedRootCat && !rootCats.some((c) => c.id === selectedRootCat.id)
                           ? [selectedRootCat, ...rootCats]
                           : rootCats;
-
-                      const qTrimmed = formCategorySearch.trim();
-                      const qNorm = norm(qTrimmed);
-                      const visibleRoots = qNorm
-                        ? baseRoots.filter((cat) => {
-                            if (norm(cat.name).includes(qNorm)) return true;
-                            return activeCats.some(
-                              (sub) => sub.parentId === cat.id && norm(sub.name).includes(qNorm)
-                            );
-                          })
-                        : baseRoots;
-
-                      const matchingInactiveCats = qNorm
-                        ? categoriesDetailed.filter(
-                            (c) => !c.active && norm(c.name).includes(qNorm)
-                          )
-                        : [];
-
-                      const hasExactMatch = qNorm
-                        ? categoriesDetailed.some((c) => norm(c.name) === qNorm)
-                        : true;
 
                       const rawSubCats = selectedRootId
                         ? activeCats.filter((c) => c.parentId === selectedRootId)
@@ -3867,190 +3827,83 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           ? [selectedCat, ...rawSubCats]
                           : rawSubCats;
 
+                      const selectedSubId =
+                        selectedCat && selectedCat.parentId === selectedRootId
+                          ? selectedCat.id
+                          : "";
+
                       return (
-                        <div className="p-3.5 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
-                              <span>📁 Categoría del Producto</span>
-                              <span className="text-[10px] text-slate-400 font-normal">
-                                Pulsa para activar o desactivar
-                              </span>
-                            </label>
-                            <button
-                              type="button"
-                              onClick={() => setIsTaxonomyModalOpen(true)}
-                              className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-1 shrink-0"
-                            >
-                              <span>⚙️ Gestionar Categorías</span>
-                            </button>
-                          </div>
-
-                          {/* Buscador rápido de categorías */}
-                          <div className="relative">
-                            <input
-                              type="text"
-                              value={formCategorySearch}
-                              onChange={(e) => setFormCategorySearch(e.target.value)}
-                              placeholder="🔍 Buscar categoría..."
-                              className="w-full px-3 py-1.5 pr-7 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                            />
-                            {formCategorySearch && (
-                              <button
-                                type="button"
-                                onClick={() => setFormCategorySearch("")}
-                                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-xs font-bold cursor-pointer"
-                                title="Limpiar búsqueda"
+                        <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                                  Categoría
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => setIsTaxonomyModalOpen(true)}
+                                  className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                >
+                                  Gestionar
+                                </button>
+                              </div>
+                              <select
+                                value={selectedRootId ?? ""}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setFormCategoryId(val ? Number(val) : null);
+                                }}
+                                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                               >
-                                ✕
-                              </button>
-                            )}
-                          </div>
-
-                          {/* Chips seleccionables de categorías principales */}
-                          {visibleRoots.length > 0 ? (
-                            <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto pt-0.5">
-                              {visibleRoots.map((cat) => {
-                                const isSelectedRoot = selectedRootId === cat.id;
-                                return (
-                                  <button
-                                    key={cat.id}
-                                    type="button"
-                                    onClick={() =>
-                                      setFormCategoryId(isSelectedRoot ? null : cat.id)
-                                    }
-                                    className={`px-2.5 py-1 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border ${
-                                      isSelectedRoot
-                                        ? "bg-amber-500 text-white border-amber-500 shadow-xs font-black"
-                                        : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-amber-300/80 dark:border-amber-800/70 hover:border-amber-500"
-                                    }`}
-                                  >
-                                    {isSelectedRoot ? (
-                                      <span>✓ 📁</span>
-                                    ) : (
-                                      <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-                                    )}
-                                    <span>{cat.name}</span>
-                                    {!cat.active && (
-                                      <span className="text-[9px] opacity-80">(Inactiva)</span>
-                                    )}
-                                  </button>
-                                );
-                              })}
+                                <option value="">Sin categoría (General)</option>
+                                {selectableRoots.map((cat) => (
+                                  <option key={cat.id} value={cat.id}>
+                                    {cat.name}{!cat.active ? " (Inactiva)" : ""}
+                                  </option>
+                                ))}
+                              </select>
                             </div>
-                          ) : (
-                            <p className="text-[11px] text-slate-400 italic py-1">
-                              {baseRoots.length === 0
-                                ? "No hay categorías activas registradas. Créalas o actívalas aquí mismo."
-                                : `No hay categorías activas para "${formCategorySearch}".`}
-                            </p>
-                          )}
 
-                          {/* Acciones rápidas dinámicas: reactivar categoría inactiva o crear nueva al vuelo */}
-                          {(matchingInactiveCats.length > 0 || (qTrimmed.length >= 2 && !hasExactMatch)) && (
-                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                              {matchingInactiveCats.slice(0, 4).map((inactiveCat) => (
-                                <button
-                                  key={inactiveCat.id}
-                                  type="button"
-                                  disabled={quickCategoryBusy}
-                                  onClick={() => handleQuickActivateCategory(inactiveCat)}
-                                  className="px-2.5 py-1 rounded-xl text-xs font-bold bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1"
-                                  title="Esta categoría existe pero está inactiva; pulsa para reactivarla y asignarla"
-                                >
-                                  <span>↻ Activar y seleccionar &quot;{inactiveCat.name}&quot;</span>
-                                </button>
-                              ))}
-                              {qTrimmed.length >= 2 && !hasExactMatch && (
-                                <button
-                                  type="button"
-                                  disabled={quickCategoryBusy}
-                                  onClick={() => handleQuickCreateCategory(qTrimmed)}
-                                  className="px-2.5 py-1 rounded-xl text-xs font-bold bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1"
-                                >
-                                  <span>+ Crear y seleccionar &quot;{qTrimmed}&quot;</span>
-                                </button>
-                              )}
+                            <div>
+                              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                                Subcategoría (opcional)
+                              </label>
+                              <select
+                                value={selectedSubId}
+                                disabled={!selectedRootId || subCats.length === 0}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val) {
+                                    setFormCategoryId(Number(val));
+                                  } else if (selectedRootId) {
+                                    setFormCategoryId(selectedRootId);
+                                  }
+                                }}
+                                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                              >
+                                <option value="">
+                                  {!selectedRootId
+                                    ? "Selecciona primero una categoría"
+                                    : subCats.length === 0
+                                    ? "Sin subcategorías disponibles"
+                                    : "Ninguna (categoría principal)"}
+                                </option>
+                                {subCats.map((sub) => (
+                                  <option key={sub.id} value={sub.id}>
+                                    {sub.name}{!sub.active ? " (Inactiva)" : ""}
+                                  </option>
+                                ))}
+                              </select>
                             </div>
-                          )}
-
-                          {/* Subcategorías de la categoría seleccionada (opcional, 1 clic) */}
-                          {selectedRootCat && subCats.length > 0 && (
-                            <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/50 space-y-1.5">
-                              <div className="text-[11px] font-bold text-amber-800 dark:text-amber-300">
-                                ↳ Subcategoría de {selectedRootCat.name} (opcional):
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                {subCats.map((sub) => {
-                                  const isSelectedSub = formCategoryId === sub.id;
-                                  return (
-                                    <button
-                                      key={sub.id}
-                                      type="button"
-                                      onClick={() =>
-                                        setFormCategoryId(
-                                          isSelectedSub ? selectedRootCat.id : sub.id
-                                        )
-                                      }
-                                      className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-all cursor-pointer flex items-center gap-1.5 ${
-                                        isSelectedSub
-                                          ? "bg-amber-600 text-white border-amber-600 shadow-xs font-black"
-                                          : "bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700 hover:border-amber-500"
-                                      }`}
-                                    >
-                                      {isSelectedSub ? (
-                                        <span>✓</span>
-                                      ) : (
-                                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
-                                      )}
-                                      <span>{sub.name}</span>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          )}
-
-                          {/* Categoría asignada actualmente */}
-                          <div className="pt-1 border-t border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-2 flex-wrap">
-                            <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">
-                              Categoría asignada actualmente:
-                            </span>
-                            {selectedCat ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-xs font-bold text-slate-800 dark:text-slate-200 shadow-2xs">
-                                <span>📁</span>
-                                <span>
-                                  {selectedCat.parentId && selectedRootCat
-                                    ? `${selectedRootCat.name} › ${selectedCat.name}`
-                                    : selectedCat.name}
-                                </span>
-                                {!selectedCat.active && (
-                                  <span className="text-[10px] text-amber-600 dark:text-amber-400">
-                                    (Inactiva)
-                                  </span>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => setFormCategoryId(null)}
-                                  className="ml-0.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 font-bold cursor-pointer"
-                                  title="Quitar categoría"
-                                >
-                                  ✕
-                                </button>
-                              </span>
-                            ) : (
-                              <span className="text-[11px] font-semibold text-slate-400 italic">
-                                Sin categoría (General)
-                              </span>
-                            )}
                           </div>
                         </div>
                       );
                     })()}
-
                   </div>
 
-                  {/* COLUMNA DERECHA: EXISTENCIAS / RECETA DE COMBO / ETIQUETAS (lg:col-span-6) */}
-                  <div className="lg:col-span-6 space-y-4">
+                  {/* COLUMNA DERECHA: EXISTENCIAS / RECETA / ETIQUETAS COMPACTAS / PROVEEDORES COMPACTOS (lg:col-span-5) */}
+                  <div className="lg:col-span-5 space-y-3">
                     {/* CAMPOS ESPECÍFICOS DE PRODUCTO FÍSICO SIMPLE */}
                     {!formIsService && !formIsBundle && (
                       <div className="p-3.5 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
@@ -4361,145 +4214,315 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       </div>
                     )}
 
-                    {/* ETIQUETAS MAESTRAS (TAGS CON NOMBRE Y COLOR) */}
-                    <div className="p-3.5 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                          <span>🏷️ Etiquetas del Producto</span>
-                          <span className="text-[10px] text-slate-400 font-normal">Pulsa para activar o desactivar</span>
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => setIsTaxonomyModalOpen(true)}
-                          className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-1"
-                        >
-                          <span>⚙️ Gestionar Categorías y Etiquetas</span>
-                        </button>
-                      </div>
+                    {/* ETIQUETAS COMPACTAS EN UNA SOLA FILA CON POPOVER DE SUGERIDAS */}
+                    {(() => {
+                      const effectiveCatId = formCategoryId ?? editingProduct?.categoryId ?? null;
+                      const catObj = effectiveCatId
+                        ? categoriesDetailed.find((c) => c.id === effectiveCatId)
+                        : editingProduct?.categoryName
+                        ? categoriesDetailed.find(
+                            (c) =>
+                              c.name.toLowerCase() ===
+                              editingProduct.categoryName?.toLowerCase()
+                          )
+                        : undefined;
+                      const parentObj = catObj?.parentId
+                        ? categoriesDetailed.find((c) => c.id === catObj.parentId)
+                        : undefined;
+                      const catSuggested =
+                        catObj?.suggestedTags?.trim() ||
+                        getFallbackSuggestedTags(catObj?.name ?? editingProduct?.categoryName);
+                      const parentSuggested =
+                        parentObj?.suggestedTags?.trim() ||
+                        getFallbackSuggestedTags(parentObj?.name);
+                      const rawSuggested = [catSuggested, parentSuggested].filter(Boolean).join(",");
+                      const seenSuggested = new Set<string>();
+                      const suggested = parseTags(rawSuggested, dbTags).filter((t) => {
+                        const key = t.toLowerCase();
+                        if (seenSuggested.has(key)) return false;
+                        seenSuggested.add(key);
+                        return true;
+                      });
+                      const activeTagsList = parseTags(formTags, dbTags);
+                      const activeLower = activeTagsList.map((x) => x.toLowerCase());
+                      const totalQuickCount = suggested.length + dbTags.length;
 
-                      {/* Etiquetas sugeridas por la categoría/subcategoría del producto (1 clic) */}
-                      {(() => {
-                        const effectiveCatId = formCategoryId ?? editingProduct?.categoryId ?? null;
-                        const catObj = effectiveCatId
-                          ? categoriesDetailed.find((c) => c.id === effectiveCatId)
-                          : editingProduct?.categoryName
-                          ? categoriesDetailed.find(
-                              (c) =>
-                                c.name.toLowerCase() ===
-                                editingProduct.categoryName?.toLowerCase()
-                            )
-                          : undefined;
-                        const parentObj = catObj?.parentId
-                          ? categoriesDetailed.find((c) => c.id === catObj.parentId)
-                          : undefined;
-                        const catSuggested =
-                          catObj?.suggestedTags?.trim() ||
-                          getFallbackSuggestedTags(catObj?.name ?? editingProduct?.categoryName);
-                        const parentSuggested =
-                          parentObj?.suggestedTags?.trim() ||
-                          getFallbackSuggestedTags(parentObj?.name);
-                        const rawSuggested = [catSuggested, parentSuggested]
-                          .filter(Boolean)
-                          .join(",");
-                        const seenSuggested = new Set<string>();
-                        const suggested = parseTags(rawSuggested, dbTags).filter((t) => {
-                          const key = t.toLowerCase();
-                          if (seenSuggested.has(key)) return false;
-                          seenSuggested.add(key);
-                          return true;
-                        });
-                        if (suggested.length === 0) return null;
+                      return (
+                        <div className="relative p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                              <span>🏷️ Etiquetas</span>
+                              {activeTagsList.length > 0 && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-cyan-100 dark:bg-cyan-950 text-cyan-800 dark:text-cyan-300">
+                                  {activeTagsList.length}
+                                </span>
+                              )}
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => setIsTaxonomyModalOpen(true)}
+                              className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                            >
+                              Gestionar
+                            </button>
+                          </div>
 
-                        const activeLower = parseTags(formTags, dbTags).map((x) =>
-                          x.toLowerCase()
-                        );
-                        return (
-                          <div className="p-2.5 rounded-xl bg-cyan-50/60 dark:bg-cyan-950/30 border border-cyan-200/70 dark:border-cyan-800/50 space-y-1.5">
-                            <div className="text-[11px] font-bold text-cyan-800 dark:text-cyan-300">
-                              ✨ Sugeridas para {catObj?.name} (1 clic):
-                            </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {suggested.map((tag) => {
-                                const isSel = activeLower.includes(tag.toLowerCase());
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              placeholder="Agregar o escribir etiquetas separadas por coma..."
+                              value={formTags}
+                              onChange={(e) => setFormTags(e.target.value)}
+                              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                            {totalQuickCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setIsSuggestedTagsOpen((prev) => !prev)}
+                                className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                                  isSuggestedTagsOpen
+                                    ? "bg-cyan-600 text-white border-cyan-600"
+                                    : "bg-cyan-50 hover:bg-cyan-100 dark:bg-cyan-950/60 dark:hover:bg-cyan-900/60 text-cyan-800 dark:text-cyan-200 border-cyan-300 dark:border-cyan-800"
+                                }`}
+                              >
+                                + Sugeridas ({totalQuickCount}) ▾
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Chips activos / vista rápida en 1 sola línea */}
+                          {activeTagsList.length > 0 && (
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {activeTagsList.slice(0, 6).map((tag) => {
+                                const color = tagColorMap.get(tag.toLowerCase()) || "#0891b2";
                                 return (
                                   <button
                                     key={tag}
                                     type="button"
                                     onClick={() => toggleFormTag(tag)}
-                                    className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-all cursor-pointer ${
-                                      isSel
-                                        ? "bg-cyan-600 text-white border-cyan-600 shadow-xs"
-                                        : "bg-white dark:bg-slate-900 text-cyan-900 dark:text-cyan-200 border-cyan-300 dark:border-cyan-700 hover:border-cyan-500"
-                                    }`}
+                                    title="Clic para quitar etiqueta"
+                                    style={{
+                                      backgroundColor: `${color}18`,
+                                      borderColor: `${color}55`,
+                                      color,
+                                    }}
+                                    className="px-2 py-0.5 rounded-full text-[11px] font-bold border inline-flex items-center gap-1 cursor-pointer hover:opacity-80"
                                   >
-                                    {isSel ? `✓ ${tag}` : `+ ${tag}`}
+                                    <span>#{tag}</span>
+                                    <span className="text-[10px]">✕</span>
                                   </button>
                                 );
                               })}
+                              {activeTagsList.length > 6 && (
+                                <span className="text-[10px] text-slate-400 font-mono">
+                                  +{activeTagsList.length - 6} más
+                                </span>
+                              )}
                             </div>
+                          )}
+
+                          {/* Popover desplegable con sugeridas + etiquetas maestras */}
+                          {isSuggestedTagsOpen && (
+                            <div className="absolute right-0 left-0 top-full mt-1.5 z-40 p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl space-y-2.5 max-h-64 overflow-y-auto animate-in fade-in zoom-in-95">
+                              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-1.5">
+                                <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                                  Seleccionar etiquetas (1 clic)
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setIsSuggestedTagsOpen(false)}
+                                  className="text-xs font-bold text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                                >
+                                  Cerrar ✕
+                                </button>
+                              </div>
+
+                              {suggested.length > 0 && (
+                                <div className="space-y-1">
+                                  <div className="text-[10px] font-bold text-cyan-700 dark:text-cyan-300 uppercase tracking-wider">
+                                    ✨ Sugeridas {catObj?.name ? `para ${catObj.name}` : ""}
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {suggested.map((tag) => {
+                                      const isSel = activeLower.includes(tag.toLowerCase());
+                                      return (
+                                        <button
+                                          key={tag}
+                                          type="button"
+                                          onClick={() => toggleFormTag(tag)}
+                                          className={`px-2 py-0.5 rounded-full text-xs font-bold border transition-all cursor-pointer ${
+                                            isSel
+                                              ? "bg-cyan-600 text-white border-cyan-600"
+                                              : "bg-cyan-50/50 dark:bg-cyan-950/30 text-cyan-900 dark:text-cyan-200 border-cyan-200 dark:border-cyan-800 hover:border-cyan-500"
+                                          }`}
+                                        >
+                                          {isSel ? `✓ #${tag}` : `+ #${tag}`}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
+                              {dbTags.length > 0 && (
+                                <div className="space-y-1">
+                                  <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                                    Etiquetas maestras
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {dbTags.map((t) => {
+                                      const isSel = activeLower.includes(t.name.toLowerCase());
+                                      return (
+                                        <button
+                                          key={t.id}
+                                          type="button"
+                                          onClick={() => toggleFormTag(t.name)}
+                                          style={{
+                                            backgroundColor: isSel ? t.colorHex : undefined,
+                                            borderColor: t.colorHex,
+                                            color: isSel ? "#ffffff" : undefined,
+                                          }}
+                                          className={`px-2 py-0.5 rounded-full text-xs font-bold border transition-all cursor-pointer inline-flex items-center gap-1 ${
+                                            isSel
+                                              ? "shadow-xs"
+                                              : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
+                                          }`}
+                                        >
+                                          <span
+                                            className={`w-1.5 h-1.5 rounded-full ${isSel ? "bg-white" : ""}`}
+                                            style={{ backgroundColor: isSel ? undefined : t.colorHex }}
+                                          />
+                                          <span>#{t.name}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* PROVEEDORES COMPACTOS EN UNA SOLA FILA CON POPOVER "+N MÁS" */}
+                    {!formIsService && editingProduct && availableSuppliers.length > 0 && (() => {
+                      const sortedSuppliers = [...availableSuppliers].sort((a, b) => {
+                        const aSel = formSupplierIds.includes(a.id) ? 0 : 1;
+                        const bSel = formSupplierIds.includes(b.id) ? 0 : 1;
+                        return aSel - bSel;
+                      });
+                      const visibleSups = sortedSuppliers.slice(0, 3);
+                      const extraCount = Math.max(0, sortedSuppliers.length - visibleSups.length);
+
+                      return (
+                        <div className="relative p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                              🏭 Proveedores ({formSupplierIds.length})
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              Filtro en Pedidos (Alt+P)
+                            </span>
                           </div>
-                        );
-                      })()}
-
-                      {/* Chips seleccionables de dbTags */}
-                      {dbTags.length > 0 ? (
-                        <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-1">
-                          {dbTags.map((t) => {
-                            const activeTags = parseTags(formTags, dbTags).map((x) => x.toLowerCase());
-                            const isSelected = activeTags.includes(t.name.toLowerCase());
-
-                            return (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {visibleSups.map((sup) => {
+                              const selected = formSupplierIds.includes(sup.id);
+                              const isPrimary = formSupplierIds[0] === sup.id;
+                              return (
+                                <button
+                                  key={sup.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setFormSupplierIds((prev) =>
+                                      prev.includes(sup.id)
+                                        ? prev.filter((id) => id !== sup.id)
+                                        : [...prev, sup.id]
+                                    )
+                                  }
+                                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center gap-1 max-w-[160px] truncate ${
+                                    selected
+                                      ? "bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 text-indigo-700 dark:text-indigo-300"
+                                      : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-indigo-300"
+                                  }`}
+                                >
+                                  <span>{selected ? "✓" : "+"}</span>
+                                  <span className="truncate">{sup.name}</span>
+                                  {isPrimary && (
+                                    <span className="text-[9px] px-1 rounded bg-indigo-600 text-white shrink-0">
+                                      1°
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                            {extraCount > 0 && (
                               <button
-                                key={t.id}
                                 type="button"
-                                onClick={() => toggleFormTag(t.name)}
-                                style={{
-                                  backgroundColor: isSelected ? t.colorHex : undefined,
-                                  borderColor: t.colorHex,
-                                  color: isSelected ? "#ffffff" : undefined,
-                                }}
-                                className={`px-2.5 py-1 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border ${
-                                  isSelected
-                                    ? "shadow-xs scale-102 font-black"
-                                    : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:scale-102"
-                                }`}
+                                onClick={() => setIsMoreSuppliersOpen((prev) => !prev)}
+                                className="px-2 py-0.5 rounded-lg text-[11px] font-bold border border-dashed border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-400 hover:text-indigo-600 cursor-pointer"
                               >
-                                <span
-                                  className={`w-2 h-2 rounded-full shrink-0 ${isSelected ? "bg-white" : ""}`}
-                                  style={{ backgroundColor: isSelected ? undefined : t.colorHex }}
-                                />
-                                <span>{t.name}</span>
-                                {isSelected && <span className="text-[10px]">✓</span>}
+                                +{extraCount} más ▾
                               </button>
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <div className="text-xs text-slate-400 italic py-1">
-                          No hay etiquetas maestras registradas aún.
-                        </div>
-                      )}
+                            )}
+                          </div>
 
-                      {/* Input de texto complementario */}
-                      <div className="pt-1">
-                        <div className="flex items-center justify-between text-[10px] text-slate-400 mb-1">
-                          <span>Etiquetas asignadas actualmente:</span>
-                          <span className="font-mono">Búsqueda rápida en POS con #</span>
+                          {isMoreSuppliersOpen && (
+                            <div className="absolute right-0 left-0 top-full mt-1.5 z-40 p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl space-y-2 max-h-56 overflow-y-auto animate-in fade-in zoom-in-95">
+                              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-1.5">
+                                <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                                  Todos los proveedores ({availableSuppliers.length})
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setIsMoreSuppliersOpen(false)}
+                                  className="text-xs font-bold text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                                >
+                                  Cerrar ✕
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {sortedSuppliers.map((sup) => {
+                                  const selected = formSupplierIds.includes(sup.id);
+                                  const isPrimary = formSupplierIds[0] === sup.id;
+                                  return (
+                                    <button
+                                      key={sup.id}
+                                      type="button"
+                                      onClick={() =>
+                                        setFormSupplierIds((prev) =>
+                                          prev.includes(sup.id)
+                                            ? prev.filter((id) => id !== sup.id)
+                                            : [...prev, sup.id]
+                                        )
+                                      }
+                                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 ${
+                                        selected
+                                          ? "bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 text-indigo-700 dark:text-indigo-300"
+                                          : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-indigo-300"
+                                      }`}
+                                    >
+                                      <span>{selected ? "✓" : "+"}</span>
+                                      <span>{sup.name}</span>
+                                      {isPrimary && (
+                                        <span className="text-[10px] px-1 rounded bg-indigo-600 text-white">
+                                          Principal
+                                        </span>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
                         </div>
-                        <input
-                          type="text"
-                          placeholder="Ninguna etiqueta seleccionada"
-                          value={formTags}
-                          onChange={(e) => setFormTags(e.target.value)}
-                          className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                        />
-                      </div>
-                    </div>
+                      );
+                    })()}
                   </div>
                 </div>
 
                 {/* SECCIÓN FINANCIERA INTELIGENTE: COSTOS, MÁRGENES Y PRECIOS AUTOMÁTICOS */}
-                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-black uppercase tracking-wide text-slate-700 dark:text-slate-200">
                       💰 Costos, Márgenes y Precios Automáticos
@@ -4631,7 +4654,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         title={
                           formIsBundle
                             ? "El costo de un producto compuesto se calcula automáticamente sumando el costo de sus insumos"
-                            : undefined
+                            : "Ingresa el costo unitario SIN IVA de la factura de compra"
                         }
                         className={`w-full px-3 py-2 rounded-xl border text-xs font-mono font-bold focus:outline-none ${
                           formIsBundle
@@ -4639,6 +4662,11 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             : "bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
                         }`}
                       />
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                        {formIsBundle
+                          ? "Suma automática de insumos (sin IVA)"
+                          : "Ingresa el costo SIN IVA (factura proveedor)"}
+                      </p>
                     </div>
 
                     {/* 2. Utilidad (%) */}
@@ -4660,20 +4688,31 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           %
                         </span>
                       </div>
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                        Margen sobre el costo
+                      </p>
                     </div>
 
                     {/* 3. Precio Venta ($) * */}
                     <div className="col-span-2 sm:col-span-3">
-                      <div className="flex items-center justify-between mb-1">
+                      <div className="flex items-center justify-between mb-1 gap-1">
                         <label className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
                           Precio Venta ($) *
                         </label>
-                        <span className="text-xs text-slate-400">
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            formTaxRateBp > 0
+                              ? formTaxMode === "included"
+                                ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300"
+                                : "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300"
+                              : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+                          }`}
+                        >
                           {formTaxRateBp > 0
                             ? formTaxMode === "included"
-                              ? "PVP c/IVA"
-                              : "Base + IVA"
-                            : "Exento"}
+                              ? "Con IVA incluido"
+                              : "Sin IVA (Base)"
+                            : "Sin IVA (0%)"}
                         </span>
                       </div>
                       <input
@@ -4695,6 +4734,21 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             : "border-emerald-400 dark:border-emerald-700 text-emerald-700 dark:text-emerald-400 focus:ring-emerald-500"
                         }`}
                       />
+                      <p
+                        className={`mt-1 text-[11px] font-medium leading-tight ${
+                          formTaxRateBp > 0 && formTaxMode === "included"
+                            ? "text-emerald-700 dark:text-emerald-400"
+                            : formTaxRateBp > 0
+                            ? "text-amber-700 dark:text-amber-400"
+                            : "text-slate-500 dark:text-slate-400"
+                        }`}
+                      >
+                        {formTaxRateBp > 0
+                          ? formTaxMode === "included"
+                            ? "Precio final que paga el cliente en caja (IVA incluido)"
+                            : "Precio base SIN IVA (en caja se sumará el IVA)"
+                          : "Precio final que paga el cliente (producto sin IVA)"}
+                      </p>
                     </div>
 
                     {/* 4. P. Mayoreo ($) */}
@@ -4706,11 +4760,15 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         <button
                           type="button"
                           onClick={() => {
-                            const auto = calcAutoWholesaleCents(
+                            const autoBase = calcAutoWholesaleCents(
                               formEffectiveCostCents,
                               formEffectiveBasePriceCents
                             );
-                            if (auto > 0) setFormWholesalePriceStr(centsToInputStr(auto));
+                            const autoDisplay =
+                              autoBase > 0 && formTaxRateBp > 0 && formTaxMode === "included"
+                                ? calcPvpFromBaseWithTax(autoBase, formTaxRateBp).pvpCents
+                                : autoBase;
+                            if (autoDisplay > 0) setFormWholesalePriceStr(centsToInputStr(autoDisplay));
                           }}
                           disabled={formEffectiveBasePriceCents <= 0}
                           title="Calcular 10% debajo de Precio Venta (nunca menor al costo)"
@@ -4728,6 +4786,13 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         onChange={(e) => setFormWholesalePriceStr(e.target.value)}
                         className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                        {formTaxRateBp > 0
+                          ? formTaxMode === "included"
+                            ? "Precio mayoreo con IVA incluido"
+                            : "Precio mayoreo SIN IVA (Base)"
+                          : "Precio mayoreo por unidad"}
+                      </p>
                     </div>
 
                     {/* 5. IVA (Impuesto) */}
@@ -4737,51 +4802,50 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       </label>
                       <select
                         value={formTaxRateBp}
-                        onChange={(e) => {
-                          const nextBp = Number(e.target.value);
-                          setFormTaxRateBp(nextBp);
-                          if (nextBp === 0) setFormTaxMode("base");
-                        }}
+                        onChange={(e) => handleFormTaxRateChange(Number(e.target.value))}
                         className="w-full px-2.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       >
                         <option value={0}>0% (Exento)</option>
                         <option value={500}>5% (Reducido)</option>
-                        <option value={1600}>16% (IVA)</option>
+                        {formTaxRateBp === 1600 && <option value={1600}>16% (IVA legado)</option>}
                         <option value={1900}>19% (General)</option>
                       </select>
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                        Impuesto al valor agregado
+                      </p>
                     </div>
                   </div>
 
                   {/* Sub-barra de IVA (solo visible cuando IVA > 0%) */}
                   {formTaxRateBp > 0 && (
                     <div className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-3">
                         <span className="font-bold text-slate-700 dark:text-slate-300">
-                          Modo Precio:
+                          Modo de captura de precio:
                         </span>
-                        <label className="flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
-                          <input
-                            type="radio"
-                            name="posFormTaxMode"
-                            checked={formTaxMode === "base"}
-                            onChange={() => setFormTaxMode("base")}
-                            className="accent-indigo-600"
-                          />
-                          <span>Más IVA (Base)</span>
-                        </label>
-                        <label className="flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
+                        <label className="flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300 font-medium">
                           <input
                             type="radio"
                             name="posFormTaxMode"
                             checked={formTaxMode === "included"}
-                            onChange={() => setFormTaxMode("included")}
+                            onChange={() => handleFormTaxModeChange("included")}
                             className="accent-indigo-600"
                           />
-                          <span>PVP con IVA incluido</span>
+                          <span>Precio final con IVA incluido (Recomendado)</span>
+                        </label>
+                        <label className="flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300 font-medium">
+                          <input
+                            type="radio"
+                            name="posFormTaxMode"
+                            checked={formTaxMode === "base"}
+                            onChange={() => handleFormTaxModeChange("base")}
+                            className="accent-indigo-600"
+                          />
+                          <span>Precio base sin IVA</span>
                         </label>
                       </div>
-                      <div className="font-mono text-slate-700 dark:text-slate-200">
-                        Base: <strong>{formatCents(formTaxBreakdown.baseCents)}</strong> + IVA:{" "}
+                      <div className="font-mono text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-200/80 dark:border-slate-800">
+                        Base sin IVA: <strong>{formatCents(formTaxBreakdown.baseCents)}</strong> + IVA ({Number((formTaxRateBp / 100).toFixed(0))}%):{" "}
                         <strong>{formatCents(formTaxBreakdown.taxCents)}</strong> = PVP Caja:{" "}
                         <strong className="text-indigo-600 dark:text-indigo-400">
                           {formatCents(formTaxBreakdown.pvpCents)}
@@ -4860,52 +4924,6 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           </span>
                         </div>
                       )}
-                    </div>
-                  )}
-
-                  {/* PROVEEDORES DEL PRODUCTO (para filtro en Pedidos Alt+P) */}
-                  {!formIsService && editingProduct && availableSuppliers.length > 0 && (
-                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                          🏭 Proveedores de este producto ({formSupplierIds.length})
-                        </span>
-                        <span className="text-[11px] text-slate-400">
-                          Filtra el catálogo en Pedidos (Alt+P)
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
-                        {availableSuppliers.map((sup) => {
-                          const selected = formSupplierIds.includes(sup.id);
-                          const isPrimary = formSupplierIds[0] === sup.id;
-                          return (
-                            <button
-                              key={sup.id}
-                              type="button"
-                              onClick={() =>
-                                setFormSupplierIds((prev) =>
-                                  prev.includes(sup.id)
-                                    ? prev.filter((id) => id !== sup.id)
-                                    : [...prev, sup.id]
-                                )
-                              }
-                              className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 ${
-                                selected
-                                  ? "bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 text-indigo-700 dark:text-indigo-300"
-                                  : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-indigo-300"
-                              }`}
-                            >
-                              <span>{selected ? "✓" : "+"}</span>
-                              <span>{sup.name}</span>
-                              {isPrimary && (
-                                <span className="text-[10px] px-1 rounded bg-indigo-600 text-white">
-                                  Principal
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
                     </div>
                   )}
                 </div>

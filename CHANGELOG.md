@@ -5,6 +5,27 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.6.0] - 2026-12-20
+
+### Agregado
+- **Modo de Precio Persistente (`base` / `included`)**: cada producto guarda en la base local del POS y sincroniza con el ERP (fuente de la verdad) si su precio se captura con IVA incluido o como precio base sin IVA (migración SQLite `0058`).
+- **Búsqueda Multipalabra con `%`**: en el buscador `F10` y el catálogo `F3` ahora puedes buscar combinando varias palabras en cualquier orden con `%` (ej. `coca%600`, `limon%3d`).
+- **Medios de Pago Básicos por Defecto**: toda instalación nueva, usuario en modo local o terminal reiniciada carga automáticamente Efectivo, Tarjeta, Transferencia Bancaria, Nequi y Daviplata.
+- **Reintento Automático de Contingencia DIAN Tipo 03 e Idempotencia**: el demonio de sincronización retransmite automáticamente las ventas en contingencia e incluye `Emisor NIT` en la tirilla ESC/POS con código QR nativo.
+- **Equipo en el Turno en Cierre de Caja**: el resumen de cierre ahora muestra quién abrió el turno, la hora de apertura y el desglose de ventas por cada cajero.
+- **Preferencia Persistente de Impresión de Ticket**: el botón `Ticket: SÍ/NO` en el cobro recuerda tu elección entre ventas y reinicios (por defecto inicial en `NO`).
+
+### Cambiado
+- **Precios con IVA Incluido (PVP) en Ventas y Buscador `F10`**: la estación de ventas muestra directamente el precio final por unidad con impuestos incluidos (eliminando la columna redundante de IVA) y el buscador `F10` muestra solo el precio final por unidad.
+- **Modal Crear / Modificar Producto a Pantalla Completa**: diseño compacto sin scroll innecesario, foto integrada junto a los datos principales, desplegables `<select>` de Categoría y Subcategoría, popovers compactos de Etiquetas y Proveedores, y textos de ayuda claros indicando precios con o sin IVA.
+- **Buscador `F10` con Filas Dedicadas**: filas independientes para accesos fijados y etiquetas sin textos redundantes, diferenciando visualmente categorías (`📁`) y etiquetas (`#`).
+- **Rediseño de Cerrar Caja a Pantalla Completa**: 2 columnas fijas (resumen siempre visible a la derecha sin empujarse abajo), inputs compactos, lenguaje cotidiano para cajeros y contador de billetes/monedas en modal emergente.
+
+### Corregido
+- Conversión automática de Precio Venta y Precio Mayoreo al cambiar el radio de `Modo Precio`, recálculo de utilidad al cambiar la tarifa de IVA y corrección en la serialización de `notes` en la conciliación de cierre de turno hacia el ERP.
+
+---
+
 ## [0.5.1] - 2026-12-15
 
 ### Agregado

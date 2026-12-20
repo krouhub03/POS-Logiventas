@@ -69,6 +69,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         unit: String,
         is_service: i64,
         price_cents: i64,
+        price_mode: String,
         cost_cents: i64,
         tax_rate_bp: i64,
         impoconsumo_rate_bp: i64,
@@ -87,7 +88,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         let conn = db.conn()?;
         let mut stmt = conn.prepare(
             "SELECT p.id, p.erp_id, p.sku, p.barcode, p.name, p.unit, p.is_service, p.price_cents, p.cost_cents, \
-                    p.tax_rate_bp, COALESCE(p.impoconsumo_rate_bp, 0), COALESCE(p.tax_fixed_cents, 0), p.stock, p.min_stock, p.tags, p.is_bundle, COALESCE(c.name, 'General'), c.erp_id, p.active, p.updated_at \
+                    p.tax_rate_bp, COALESCE(p.impoconsumo_rate_bp, 0), COALESCE(p.tax_fixed_cents, 0), p.stock, p.min_stock, p.tags, p.is_bundle, COALESCE(c.name, 'General'), c.erp_id, p.active, p.updated_at, COALESCE(p.price_mode, 'included') \
              FROM products p \
              LEFT JOIN categories c ON c.id = p.category_id \
              WHERE p.needs_erp_upload = 1",
@@ -103,6 +104,11 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     unit: r.get(5)?,
                     is_service: r.get(6)?,
                     price_cents: r.get(7)?,
+                    price_mode: r
+                        .get::<_, String>(20)
+                        .ok()
+                        .filter(|s| s == "base" || s == "included")
+                        .unwrap_or_else(|| "included".to_string()),
                     cost_cents: r.get(8)?,
                     tax_rate_bp: r.get(9)?,
                     impoconsumo_rate_bp: r.get(10)?,
@@ -150,6 +156,8 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 "is_service": row.is_service,
                 "is_bundle": row.is_bundle,
                 "price_cents": row.price_cents,
+                "price_mode": row.price_mode,
+                "priceMode": row.price_mode,
                 "cost_cents": row.cost_cents,
                 "tax_rate_bp": row.tax_rate_bp,
                 "impoconsumo_rate_bp": row.impoconsumo_rate_bp,
@@ -435,6 +443,10 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
             let tags = p["tags"].as_str().unwrap_or("");
             let tax_fixed_cents = p["tax_fixed_cents"].as_i64().unwrap_or(0);
             let price_cents = p["price_cents"].as_i64().unwrap_or(0);
+            let erp_price_mode = match p["price_mode"].as_str() {
+                Some("base") => "base",
+                _ => "included",
+            };
             let cost_cents = p["cost_cents"].as_i64().unwrap_or(0);
             let tax_rate_bp = p["tax_rate_bp"].as_i64().unwrap_or(0);
             let impoconsumo_rate_bp = p["impoconsumo_rate_bp"].as_i64().unwrap_or(0);
@@ -575,15 +587,16 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
             local_tax_rate_bp,
             local_tax_fixed_cents,
             local_impoconsumo_rate_bp,
-        ): (Option<String>, Option<String>, Option<String>, i64, f64, i64, i64, Option<i64>, String, i64, i64, i64) = if let Some(lid) = local_match {
+            local_price_mode,
+        ): (Option<String>, Option<String>, Option<String>, i64, f64, i64, i64, Option<i64>, String, i64, i64, i64, String) = if let Some(lid) = local_match {
             tx.query_row(
-                "SELECT image_hash, image_local_path, image_sync_status, COALESCE(needs_erp_upload, 0), COALESCE(stock, 0), COALESCE(price_cents, 0), COALESCE(cost_cents, 0), category_id, COALESCE(tags, ''), COALESCE(tax_rate_bp, 0), COALESCE(tax_fixed_cents, 0), COALESCE(impoconsumo_rate_bp, 0) FROM products WHERE id = ?1",
+                "SELECT image_hash, image_local_path, image_sync_status, COALESCE(needs_erp_upload, 0), COALESCE(stock, 0), COALESCE(price_cents, 0), COALESCE(cost_cents, 0), category_id, COALESCE(tags, ''), COALESCE(tax_rate_bp, 0), COALESCE(tax_fixed_cents, 0), COALESCE(impoconsumo_rate_bp, 0), COALESCE(price_mode, 'included') FROM products WHERE id = ?1",
                 params![lid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
             )
-            .unwrap_or((None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string(), tax_rate_bp, tax_fixed_cents, impoconsumo_rate_bp))
+            .unwrap_or((None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string(), tax_rate_bp, tax_fixed_cents, impoconsumo_rate_bp, erp_price_mode.to_string()))
         } else {
-            (None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string(), tax_rate_bp, tax_fixed_cents, impoconsumo_rate_bp)
+            (None, None, None, 0, 0.0, price_cents, cost_cents, None, tags.to_string(), tax_rate_bp, tax_fixed_cents, impoconsumo_rate_bp, erp_price_mode.to_string())
         };
 
         // Si el producto aún tiene cambios locales pendientes de subir al ERP (needs_erp_upload == 1),
@@ -608,6 +621,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
         let final_tax_rate_bp = if local_needs_upload == 1 { local_tax_rate_bp } else { tax_rate_bp };
         let final_tax_fixed_cents = if local_needs_upload == 1 { local_tax_fixed_cents } else { tax_fixed_cents };
         let final_impoconsumo_rate_bp = if local_needs_upload == 1 { local_impoconsumo_rate_bp } else { impoconsumo_rate_bp };
+        let final_price_mode = if local_needs_upload == 1 { local_price_mode } else { erp_price_mode.to_string() };
 
         let (final_img_url, final_local_path, final_img_hash, final_sync_status) = if current_sync_status.as_deref() == Some("pending_upload") {
             (None, current_local_path, current_img_hash, current_sync_status)
@@ -652,8 +666,9 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     tratamiento_iva = ?25,
                     codigo_tributo_dian = ?26,
                     unidad_medida_dian = ?27,
+                    price_mode = ?28,
                     updated_at = CASE WHEN ?13 = 1 THEN updated_at ELSE datetime('now') END
-                 WHERE id = ?28",
+                 WHERE id = ?29",
             )?
             .execute(params![
                 erp_id,
@@ -683,6 +698,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 tratamiento_iva,
                 codigo_tributo_dian,
                 unidad_medida_dian,
+                final_price_mode,
                 local_id
             ]);
             if let Err(e) = upd_res {
@@ -696,8 +712,8 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                     price_cents, cost_cents, tax_rate_bp, stock, min_stock, active, needs_erp_upload,
                     controls_stock, allow_negative_stock, is_bundle, tags, tax_fixed_cents, category_id,
                     image_url, image_local_path, image_hash, image_sync_status, impoconsumo_rate_bp,
-                    tratamiento_iva, codigo_tributo_dian, unidad_medida_dian
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                    tratamiento_iva, codigo_tributo_dian, unidad_medida_dian, price_mode
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             )?
             .execute(params![
                 erp_id,
@@ -726,6 +742,7 @@ pub async fn sync_catalog_internal_mode(db: &Db, force_full: bool) -> AppResult<
                 tratamiento_iva,
                 codigo_tributo_dian,
                 unidad_medida_dian,
+                erp_price_mode,
             ]);
             if let Err(e) = ins_res {
                 eprintln!("[sync_catalog] Error insertando producto SKU {sku}: {e}");
@@ -917,6 +934,12 @@ pub async fn sync_payment_methods_internal(db: &Db) -> AppResult<usize> {
         None => return Ok(0),
     };
 
+    if payment_methods.is_empty() {
+        let conn = db.conn()?;
+        let _ = ensure_default_payment_methods(&conn);
+        return Ok(0);
+    }
+
     let mut conn = db.conn()?;
     let tx = conn.transaction()?;
 
@@ -1007,6 +1030,95 @@ pub async fn sync_payment_methods_internal(db: &Db) -> AppResult<usize> {
     Ok(synced_count)
 }
 
+/// Garantiza que siempre existan los medios de pago básicos por defecto en SQLite
+/// para instalaciones nuevas, usuarios en modo local/Free o terminales recién purgadas.
+pub fn ensure_default_payment_methods(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let active_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM payment_methods WHERE active = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    if active_count > 0 {
+        return Ok(());
+    }
+
+    let defaults: &[(&str, &str, &str, &str, &str, &str, &str, &str, i64)] = &[
+        (
+            "pm_cash",
+            "cash",
+            "EFECTIVO",
+            "Efectivo",
+            "EFECTIVO",
+            "#16a34a",
+            "110505",
+            "CAJA GENERAL",
+            1,
+        ),
+        (
+            "pm_card",
+            "card",
+            "TARJETA",
+            "Tarjeta Débito / Crédito",
+            "TARJETA",
+            "#2563eb",
+            "111005",
+            "BANCOS MONEDA NACIONAL",
+            0,
+        ),
+        (
+            "pm_transfer",
+            "transfer",
+            "TRANSFERENCIA",
+            "Transferencia Bancaria",
+            "BANCO",
+            "#0284c7",
+            "111005",
+            "BANCOS MONEDA NACIONAL",
+            0,
+        ),
+        (
+            "pm_nequi",
+            "nequi",
+            "NEQUI",
+            "Nequi",
+            "DIGITAL",
+            "#db2777",
+            "111005",
+            "BILLETERAS DIGITALES",
+            0,
+        ),
+        (
+            "pm_daviplata",
+            "daviplata",
+            "DAVIPLATA",
+            "Daviplata",
+            "DIGITAL",
+            "#dc2626",
+            "111005",
+            "BILLETERAS DIGITALES",
+            0,
+        ),
+    ];
+
+    for (id, code, erp_code, name, pm_type, color, puc_code, puc_name, open_drawer) in defaults {
+        let _ = conn.execute(
+            "INSERT INTO payment_methods (id, code, erp_code, name, type, color, puc_code, puc_account_name, active, terminal_enabled, open_drawer, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, datetime('now'))
+             ON CONFLICT(code) DO UPDATE SET
+               active = 1,
+               terminal_enabled = 1,
+               color = COALESCE(payment_methods.color, excluded.color),
+               updated_at = datetime('now')",
+            params![id, code, erp_code, name, pm_type, color, puc_code, puc_name, open_drawer],
+        );
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn sync_payment_methods(db: State<'_, Db>) -> AppResult<usize> {
     sync_payment_methods_internal(&db).await
@@ -1015,6 +1127,7 @@ pub async fn sync_payment_methods(db: State<'_, Db>) -> AppResult<usize> {
 #[tauri::command]
 pub async fn get_payment_methods(db: State<'_, Db>) -> AppResult<Vec<PaymentMethodDto>> {
     let conn = db.conn()?;
+    let _ = ensure_default_payment_methods(&conn);
     let mut stmt = conn.prepare(
         "SELECT id, code, erp_code, name, type, color, image_url, puc_code, puc_account_id, puc_account_name, active, terminal_enabled, open_drawer
          FROM payment_methods

@@ -95,6 +95,87 @@ pub(crate) fn extract_matching_erp_turno_id(
     }
 }
 
+/// Intenta registrar en el ERP el turno abierto local actual si aún no tiene `erp_turno_id`.
+/// Retorna `Ok(false)` únicamente cuando el ERP responde HTTP 402 (pausando el ciclo cloud).
+async fn try_sync_active_open_shift(
+    db: &Db,
+    client: &reqwest::Client,
+    erp_url: &str,
+    token: &str,
+) -> AppResult<bool> {
+    let active_open_shift = {
+        let conn = db.conn()?;
+        conn.query_row(
+            "SELECT cs.id, cs.folio, cs.opening_cents, cs.opened_at, u.erp_user_id
+             FROM cash_sessions cs
+             LEFT JOIN users u ON u.id = cs.user_id
+             WHERE cs.status = 'open'
+               AND (cs.erp_turno_id IS NULL OR TRIM(cs.erp_turno_id) = '')
+             ORDER BY cs.opened_at DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .ok()
+    };
+
+    if let Some((shift_id, folio, opening_cents, opened_at, erp_uid)) = active_open_shift {
+        if !is_shift_folio_in_backoff(&folio) {
+            let url = format!("{}/api/pos/v1/sync/turno", erp_url.trim_end_matches('/'));
+            let body = serde_json::json!({
+                "folioTurno": folio,
+                "baseInicial": (opening_cents as f64) / 100.0,
+                "erpUserId": erp_uid,
+                "fechaApertura": opened_at,
+            });
+            if let Ok(res) = client
+                .post(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&body)
+                .send()
+                .await
+            {
+                if res.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
+                    pause_cloud_sync_on_402(db);
+                    return Ok(false);
+                }
+                if res.status().is_success() {
+                    if let Ok(json_res) = res.json::<Value>().await {
+                        match extract_matching_erp_turno_id(&folio, &json_res) {
+                            Ok(Some(tid)) => {
+                                if let Ok(conn) = db.conn() {
+                                    let _ = conn.execute(
+                                        "UPDATE cash_sessions SET erp_turno_id = ?1 WHERE id = ?2",
+                                        params![tid, shift_id],
+                                    );
+                                }
+                                clear_shift_folio_conflict(&folio);
+                            }
+                            Err(erp_folio) => {
+                                let wait_secs = record_shift_folio_conflict(&folio);
+                                eprintln!(
+                                    "[sync-outbox] Conflicto de folio en turno abierto: local='{}', erp='{}'. Backoff {}s.",
+                                    folio, erp_folio, wait_secs
+                                );
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 /// 📤 Despacha las ventas pendientes en la cola outbox (sync_queue) hacia el ERP.
 pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
     if IS_DISPATCHING_OUTBOX
@@ -130,6 +211,25 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
     let mut total_dispatched = 0;
     let mut total_synced = 0;
     let mut total_failed = 0;
+
+    // ── 0a. Priorizar registro de turno abierto si no hay cierres previos pendientes en cola ──
+    let has_pending_closed_sessions: bool = {
+        let conn = db.conn()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM sync_queue WHERE entity_type = 'cash_session' AND status = 'pending'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    };
+    if !has_pending_closed_sessions && !try_sync_active_open_shift(db, &client, &erp_url, &token).await? {
+        return Ok(OutboxBatchResult {
+            dispatched: total_dispatched,
+            synced: total_synced,
+            failed: total_failed,
+        });
+    }
 
     // ── 0. Despacho Prioritario de Clientes ('customer') ───────────────────
     let (pending_customers, clientes_json) = {
@@ -1275,78 +1375,12 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
     }
 
     // ── 5b. Sincronizar turno abierto actual si aún no está registrado en el ERP ──
-    let active_open_shift = {
-        let conn = db.conn()?;
-        conn.query_row(
-            "SELECT cs.id, cs.folio, cs.opening_cents, cs.opened_at, u.erp_user_id
-             FROM cash_sessions cs
-             LEFT JOIN users u ON u.id = cs.user_id
-             WHERE cs.status = 'open'
-               AND (cs.erp_turno_id IS NULL OR TRIM(cs.erp_turno_id) = '')
-             ORDER BY cs.opened_at DESC LIMIT 1",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )
-        .ok()
-    };
-
-    if let Some((shift_id, folio, opening_cents, opened_at, erp_uid)) = active_open_shift {
-        if !is_shift_folio_in_backoff(&folio) {
-            let url = format!("{}/api/pos/v1/sync/turno", erp_url.trim_end_matches('/'));
-            let body = serde_json::json!({
-                "folioTurno": folio,
-                "baseInicial": (opening_cents as f64) / 100.0,
-                "erpUserId": erp_uid,
-                "fechaApertura": opened_at,
-            });
-            if let Ok(res) = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {token}"))
-                .json(&body)
-                .send()
-                .await
-            {
-                if res.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
-                    pause_cloud_sync_on_402(db);
-                    return Ok(OutboxBatchResult {
-                        dispatched: total_dispatched,
-                        synced: total_synced,
-                        failed: total_failed,
-                    });
-                }
-                if res.status().is_success() {
-                    if let Ok(json_res) = res.json::<Value>().await {
-                        match extract_matching_erp_turno_id(&folio, &json_res) {
-                            Ok(Some(tid)) => {
-                                if let Ok(conn) = db.conn() {
-                                    let _ = conn.execute(
-                                        "UPDATE cash_sessions SET erp_turno_id = ?1 WHERE id = ?2",
-                                        params![tid, shift_id],
-                                    );
-                                }
-                                clear_shift_folio_conflict(&folio);
-                            }
-                            Err(erp_folio) => {
-                                let wait_secs = record_shift_folio_conflict(&folio);
-                                eprintln!(
-                                    "[sync-outbox] Conflicto de folio en turno abierto: local='{}', erp='{}'. Backoff {}s.",
-                                    folio, erp_folio, wait_secs
-                                );
-                            }
-                            Ok(None) => {}
-                        }
-                    }
-                }
-            }
-        }
+    if !try_sync_active_open_shift(db, &client, &erp_url, &token).await? {
+        return Ok(OutboxBatchResult {
+            dispatched: total_dispatched,
+            synced: total_synced,
+            failed: total_failed,
+        });
     }
 
     // ── 6a. Despacho de Relaciones Producto-Proveedor ('product_suppliers') ──

@@ -27,6 +27,7 @@ import type {
   InventoryMovement,
   NewProduct,
   OpenShiftInput,
+  TodayShiftOpenContext,
   OutboxBatchResult,
   PairCodeInput,
   PairLoginInput,
@@ -326,6 +327,7 @@ export const api = {
     openShift: (userId: number, input: OpenShiftInput) =>
       invoke<CashShift>("open_shift", { userId, input }),
     getShiftSummary: () => invoke<ShiftSummary>("get_shift_summary"),
+    getTodayOpenContext: () => invoke<TodayShiftOpenContext>("get_today_shift_open_context"),
     closeShift: (input: CloseShiftInput) =>
       invoke<CashShift>("close_shift", { input }),
     listCashMovements: (shiftId?: number) =>

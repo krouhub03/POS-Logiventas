@@ -109,7 +109,17 @@ pub struct ShiftPaymentReconciliation {
     pub expected_cents: i64,
     pub declared_cents: i64,
     pub difference_cents: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShiftCashierSummary {
+    pub user_id: Option<i64>,
+    pub user_name: String,
+    pub sales_count: i64,
+    pub total_sales_cents: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +158,8 @@ pub struct ShiftSummary {
     pub expected_cash_cents: i64,
     #[serde(default)]
     pub payment_breakdown: Vec<ShiftPaymentBreakdown>,
+    #[serde(default)]
+    pub cashier_sales: Vec<ShiftCashierSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,4 +171,13 @@ pub struct ShiftZReport {
     pub movements: Vec<CashMovementDto>,
     #[serde(default)]
     pub payment_reconciliation: Vec<ShiftPaymentReconciliation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TodayShiftOpenContext {
+    pub closed_shifts_today_count: i64,
+    pub last_closed_folio: Option<String>,
+    pub last_closed_declared_cents: Option<i64>,
+    pub last_closed_opening_cents: Option<i64>,
 }

@@ -1,7 +1,8 @@
 import { useState, useRef, useEffect } from "react";
 import { api } from "../services/api";
+import { formatCents } from "../lib/money";
 import { useTheme } from "../contexts/ThemeContext";
-import type { CashShift, CashierUser } from "../types";
+import type { CashShift, CashierUser, TodayShiftOpenContext } from "../types";
 
 interface OpenShiftModalProps {
   cashier: CashierUser;
@@ -16,8 +17,16 @@ export function OpenShiftModal({ cashier, onShiftOpened, onCancel }: OpenShiftMo
   const [notes, setNotes] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [openContext, setOpenContext] = useState<TodayShiftOpenContext | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    api.shifts
+      .getTodayOpenContext()
+      .then((ctx) => setOpenContext(ctx))
+      .catch(() => null);
+  }, []);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -107,6 +116,32 @@ export function OpenShiftModal({ cashier, onShiftOpened, onCancel }: OpenShiftMo
             ({cashier.profileName || cashier.role})
           </p>
         </div>
+
+        {openContext && openContext.closedShiftsTodayCount > 0 && (
+          <div
+            className={`mb-4 px-3.5 py-2.5 rounded-xl border text-[11px] leading-relaxed ${
+              isDark
+                ? "bg-amber-500/10 border-amber-500/35 text-amber-200"
+                : "bg-amber-50 border-amber-200 text-amber-900"
+            }`}
+          >
+            <div className="font-extrabold uppercase tracking-wide mb-0.5 flex items-center gap-1.5">
+              <span>⚠️</span>
+              <span>
+                Turno #{openContext.closedShiftsTodayCount + 1} del día
+                {openContext.lastClosedFolio ? ` (anterior: ${openContext.lastClosedFolio})` : ""}
+              </span>
+            </div>
+            <p className={isDark ? "text-amber-200/90" : "text-amber-800"}>
+              Ingresa únicamente la <strong>base fija</strong> que permanece físicamente en la gaveta. No sumes el
+              efectivo retirado del cierre anterior
+              {typeof openContext.lastClosedDeclaredCents === "number"
+                ? ` (${formatCents(openContext.lastClosedDeclaredCents)} declarados)`
+                : ""}{" "}
+              para evitar arrastrar saldos entre turnos.
+            </p>
+          </div>
+        )}
 
         {error && (
           <div

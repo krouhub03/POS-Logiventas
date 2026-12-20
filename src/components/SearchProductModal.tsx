@@ -846,7 +846,7 @@ export function SearchProductModal({
               autoCapitalize="off"
               spellCheck={false}
               className="w-full bg-slate-50/70 dark:bg-slate-950 border-2 border-sky-400 dark:border-sky-500/80 rounded-2xl pl-10 pr-20 py-2 text-slate-900 dark:text-white font-medium text-sm focus:outline-none focus:bg-white dark:focus:bg-slate-950 focus:ring-4 focus:ring-sky-500/20 shadow-xs placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-all"
-              placeholder="Busca por nombre, código de barras o etiqueta..."
+              placeholder="Busca por nombre, código, etiqueta o varias palabras con % (ej. coca%600)..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -1294,18 +1294,17 @@ export function SearchProductModal({
                 </button>
               </div>
 
-              {/* Fila 2: Favoritos y Etiquetas juntos con el mismo estilo de chips amplios */}
+              {/* Filas dedicadas: 1) Favoritos anclados (categorías 📁 y etiquetas #) y 2) Etiquetas contextuales */}
               {(visiblePinnedFilters.length > 0 || dropdownTagFacets.length > 0) && (
-                <div className="flex items-center flex-wrap gap-2">
-                  {/* Favoritos rápidos */}
+                <div className="flex flex-col gap-1.5">
+                  {/* Fila 1: Favoritos anclados (siempre en su propia fila dedicada, sin label de texto) */}
                   {visiblePinnedFilters.length > 0 && (
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span
-                        className="inline-flex items-center gap-1 text-rose-500 dark:text-rose-400 font-bold text-xs shrink-0 mr-0.5"
-                        title="Favoritos rápidos (Alt+1..9)"
+                        className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-rose-50 dark:bg-rose-950/50 text-rose-500 dark:text-rose-400 border border-rose-200/70 dark:border-rose-900/60 shrink-0"
+                        title="Accesos fijados (Alt+1..9) · Carpetas = Categorías · # = Etiquetas"
                       >
                         <PinIcon filled={true} />
-                        <span className="text-slate-500 dark:text-slate-400">Favoritos:</span>
                       </span>
 
                       {visiblePinnedFilters.map((f, idx) => {
@@ -1315,31 +1314,43 @@ export function SearchProductModal({
                           (f.type === "tag" &&
                             selectedTag?.toLowerCase() === f.value.toLowerCase());
                         const shortcut = idx < 3 ? `Alt+${idx + 1}` : null;
+                        const isTag = f.type === "tag";
 
                         return (
                           <button
                             key={f.id}
                             type="button"
                             onClick={() => handleTogglePinned(f)}
-                            className={`flex items-center gap-1.5 px-3 py-1 rounded-full border text-sm transition-all cursor-pointer ${
+                            title={
+                              isTag
+                                ? `Etiqueta fijada: #${f.value}${shortcut ? ` (${shortcut})` : ""}`
+                                : `Categoría fijada: ${f.value}${shortcut ? ` (${shortcut})` : ""}`
+                            }
+                            className={`flex items-center gap-1.5 px-3 py-1 border text-sm transition-all cursor-pointer ${
+                              isTag ? "rounded-full" : "rounded-lg"
+                            } ${
                               isActive
-                                ? f.type === "tag"
+                                ? isTag
                                   ? "bg-cyan-600 text-white border-cyan-600 font-bold shadow-xs"
                                   : "bg-amber-500 text-white border-amber-500 font-bold shadow-xs"
-                                : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-amber-400 dark:hover:border-amber-500 font-semibold"
+                                : isTag
+                                ? "bg-cyan-50/60 dark:bg-cyan-950/30 border-cyan-200 dark:border-cyan-800/70 text-cyan-900 dark:text-cyan-200 hover:border-cyan-400 font-semibold"
+                                : "bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/70 text-amber-950 dark:text-amber-200 hover:border-amber-400 font-semibold"
                             }`}
                           >
-                            <span
-                              className={`w-2 h-2 rounded-full shrink-0 ${
-                                isActive
-                                  ? "bg-white"
-                                  : f.type === "tag"
-                                  ? "bg-cyan-500"
-                                  : "bg-amber-400"
-                              }`}
-                            />
+                            {isTag ? (
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  isActive ? "bg-white" : "bg-cyan-500"
+                                }`}
+                              />
+                            ) : (
+                              <span className="text-xs leading-none shrink-0" aria-hidden="true">
+                                📁
+                              </span>
+                            )}
                             <span>
-                              {f.type === "tag" && !f.value.startsWith("#") ? `#${f.value}` : f.value}
+                              {isTag && !f.value.startsWith("#") ? `#${f.value}` : f.value}
                             </span>
                             {shortcut && (
                               <span
@@ -1356,17 +1367,14 @@ export function SearchProductModal({
                     </div>
                   )}
 
-                  {/* Separador visual cuando hay Favoritos y Etiquetas al mismo tiempo */}
-                  {visiblePinnedFilters.length > 0 && dropdownTagFacets.length > 0 && (
-                    <span className="hidden sm:inline-block h-5 w-px bg-slate-200 dark:bg-slate-700 mx-1 shrink-0" />
-                  )}
-
-                  {/* Etiquetas contextuales junto a Favoritos */}
+                  {/* Fila 2: Etiquetas contextuales (siempre en su propia fila dedicada, sin label de texto) */}
                   {dropdownTagFacets.length > 0 && (
                     <div className="flex items-center gap-1.5 flex-wrap" ref={tagMenuRef}>
-                      <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 font-bold text-xs shrink-0 mr-0.5">
-                        <span>🏷️</span>
-                        <span>Etiquetas:</span>
+                      <span
+                        className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-cyan-50 dark:bg-cyan-950/50 text-cyan-600 dark:text-cyan-400 border border-cyan-200/70 dark:border-cyan-900/60 text-xs shrink-0"
+                        title="Filtrar por etiqueta"
+                      >
+                        🏷️
                       </span>
 
                       <button
@@ -1400,6 +1408,7 @@ export function SearchProductModal({
                               backgroundColor: isSelected ? `${chipColor}22` : undefined,
                               borderColor: isSelected ? chipColor : undefined,
                             }}
+                            title={`Etiqueta: #${facet.name}`}
                             className={`flex items-center gap-1.5 px-3 py-1 rounded-full border text-sm transition-all cursor-pointer ${
                               isSelected
                                 ? "ring-2 font-bold text-slate-900 dark:text-white shadow-xs"
@@ -1410,7 +1419,7 @@ export function SearchProductModal({
                               className="w-2.5 h-2.5 rounded-full shrink-0"
                               style={{ backgroundColor: chipColor }}
                             />
-                            <span>{facet.name}</span>
+                            <span>#{facet.name}</span>
                             <span className="text-xs text-slate-400 font-mono">({facet.count})</span>
                           </button>
                         );
@@ -1576,8 +1585,7 @@ export function SearchProductModal({
                       const imgSrc = hasRealImage
                         ? resolveProductImageSrc(p.imageLocalPath, p.imageUrl, kind)
                         : null;
-                      const pvpCents = calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents);
-                      const hasTax = p.taxRateBp > 0 || (p.taxFixedCents ?? 0) > 0;
+                      const pvpCents = calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents, p.impoconsumoRateBp);
 
                       return (
                         <div
@@ -1698,14 +1706,7 @@ export function SearchProductModal({
 
                             {/* PIE: PRECIO PVP Y STOCK */}
                             <div className="pt-2 border-t border-slate-100 dark:border-slate-800/90 flex items-center justify-between gap-2">
-                              <div
-                                className="min-w-0 flex items-baseline gap-1.5 flex-wrap"
-                                title={
-                                  hasTax
-                                    ? `PVP con impuestos: ${formatCents(pvpCents)} (Base: ${formatCents(p.priceCents)}${p.taxRateBp > 0 ? ` + IVA ${Number((p.taxRateBp / 100).toFixed(2))}%` : ""}${(p.taxFixedCents ?? 0) > 0 ? ` + Imp. fijo ${formatCents(p.taxFixedCents ?? 0)}` : ""})`
-                                    : undefined
-                                }
-                              >
+                              <div className="min-w-0 flex items-baseline gap-1.5 flex-wrap">
                                 <span
                                   className={`font-black text-base font-mono tracking-tight leading-none ${
                                     isOutOfStock
@@ -1715,13 +1716,6 @@ export function SearchProductModal({
                                 >
                                   {formatCents(pvpCents)}
                                 </span>
-                                {hasTax && (
-                                  <span className="text-xs font-medium text-slate-400 dark:text-slate-500 whitespace-nowrap">
-                                    {p.taxRateBp > 0
-                                      ? `IVA ${Number((p.taxRateBp / 100).toFixed(2))}%`
-                                      : "Imp. incl."}
-                                  </span>
-                                )}
                               </div>
 
                               <div className="shrink-0">
@@ -1796,8 +1790,7 @@ export function SearchProductModal({
                         const imgSrc = hasRealImage
                           ? resolveProductImageSrc(p.imageLocalPath, p.imageUrl, kind)
                           : null;
-                        const pvpCents = calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents);
-                        const hasTax = p.taxRateBp > 0 || (p.taxFixedCents ?? 0) > 0;
+                        const pvpCents = calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents, p.impoconsumoRateBp);
 
                         return (
                           <tr
@@ -1905,14 +1898,6 @@ export function SearchProductModal({
                               <div className="font-black text-sm text-emerald-600 dark:text-emerald-400">
                                 {formatCents(pvpCents)}
                               </div>
-                              {hasTax && (
-                                <div className="text-xs font-normal text-slate-400 dark:text-slate-500">
-                                  Base {formatCents(p.priceCents)}
-                                  {p.taxRateBp > 0
-                                    ? ` · IVA ${Number((p.taxRateBp / 100).toFixed(2))}%`
-                                    : ""}
-                                </div>
-                              )}
                             </td>
 
                             <td className="py-2.5 px-4 text-right font-mono font-bold text-xs">

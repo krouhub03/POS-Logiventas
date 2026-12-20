@@ -127,6 +127,9 @@ pub fn start_sync_daemon(app: tauri::AppHandle, db: Db) {
             // 1. Despachar Outbox si hay ventas o movimientos pendientes
             let _ = dispatch_outbox_internal(&db).await;
 
+            // 1.5 Retransmitir ventas DIAN en Contingencia Tipo 03 (plazo legal 48h)
+            let _ = crate::commands::sales::retry_pending_dian_contingencies(&db).await;
+
             // Re-verificar por si dispatch_outbox_internal recibió HTTP 402 y pausó sync cloud
             let still_enabled = db
                 .conn()

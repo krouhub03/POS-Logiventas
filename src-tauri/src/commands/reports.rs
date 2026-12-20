@@ -77,11 +77,14 @@ fn query_period_totals(
     end_date: &str,
     cashier_id: Option<i64>,
     category_name: Option<&str>,
+    cash_session_id: Option<i64>,
 ) -> AppResult<PeriodTotals> {
     let cashier_filter = cashier_id.unwrap_or(0);
     let has_cashier = if cashier_id.is_some() { 1 } else { 0 };
     let cat_str = category_name.unwrap_or("").trim();
     let has_category = if !cat_str.is_empty() { 1 } else { 0 };
+    let session_filter = cash_session_id.unwrap_or(0);
+    let has_session = if cash_session_id.is_some() { 1 } else { 0 };
 
     if has_category == 0 {
         // Sin filtro de categoría: consulta directa sobre cabecera sales + sale_items
@@ -94,10 +97,10 @@ fn query_period_totals(
                     COALESCE(SUM(CASE WHEN COALESCE(s.returned_cents, 0) > 0 THEN 1 ELSE 0 END), 0)
                  FROM sales s
                  WHERE s.status = 'completed'
-                   AND date(s.created_at, 'localtime') >= date(?1)
-                   AND date(s.created_at, 'localtime') <= date(?2)
-                   AND (?3 = 0 OR s.user_id = ?4)",
-                params![start_date, end_date, has_cashier, cashier_filter],
+                   AND (?5 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
+                   AND (?3 = 0 OR s.user_id = ?4)
+                   AND (?5 = 0 OR s.cash_session_id = ?6)",
+                params![start_date, end_date, has_cashier, cashier_filter, has_session, session_filter],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
 
@@ -113,10 +116,10 @@ fn query_period_totals(
              FROM sale_items si
              JOIN sales s ON s.id = si.sale_id
              WHERE s.status = 'completed'
-               AND date(s.created_at, 'localtime') >= date(?1)
-               AND date(s.created_at, 'localtime') <= date(?2)
-               AND (?3 = 0 OR s.user_id = ?4)",
-            params![start_date, end_date, has_cashier, cashier_filter],
+               AND (?5 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
+               AND (?3 = 0 OR s.user_id = ?4)
+               AND (?5 = 0 OR s.cash_session_id = ?6)",
+            params![start_date, end_date, has_cashier, cashier_filter, has_session, session_filter],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
@@ -167,11 +170,11 @@ fn query_period_totals(
              LEFT JOIN products p ON p.id = si.product_id
              LEFT JOIN categories c ON c.id = p.category_id
              WHERE s.status = 'completed'
-               AND date(s.created_at, 'localtime') >= date(?1)
-               AND date(s.created_at, 'localtime') <= date(?2)
+               AND (?6 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
                AND (?3 = 0 OR s.user_id = ?4)
-               AND COALESCE(c.name, 'Sin categoría') = ?5",
-            params![start_date, end_date, has_cashier, cashier_filter, cat_str],
+               AND COALESCE(c.name, 'Sin categoría') = ?5
+               AND (?6 = 0 OR s.cash_session_id = ?7)",
+            params![start_date, end_date, has_cashier, cashier_filter, cat_str, has_session, session_filter],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
 
@@ -500,6 +503,8 @@ pub fn build_sales_analytics(
         .trim()
         .to_string();
     let has_category = if !cat_str.is_empty() { 1 } else { 0 };
+    let session_filter = filter.cash_session_id.unwrap_or(0);
+    let has_session = if filter.cash_session_id.is_some() { 1 } else { 0 };
 
     // 1. Totales del período actual y del período anterior
     let current_totals = query_period_totals(
@@ -508,6 +513,7 @@ pub fn build_sales_analytics(
         end_date,
         filter.cashier_id,
         filter.category_name.as_deref(),
+        filter.cash_session_id,
     )?;
 
     let prev_totals = match (
@@ -521,6 +527,7 @@ pub fn build_sales_analytics(
                 pe.trim(),
                 filter.cashier_id,
                 filter.category_name.as_deref(),
+                None,
             )
             .unwrap_or_default()
         }
@@ -561,10 +568,10 @@ pub fn build_sales_analytics(
              LEFT JOIN products p ON p.id = si.product_id
              LEFT JOIN categories c ON c.id = p.category_id
              WHERE s.status = 'completed'
-               AND date(s.created_at, 'localtime') >= date(?1)
-               AND date(s.created_at, 'localtime') <= date(?2)
+               AND (?7 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
                AND (?3 = 0 OR s.user_id = ?4)
                AND (?5 = 0 OR COALESCE(c.name, 'Sin categoría') = ?6)
+               AND (?7 = 0 OR s.cash_session_id = ?8)
              GROUP BY hr
              ORDER BY hr ASC",
         )?;
@@ -576,7 +583,9 @@ pub fn build_sales_analytics(
                 has_cashier,
                 cashier_filter,
                 has_category,
-                cat_str
+                cat_str,
+                has_session,
+                session_filter
             ],
             |r| {
                 Ok((
@@ -651,10 +660,10 @@ pub fn build_sales_analytics(
              LEFT JOIN products p ON p.id = si.product_id
              LEFT JOIN categories c ON c.id = p.category_id
              WHERE s.status = 'completed'
-               AND date(s.created_at, 'localtime') >= date(?1)
-               AND date(s.created_at, 'localtime') <= date(?2)
+               AND (?7 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
                AND (?3 = 0 OR s.user_id = ?4)
                AND (?5 = 0 OR COALESCE(c.name, 'Sin categoría') = ?6)
+               AND (?7 = 0 OR s.cash_session_id = ?8)
              GROUP BY d_ymd
              ORDER BY d_ymd ASC",
         )?;
@@ -666,7 +675,9 @@ pub fn build_sales_analytics(
                 has_cashier,
                 cashier_filter,
                 has_category,
-                cat_str
+                cat_str,
+                has_session,
+                session_filter
             ],
             |r| {
                 let d_ymd: String = r.get(0)?;
@@ -713,10 +724,10 @@ pub fn build_sales_analytics(
              LEFT JOIN products p ON p.id = si.product_id
              LEFT JOIN categories c ON c.id = p.category_id
              WHERE s.status = 'completed'
-               AND date(s.created_at, 'localtime') >= date(?1)
-               AND date(s.created_at, 'localtime') <= date(?2)
+               AND (?7 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
                AND (?3 = 0 OR s.user_id = ?4)
                AND (?5 = 0 OR COALESCE(c.name, 'Sin categoría') = ?6)
+               AND (?7 = 0 OR s.cash_session_id = ?8)
              GROUP BY COALESCE(CAST(si.product_id AS TEXT), si.description)
              HAVING u_sold > 0 OR rev_cents > 0
              ORDER BY rev_cents DESC, u_sold DESC
@@ -730,7 +741,9 @@ pub fn build_sales_analytics(
                 has_cashier,
                 cashier_filter,
                 has_category,
-                cat_str
+                cat_str,
+                has_session,
+                session_filter
             ],
             |r| {
                 let rev_cents: i64 = r.get(9)?;
@@ -784,10 +797,10 @@ pub fn build_sales_analytics(
              LEFT JOIN products p ON p.id = si.product_id
              LEFT JOIN categories c ON c.id = p.category_id
              WHERE s.status = 'completed'
-               AND date(s.created_at, 'localtime') >= date(?1)
-               AND date(s.created_at, 'localtime') <= date(?2)
+               AND (?7 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
                AND (?3 = 0 OR s.user_id = ?4)
                AND (?5 = 0 OR COALESCE(c.name, 'Sin categoría') = ?6)
+               AND (?7 = 0 OR s.cash_session_id = ?8)
              GROUP BY cat_name
              HAVING rev_cents > 0 OR u_sold > 0
              ORDER BY rev_cents DESC",
@@ -801,7 +814,9 @@ pub fn build_sales_analytics(
                 has_cashier,
                 cashier_filter,
                 has_category,
-                cat_str
+                cat_str,
+                has_session,
+                session_filter
             ],
             |r| {
                 let rev_cents: i64 = r.get(3)?;
@@ -834,9 +849,9 @@ pub fn build_sales_analytics(
              JOIN sales s ON s.id = p.sale_id
              LEFT JOIN payment_methods pm ON pm.id = p.payment_method_id OR pm.code = p.method
              WHERE s.status = 'completed'
-               AND date(s.created_at, 'localtime') >= date(?1)
-               AND date(s.created_at, 'localtime') <= date(?2)
+               AND (?5 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
                AND (?3 = 0 OR s.user_id = ?4)
+               AND (?5 = 0 OR s.cash_session_id = ?6)
              GROUP BY m_code
              HAVING sum_cents > 0
              ORDER BY sum_cents DESC",
@@ -844,7 +859,7 @@ pub fn build_sales_analytics(
 
         let raw_payments: Vec<(String, Option<String>, i64, i64)> = pm_stmt
             .query_map(
-                params![start_date, end_date, has_cashier, cashier_filter],
+                params![start_date, end_date, has_cashier, cashier_filter, has_session, session_filter],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -874,16 +889,16 @@ pub fn build_sales_analytics(
              FROM sales s
              LEFT JOIN users u ON u.id = s.user_id
              WHERE s.status = 'completed'
-               AND date(s.created_at, 'localtime') >= date(?1)
-               AND date(s.created_at, 'localtime') <= date(?2)
+               AND (?5 = 1 OR (date(s.created_at, 'localtime') >= date(?1) AND date(s.created_at, 'localtime') <= date(?2)))
                AND (?3 = 0 OR s.user_id = ?4)
+               AND (?5 = 0 OR s.cash_session_id = ?6)
              GROUP BY s.user_id, u_name
              ORDER BY net_cents DESC",
         )?;
 
         let raw_cashiers: Vec<(Option<i64>, String, i64, i64)> = u_stmt
             .query_map(
-                params![start_date, end_date, has_cashier, cashier_filter],
+                params![start_date, end_date, has_cashier, cashier_filter, has_session, session_filter],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1082,6 +1097,7 @@ mod tests {
                 prev2_end_date: None,
                 cashier_id: None,
                 category_name: None,
+                cash_session_id: None,
             },
         )
         .expect("build analytics");
@@ -1124,5 +1140,154 @@ mod tests {
         assert_eq!(trend, 200_000);
         assert_eq!(projected, 1_266_667);
         assert_eq!(apply_bp(projected, 800), 101_333);
+    }
+
+    #[test]
+    fn multi_shift_reports_isolate_active_shift_from_daily_cumulative_and_open_context() {
+        use crate::commands::shifts::{
+            close_shift_in_conn, get_today_shift_open_context_in_conn, open_shift_in_conn,
+        };
+        use crate::models::shift::{CloseShiftInput, OpenShiftInput};
+
+        let mut conn = Connection::open_in_memory().expect("in-memory db");
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        crate::db::migrations::run(&mut conn).expect("run migrations");
+        conn.execute(
+            "INSERT OR REPLACE INTO users (id, username, full_name, role, active) VALUES (1, 'cajero1', 'Cajero Prueba', 'cashier', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO products (id, sku, barcode, name, price_cents, cost_cents, stock, controls_stock, active)
+             VALUES (201, 'P-201', '7702001', 'Producto Turno', 1000000, 600000, 100, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Turno 1: Base $50,000 + Venta $10,000 = $60,000 esperados y declarados
+        let shift1 = open_shift_in_conn(
+            &mut conn,
+            1,
+            &OpenShiftInput {
+                opening_cents: 5_000_000,
+                notes: None,
+            },
+        )
+        .expect("open shift 1");
+
+        create_sale_in_conn(
+            &mut conn,
+            CreateSaleInput {
+                user_id: Some(1),
+                dian_doc_type: None,
+                customer_id: None,
+                items: vec![CartItemInput {
+                    product_id: Some(201),
+                    sku: None,
+                    barcode: None,
+                    description: "Producto Turno".into(),
+                    quantity: 1.0,
+                    unit_price_cents: 1_000_000,
+                    tax_rate_bp: Some(0),
+                    impoconsumo_rate_bp: None,
+                    tax_fixed_cents: Some(0),
+                    discount_cents: Some(0),
+                }],
+                payments: vec![PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 1_000_000,
+                    reference: None,
+                }],
+                client_tx_id: None,
+            },
+        )
+        .expect("sale shift 1");
+
+        close_shift_in_conn(
+            &mut conn,
+            &CloseShiftInput {
+                declared_cents: 6_000_000,
+                notes: Some("Cierre 1".into()),
+                payment_reconciliation: vec![],
+            },
+        )
+        .expect("close shift 1");
+
+        // Contexto antes de abrir Turno 2 debe detectar 1 cierre hoy con su folio y monto declarado
+        let ctx = get_today_shift_open_context_in_conn(&conn).expect("open context");
+        assert_eq!(ctx.closed_shifts_today_count, 1);
+        assert_eq!(ctx.last_closed_folio.as_deref(), Some(shift1.folio.as_str()));
+        assert_eq!(ctx.last_closed_declared_cents, Some(6_000_000));
+
+        // Turno 2: Base $50,000 + Venta $20,000 (2 unidades)
+        let shift2 = open_shift_in_conn(
+            &mut conn,
+            1,
+            &OpenShiftInput {
+                opening_cents: 5_000_000,
+                notes: None,
+            },
+        )
+        .expect("open shift 2");
+
+        create_sale_in_conn(
+            &mut conn,
+            CreateSaleInput {
+                user_id: Some(1),
+                dian_doc_type: None,
+                customer_id: None,
+                items: vec![CartItemInput {
+                    product_id: Some(201),
+                    sku: None,
+                    barcode: None,
+                    description: "Producto Turno".into(),
+                    quantity: 2.0,
+                    unit_price_cents: 1_000_000,
+                    tax_rate_bp: Some(0),
+                    impoconsumo_rate_bp: None,
+                    tax_fixed_cents: Some(0),
+                    discount_cents: Some(0),
+                }],
+                payments: vec![PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 2_000_000,
+                    reference: None,
+                }],
+                client_tx_id: None,
+            },
+        )
+        .expect("sale shift 2");
+
+        let today_local: String = conn
+            .query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))
+            .unwrap();
+
+        // 1) Reporte acumulado del día (todos los turnos) = $30,000 (3_000_000 centavos)
+        let report_all_day = build_sales_analytics(
+            &conn,
+            &SalesReportFilterInput {
+                start_date: today_local.clone(),
+                end_date: today_local.clone(),
+                cash_session_id: None,
+                ..Default::default()
+            },
+        )
+        .expect("report all day");
+        assert_eq!(report_all_day.kpis.net_sales_cents, 3_000_000);
+        assert_eq!(report_all_day.kpis.tickets_count, 2);
+
+        // 2) Reporte filtrado al turno actual (Turno 2) = $20,000 (2_000_000 centavos)
+        let report_shift2 = build_sales_analytics(
+            &conn,
+            &SalesReportFilterInput {
+                start_date: today_local.clone(),
+                end_date: today_local,
+                cash_session_id: Some(shift2.id),
+                ..Default::default()
+            },
+        )
+        .expect("report shift 2");
+        assert_eq!(report_shift2.kpis.net_sales_cents, 2_000_000);
+        assert_eq!(report_shift2.kpis.tickets_count, 1);
     }
 }

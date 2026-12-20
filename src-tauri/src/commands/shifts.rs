@@ -8,8 +8,8 @@ use crate::erp_client::{get_setting, resolve_erp_config, ErpClient};
 use crate::error::{AppError, AppResult};
 use crate::models::shift::{
     CashMovementDto, CashShift, CloseShiftInput, CreateCashMovementInput, OpenShiftInput,
-    ShiftPaymentBreakdown, ShiftPaymentReconciliation, ShiftSummary, ShiftZReport,
-    VoidCashMovementInput,
+    ShiftCashierSummary, ShiftPaymentBreakdown, ShiftPaymentReconciliation, ShiftSummary, ShiftZReport,
+    TodayShiftOpenContext, VoidCashMovementInput,
 };
 
 pub fn internal_get_active_shift(conn: &rusqlite::Connection) -> AppResult<Option<CashShift>> {
@@ -214,6 +214,44 @@ pub async fn open_shift(
 pub fn get_shift_summary(db: State<'_, Db>) -> AppResult<ShiftSummary> {
     let conn = db.conn()?;
     get_shift_summary_in_conn(&conn)
+}
+
+pub fn get_today_shift_open_context_in_conn(conn: &Connection) -> AppResult<TodayShiftOpenContext> {
+    let closed_shifts_today_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cash_sessions
+             WHERE status = 'closed'
+               AND date(COALESCE(closed_at, opened_at), 'localtime') = date('now', 'localtime')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let last_closed: Option<(String, Option<i64>, i64)> = conn
+        .query_row(
+            "SELECT folio, declared_cents, opening_cents
+             FROM cash_sessions
+             WHERE status = 'closed'
+               AND date(COALESCE(closed_at, opened_at), 'localtime') = date('now', 'localtime')
+             ORDER BY COALESCE(closed_at, opened_at) DESC, id DESC
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+
+    Ok(TodayShiftOpenContext {
+        closed_shifts_today_count,
+        last_closed_folio: last_closed.as_ref().map(|x| x.0.clone()),
+        last_closed_declared_cents: last_closed.as_ref().and_then(|x| x.1),
+        last_closed_opening_cents: last_closed.map(|x| x.2),
+    })
+}
+
+#[tauri::command]
+pub fn get_today_shift_open_context(db: State<'_, Db>) -> AppResult<TodayShiftOpenContext> {
+    let conn = db.read_conn()?;
+    get_today_shift_open_context_in_conn(&conn)
 }
 
 pub fn get_shift_summary_in_conn(conn: &Connection) -> AppResult<ShiftSummary> {
@@ -444,6 +482,31 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
         b.amount_cents.cmp(&a.amount_cents).then_with(|| a.name.cmp(&b.name))
     });
 
+    // Desglose de cajeros que realizaron ventas en este turno
+    let cashier_sales: Vec<ShiftCashierSummary> = {
+        let mut c_stmt = conn.prepare(
+            "SELECT
+                s.user_id,
+                COALESCE(NULLIF(TRIM(u.full_name), ''), 'Cajero') as cashier_name,
+                COUNT(s.id) as sales_count,
+                COALESCE(SUM(s.total_cents), 0) as total_sales_cents
+             FROM sales s
+             LEFT JOIN users u ON u.id = s.user_id
+             WHERE s.cash_session_id = ?1 AND s.status = 'completed'
+             GROUP BY s.user_id, cashier_name
+             ORDER BY total_sales_cents DESC, sales_count DESC, cashier_name ASC",
+        )?;
+        let iter = c_stmt.query_map(params![shift.id], |r| {
+            Ok(ShiftCashierSummary {
+                user_id: r.get(0)?,
+                user_name: r.get(1)?,
+                sales_count: r.get(2)?,
+                total_sales_cents: r.get(3)?,
+            })
+        })?;
+        iter.filter_map(|r| r.ok()).collect()
+    };
+
     Ok(ShiftSummary {
         shift_id: shift.id,
         folio: shift.folio.clone(),
@@ -469,6 +532,7 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
         total_tax_cents,
         expected_cash_cents,
         payment_breakdown,
+        cashier_sales,
     })
 }
 

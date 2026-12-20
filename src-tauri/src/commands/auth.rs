@@ -70,6 +70,9 @@ pub fn purge_all_local_business_data(conn: &rusqlite::Connection) -> rusqlite::R
         Ok(())
     })();
     let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    if purge_result.is_ok() {
+        let _ = crate::commands::sync::catalog::ensure_default_payment_methods(conn);
+    }
     purge_result
 }
 

@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { Product, CashierUser, TerminalStatus, CartItemInput, PaymentInput, PaymentMethod, SyncStatus, CashShift, Customer, SaleReceipt } from "../types";
 import { api } from "../services/api";
 import { formatCents, calculateTaxCents } from "../lib/money";
+import { calcProductPvpCents } from "../lib/pricing";
 import { resolvePaymentMethodVisual } from "../lib/paymentMethodVisuals";
 import { useTheme } from "../contexts/ThemeContext";
 import { useModals } from "../contexts/ModalContext";
@@ -1248,11 +1249,18 @@ export function SalesStationPage({
     updateCurrentTicketLines(updatedLines);
     setSelectedLineIndex(idx);
 
+    const newUnitPvpCents = calcProductPvpCents(
+      newUnitPrice,
+      line.taxRateBp,
+      line.taxFixedCents || 0,
+      line.impoconsumoRateBp || 0
+    );
+
     if (willBeWholesale) {
       playScanSuccess();
-      showFeedback(`📦 Mayoreo aplicado a "${line.description}": ${formatCents(newUnitPrice)}`, "success");
+      showFeedback(`📦 Mayoreo aplicado a "${line.description}": ${formatCents(newUnitPvpCents)}`, "success");
     } else {
-      showFeedback(`🏷️ Menudeo restablecido a "${line.description}": ${formatCents(newUnitPrice)}`, "info");
+      showFeedback(`🏷️ Menudeo restablecido a "${line.description}": ${formatCents(newUnitPvpCents)}`, "info");
     }
     focusInput();
   };
@@ -2516,7 +2524,6 @@ export function SalesStationPage({
                 <th className="py-2 px-2.5 w-28 sm:w-36 hidden md:table-cell">Código</th>
                 <th className="py-2 px-2.5">Descripción del Producto</th>
                 <th className="py-2 px-2.5 w-24 sm:w-28 text-right">Precio</th>
-                <th className="py-2 px-2.5 w-20 text-center hidden xl:table-cell">IVA</th>
                 <th className="py-2 px-2.5 w-24 sm:w-28 text-center">Cantidad</th>
                 <th className="py-2 px-2.5 w-28 sm:w-32 text-right">Importe</th>
                 <th className="py-2 px-2.5 w-20 text-center hidden lg:table-cell">Existencia</th>
@@ -2548,6 +2555,39 @@ export function SalesStationPage({
               ) : (
                 cartLines.map((line, index) => {
                   const isSelected = index === selectedLineIndex;
+                  const unitPvpCents = calcProductPvpCents(
+                    line.unitPriceCents,
+                    line.taxRateBp,
+                    line.taxFixedCents || 0,
+                    line.impoconsumoRateBp || 0
+                  );
+                  const regularPvpCents = calcProductPvpCents(
+                    line.regularPriceCents || line.unitPriceCents,
+                    line.taxRateBp,
+                    line.taxFixedCents || 0,
+                    line.impoconsumoRateBp || 0
+                  );
+                  const wholesalePvpCents =
+                    line.wholesalePriceCents && line.wholesalePriceCents > 0
+                      ? calcProductPvpCents(
+                          line.wholesalePriceCents,
+                          line.taxRateBp,
+                          line.taxFixedCents || 0,
+                          line.impoconsumoRateBp || 0
+                        )
+                      : 0;
+                  const priceTooltip =
+                    line.taxRateBp > 0 || (line.impoconsumoRateBp || 0) > 0 || (line.taxFixedCents || 0) > 0
+                      ? `PVP con impuestos: ${formatCents(unitPvpCents)} (Base: ${formatCents(line.unitPriceCents)}${
+                          line.taxRateBp > 0 ? ` + IVA ${Number((line.taxRateBp / 100).toFixed(2))}%` : ""
+                        }${
+                          (line.impoconsumoRateBp || 0) > 0
+                            ? ` + INC ${Number(((line.impoconsumoRateBp || 0) / 100).toFixed(2))}%`
+                            : ""
+                        }${
+                          (line.taxFixedCents || 0) > 0 ? ` + Imp. fijo ${formatCents(line.taxFixedCents || 0)}` : ""
+                        })`
+                      : `Precio unitario: ${formatCents(unitPvpCents)}`;
                   return (
                     <tr
                       key={line.id}
@@ -2593,7 +2633,7 @@ export function SalesStationPage({
                                 handleOpenLightbox(
                                   imgSrc,
                                   line.description,
-                                  `Código: ${line.barcode} • Precio: ${formatCents(line.unitPriceCents)}`,
+                                  `Código: ${line.barcode} • Precio: ${formatCents(unitPvpCents)}`,
                                   line.productId
                                 );
                               }}
@@ -2628,12 +2668,6 @@ export function SalesStationPage({
                           <span className="text-[10px] text-slate-400 font-mono md:hidden">
                             {line.barcode}
                           </span>
-                          {/* Micro IVA en pantallas menores a XL */}
-                          {line.taxRateBp > 0 && (
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono xl:hidden bg-slate-100 dark:bg-slate-800 px-1 py-0.2 rounded">
-                              IVA {Number((line.taxRateBp / 100).toFixed(0))}%
-                            </span>
-                          )}
                           {/* Micro Stock en pantallas menores a LG */}
                           {line.currentStock !== undefined && (
                             <span
@@ -2650,7 +2684,10 @@ export function SalesStationPage({
                           )}
                         </div>
                       </td>
-                      <td className="py-2 px-2.5 text-right font-semibold text-slate-700 dark:text-slate-300 align-middle">
+                      <td
+                        className="py-2 px-2.5 text-right font-semibold text-slate-700 dark:text-slate-300 align-middle"
+                        title={priceTooltip}
+                      >
                         <div className="flex flex-col items-end gap-0.5">
                           {line.isWholesale ? (
                             <>
@@ -2666,53 +2703,33 @@ export function SalesStationPage({
                                 <span>📦 Mayoreo</span>
                               </button>
                               <span className="text-[10px] text-slate-400 dark:text-slate-500 line-through font-mono">
-                                {formatCents(line.regularPriceCents || line.unitPriceCents)}
+                                {formatCents(regularPvpCents)}
                               </span>
                               <span className="font-mono font-black text-amber-600 dark:text-amber-400 text-xs sm:text-sm">
-                                {formatCents(line.unitPriceCents)}
+                                {formatCents(unitPvpCents)}
                               </span>
                             </>
                           ) : (
                             <>
                               <span className="font-mono font-semibold text-xs sm:text-sm text-slate-800 dark:text-slate-200">
-                                {formatCents(line.unitPriceCents)}
+                                {formatCents(unitPvpCents)}
                               </span>
-                              {line.wholesalePriceCents && line.wholesalePriceCents > 0 ? (
+                              {wholesalePvpCents > 0 ? (
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     handleToggleWholesale(index);
                                   }}
-                                  title={`Mayoreo disponible: ${formatCents(line.wholesalePriceCents)}. Clic o presiona F9 para aplicar`}
+                                  title={`Mayoreo disponible: ${formatCents(wholesalePvpCents)}. Clic o presiona F9 para aplicar`}
                                   className="text-[9px] text-slate-500 hover:text-amber-700 dark:text-slate-400 dark:hover:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/60 border border-dashed border-slate-300 dark:border-slate-700 hover:border-amber-400 px-1.5 py-0.5 rounded inline-flex items-center gap-1 font-mono cursor-pointer transition-colors"
                                 >
-                                  <span>Mayoreo: {formatCents(line.wholesalePriceCents)}</span>
+                                  <span>Mayoreo: {formatCents(wholesalePvpCents)}</span>
                                 </button>
                               ) : null}
                             </>
                           )}
                         </div>
-                      </td>
-                      <td className="py-2 px-2.5 text-center align-middle hidden xl:table-cell">
-                        {line.taxRateBp > 0 || (line.taxFixedCents && line.taxFixedCents > 0) ? (
-                          <div className="flex flex-col items-center leading-tight">
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-mono">
-                              {line.taxRateBp > 0
-                                ? `${Number((line.taxRateBp / 100).toFixed(2))}%`
-                                : "Fijo"}
-                            </span>
-                            {line.taxCents > 0 && (
-                              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono mt-0.5">
-                                {formatCents(line.taxCents)}
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-[11px] text-slate-400 dark:text-slate-500 font-mono">
-                            0%
-                          </span>
-                        )}
                       </td>
                       <td
                         className="py-2 px-2.5 text-center align-middle"

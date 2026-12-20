@@ -32,13 +32,29 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Impresión opcional de ticket (apagada por defecto en cada venta; solo imprime si se selecciona)
-  const [autoPrint, setAutoPrint] = useState<boolean>(false);
+  // Impresión de ticket persistente entre ventas y reinicios (por defecto inicial: NO)
+  const STORAGE_KEY_PRINT_TICKET = "pos_cobro_print_ticket";
+  const [autoPrint, setAutoPrint] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_PRINT_TICKET) === "true";
+    } catch {
+      return false;
+    }
+  });
   // Selector fiscal DIAN (Res. Única 000227/2025): DE-POS por defecto, FEV si el cliente la solicita
   const [dianDocType, setDianDocType] = useState<"DE_POS" | "FEV">("DE_POS");
 
   const handleToggleAutoPrint = () => {
-    setAutoPrint((prev) => !prev);
+    setAutoPrint((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(STORAGE_KEY_PRINT_TICKET, next ? "true" : "false");
+      } catch {
+        // ignore storage errors
+      }
+      api.settings.update({ printer_auto_print: next ? "true" : "false" }).catch(() => {});
+      return next;
+    });
   };
 
   const inputRef = useRef<HTMLInputElement>(null);
@@ -64,16 +80,17 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
       setIsCustomerModalOpen(false);
       setPagoInput((totalCents / 100).toString());
       setRefInput("");
-      setAutoPrint(false);
+      try {
+        const savedPrint = localStorage.getItem(STORAGE_KEY_PRINT_TICKET);
+        if (savedPrint === "true" || savedPrint === "false") {
+          setAutoPrint(savedPrint === "true");
+        } else {
+          setAutoPrint(false);
+        }
+      } catch {
+        setAutoPrint(false);
+      }
       setDianDocType("DE_POS");
-      api.settings
-        .getAll()
-        .then((sets) => {
-          setAutoPrint(
-            sets.printer_enabled !== "false" && sets.printer_auto_print === "true"
-          );
-        })
-        .catch(() => {});
       setIsSplitMode(false);
       isSplitModeRef.current = false;
       setSplitMap({});

@@ -159,6 +159,7 @@ pub fn run() {
             commands::shifts::get_active_shift,
             commands::shifts::open_shift,
             commands::shifts::get_shift_summary,
+            commands::shifts::get_today_shift_open_context,
             commands::shifts::close_shift,
             commands::shifts::list_shift_cash_movements,
             commands::shifts::record_cash_movement,

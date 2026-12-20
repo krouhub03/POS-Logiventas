@@ -893,6 +893,13 @@ pub fn build_sale_escpos_payload_from_receipt(
         payload.extend_from_slice(&encode_escpos_text(doc_title));
         payload.extend_from_slice(b"\x1B\x45\x00\n");
 
+        if !cfg.empresa_nit.trim().is_empty() {
+            payload.extend_from_slice(&encode_escpos_text(&format!(
+                "Emisor NIT: {}\n",
+                cfg.empresa_nit.trim()
+            )));
+        }
+
         if receipt.is_contingency {
             payload.extend_from_slice(&encode_escpos_text(
                 "Emitido en contingencia tecnologica.\nTransmision a DIAN dentro de las proximas 48h.\n",

@@ -8,6 +8,7 @@ export interface Product {
   categoryName?: string | null;
   unit: string;
   priceCents: number;
+  priceMode?: "base" | "included";
   wholesalePriceCents?: number;
   costCents: number;
   taxRateBp: number;
@@ -105,6 +106,7 @@ export interface NewProduct {
   categoryId?: number | null;
   unit?: string;
   priceCents: number;
+  priceMode?: "base" | "included";
   wholesalePriceCents?: number;
   costCents?: number;
   taxRateBp?: number;
@@ -132,6 +134,7 @@ export interface UpdateProductInput {
   categoryId?: number | null;
   unit?: string;
   priceCents: number;
+  priceMode?: "base" | "included";
   wholesalePriceCents?: number;
   costCents?: number;
   taxRateBp?: number;
@@ -561,6 +564,13 @@ export interface OpenShiftInput {
   notes?: string;
 }
 
+export interface TodayShiftOpenContext {
+  closedShiftsTodayCount: number;
+  lastClosedFolio?: string | null;
+  lastClosedDeclaredCents?: number | null;
+  lastClosedOpeningCents?: number | null;
+}
+
 export interface CloseShiftInput {
   declaredCents: number;
   notes?: string;
@@ -632,6 +642,13 @@ export interface VoidCashMovementInput {
   reason: string;
 }
 
+export interface ShiftCashierSummary {
+  userId?: number | null;
+  userName: string;
+  salesCount: number;
+  totalSalesCents: number;
+}
+
 export interface ShiftSummary {
   shiftId: number;
   folio: string;
@@ -657,6 +674,7 @@ export interface ShiftSummary {
   totalTaxCents: number;
   expectedCashCents: number;
   paymentBreakdown?: ShiftPaymentBreakdown[];
+  cashierSales?: ShiftCashierSummary[];
 }
 
 export interface Customer {
@@ -898,6 +916,7 @@ export interface SalesReportFilterInput {
   prev2EndDate?: string;
   cashierId?: number;
   categoryName?: string;
+  cashSessionId?: number;
 }
 
 export interface SalesKpiSummary {

@@ -19,6 +19,8 @@ pub struct SalesReportFilterInput {
     pub cashier_id: Option<i64>,
     /// Filtro opcional por nombre de categoría
     pub category_name: Option<String>,
+    /// Filtro opcional por sesión/turno de caja local (para distinguir turno actual vs acumulado del día)
+    pub cash_session_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]

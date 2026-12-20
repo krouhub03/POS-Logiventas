@@ -4,6 +4,7 @@ import { formatCents } from "../lib/money";
 import { hasPermission } from "../lib/permissions";
 import { resolveProductImageSrc, getDefaultProductImage } from "../lib/images";
 import type {
+  CashShift,
   CashierUser,
   SalesAnalyticsReport,
   TopProductStat,
@@ -219,6 +220,8 @@ export function SalesReportsPage({ cashier, onBackToSales }: SalesReportsPagePro
   const [customEnd, setCustomEnd] = useState<string>(todayDefault);
   const [selectedCashierId, setSelectedCashierId] = useState<string>("all");
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
+  const [activeShift, setActiveShift] = useState<CashShift | null>(null);
+  const [todayScope, setTodayScope] = useState<"all_day" | "active_shift">("all_day");
 
   const [cashiersList, setCashiersList] = useState<CashierUser[]>([]);
   const [categoriesList, setCategoriesList] = useState<string[]>([]);
@@ -245,7 +248,14 @@ export function SalesReportsPage({ cashier, onBackToSales }: SalesReportsPagePro
       .list()
       .then((cats) => setCategoriesList(cats))
       .catch(console.error);
+    api.shifts
+      .getActiveShift()
+      .then((shift) => setActiveShift(shift))
+      .catch(() => setActiveShift(null));
   }, []);
+
+  const effectiveCashSessionId =
+    preset === "today" && todayScope === "active_shift" && activeShift ? activeShift.id : undefined;
 
   const fetchAnalytics = useCallback(async () => {
     setLoading(true);
@@ -259,6 +269,7 @@ export function SalesReportsPage({ cashier, onBackToSales }: SalesReportsPagePro
         prev2EndDate: activeRange.prev2EndDate,
         cashierId: selectedCashierId !== "all" ? Number(selectedCashierId) : undefined,
         categoryName: selectedCategory !== "all" ? selectedCategory : undefined,
+        cashSessionId: effectiveCashSessionId,
       });
       setReport(data);
     } catch (err) {
@@ -266,7 +277,7 @@ export function SalesReportsPage({ cashier, onBackToSales }: SalesReportsPagePro
     } finally {
       setLoading(false);
     }
-  }, [activeRange, selectedCashierId, selectedCategory]);
+  }, [activeRange, selectedCashierId, selectedCategory, effectiveCashSessionId]);
 
   useEffect(() => {
     fetchAnalytics();
@@ -440,9 +451,11 @@ export function SalesReportsPage({ cashier, onBackToSales }: SalesReportsPagePro
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 Período consultado:{" "}
                 <span className="font-semibold text-slate-700 dark:text-slate-300">
-                  {activeRange.startDate === activeRange.endDate
-                    ? activeRange.startDate
-                    : `${activeRange.startDate} al ${activeRange.endDate}`}
+                  {effectiveCashSessionId && activeShift
+                    ? `Turno actual ${activeShift.folio}`
+                    : activeRange.startDate === activeRange.endDate
+                      ? `${activeRange.startDate}${preset === "today" ? " (Acumulado todos los turnos)" : ""}`
+                      : `${activeRange.startDate} al ${activeRange.endDate}`}
                 </span>
               </p>
             </div>
@@ -484,6 +497,37 @@ export function SalesReportsPage({ cashier, onBackToSales }: SalesReportsPagePro
                 );
               })}
             </div>
+
+            {/* Alcance de Hoy: Acumulado Diario vs Solo Turno Actual */}
+            {preset === "today" && activeShift && (
+              <div
+                className="inline-flex items-center bg-white dark:bg-slate-900 p-1 rounded-xl border border-slate-200/90 dark:border-slate-800 shadow-2xs"
+                title="Alternar entre todas las ventas acumuladas del día y únicamente las ventas del turno abierto actual"
+              >
+                <button
+                  type="button"
+                  onClick={() => setTodayScope("all_day")}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    todayScope === "all_day"
+                      ? "bg-slate-800 dark:bg-slate-700 text-white shadow-xs"
+                      : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  Acumulado Hoy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTodayScope("active_shift")}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    todayScope === "active_shift"
+                      ? "bg-teal-600 text-white shadow-xs"
+                      : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  Turno Actual ({activeShift.folio})
+                </button>
+              </div>
+            )}
 
             {/* Selector de Día puntual */}
             {preset === "specific_day" && (

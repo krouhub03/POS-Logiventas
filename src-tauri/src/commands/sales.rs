@@ -1071,13 +1071,9 @@ pub fn create_sale_in_conn(conn: &mut Connection, input: CreateSaleInput) -> App
     build_sale_receipt(&conn, sale_id)
 }
 
-/// Fase 2 (Bloque 2.4): Validación previa síncrona DIAN (DE-POS o FEV) con fallback automático
-/// a **Contingencia Tipo 03** offline (plazo legal 48 h) sin bloquear jamás la operación de caja.
-#[tauri::command]
-pub async fn emit_sale_dian_or_contingency(
-    db: State<'_, Db>,
-    sale_id: i64,
-) -> AppResult<SaleReceipt> {
+/// Fase 2 (Bloque 2.4): Validación previa síncrona DIAN (DE-POS o FEV) con idempotencia
+/// y fallback automático a **Contingencia Tipo 03** offline (plazo legal 48 h).
+pub async fn emit_sale_dian_internal(db: &Db, sale_id: i64) -> AppResult<SaleReceipt> {
     let (erp_cfg, payload_opt) = {
         let conn = db.conn()?;
         let erp_cfg = crate::erp_client::resolve_erp_config(&conn);
@@ -1096,6 +1092,7 @@ pub async fn emit_sale_dian_or_contingency(
 
         let receipt = build_sale_receipt(&conn, sale_id)?;
         let doc_type = receipt.dian_doc_type.clone().unwrap_or_else(|| "DE_POS".to_string());
+        let idempotencia_clave = format!("pos-sale-{}", receipt.folio);
 
         let adq_json = if let Some(cid) = receipt.customer_id {
             conn.query_row(
@@ -1153,6 +1150,7 @@ pub async fn emit_sale_dian_or_contingency(
         });
 
         let payload = serde_json::json!({
+            "idempotenciaClave": idempotencia_clave,
             "tipoDocumento": doc_type,
             "formaPagoDian": if is_credit { "2" } else { "1" },
             "medioPagoDian": if is_credit { "ZZZ" } else { "10" },
@@ -1231,6 +1229,44 @@ pub async fn emit_sale_dian_or_contingency(
     }
 
     build_sale_receipt(&conn, sale_id)
+}
+
+#[tauri::command]
+pub async fn emit_sale_dian_or_contingency(
+    db: State<'_, Db>,
+    sale_id: i64,
+) -> AppResult<SaleReceipt> {
+    emit_sale_dian_internal(&db, sale_id).await
+}
+
+/// Retransmite automáticamente ventas marcadas en `CONTINGENCIA_PENDIENTE` (plazo legal 48h DIAN).
+pub async fn retry_pending_dian_contingencies(db: &Db) -> usize {
+    let pending_ids: Vec<i64> = {
+        let Ok(conn) = db.conn() else { return 0 };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id FROM sales
+             WHERE dian_status = 'CONTINGENCIA_PENDIENTE'
+               AND status = 'completed'
+             ORDER BY created_at ASC
+             LIMIT 10",
+        ) else {
+            return 0;
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) else {
+            return 0;
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    let mut synced = 0usize;
+    for sid in pending_ids {
+        if let Ok(rec) = emit_sale_dian_internal(db, sid).await {
+            if !rec.is_contingency && rec.dian_status.as_deref() != Some("CONTINGENCIA_PENDIENTE") {
+                synced += 1;
+            }
+        }
+    }
+    synced
 }
 
 #[tauri::command]

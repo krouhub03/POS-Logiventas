@@ -11,7 +11,7 @@ use crate::models::product::{
 
 const PRODUCT_COLUMNS: &str = "p.id, p.sku, p.barcode, p.name, p.category_id, p.unit, p.price_cents, p.cost_cents, \
      p.tax_rate_bp, p.stock, p.min_stock, p.is_service, p.active, p.controls_stock, p.allow_negative_stock, p.is_bundle, p.tags, p.tax_fixed_cents, c.name, \
-     p.image_url, p.image_local_path, p.image_hash, p.image_sync_status, p.wholesale_price_cents, p.max_stock, p.impoconsumo_rate_bp";
+     p.image_url, p.image_local_path, p.image_hash, p.image_sync_status, p.wholesale_price_cents, p.max_stock, p.impoconsumo_rate_bp, COALESCE(p.price_mode, 'included')";
 const PRODUCT_FROM: &str = "products p LEFT JOIN categories c ON c.id = p.category_id";
 
 /// Existencia máxima admitida por producto en una sola bodega.
@@ -128,6 +128,11 @@ fn map_product(r: &Row<'_>) -> rusqlite::Result<Product> {
     let wholesale_price_cents: i64 = r.get(23).unwrap_or(0);
     let max_stock: f64 = r.get(24).unwrap_or(0.0);
     let impoconsumo_rate_bp: i64 = r.get(25).unwrap_or(0);
+    let price_mode: String = r
+        .get::<_, String>(26)
+        .ok()
+        .filter(|s| s == "base" || s == "included")
+        .unwrap_or_else(|| "included".to_string());
 
     Ok(Product {
         id,
@@ -138,6 +143,7 @@ fn map_product(r: &Row<'_>) -> rusqlite::Result<Product> {
         category_name,
         unit,
         price_cents,
+        price_mode,
         wholesale_price_cents,
         cost_cents,
         tax_rate_bp,
@@ -447,24 +453,76 @@ pub fn delete_category(db: State<'_, Db>, id: i64, reassign_to_id: Option<i64>) 
     Ok(())
 }
 
+/// Construye filtros SQL para búsqueda de productos por texto.
+/// Soporta múltiples palabras separadas por `%` (ej. `coca%600`, `limon%3d`) con lógica AND
+/// en cualquier orden, insensible a mayúsculas, minúsculas y tildes.
+fn append_product_text_search_filter(
+    query: &str,
+    include_category: bool,
+    conditions: &mut Vec<String>,
+    params_vec: &mut Vec<rusqlite::types::Value>,
+) {
+    let tokens: Vec<&str> = query
+        .trim()
+        .split('%')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for tok in tokens {
+        let norm_pattern = format!("%{}%", crate::db::normalize_search_text(tok));
+        let raw_pattern = format!("%{}%", tok);
+        if include_category {
+            conditions.push(
+                "(\
+                    pos_norm(p.name) LIKE ? OR pos_norm(p.sku) LIKE ? OR pos_norm(p.barcode) LIKE ? OR pos_norm(p.tags) LIKE ? OR pos_norm(c.name) LIKE ? \
+                    OR p.name LIKE ? COLLATE NOCASE OR p.sku LIKE ? COLLATE NOCASE OR p.barcode LIKE ? COLLATE NOCASE OR p.tags LIKE ? COLLATE NOCASE OR c.name LIKE ? COLLATE NOCASE\
+                )".to_string(),
+            );
+            for _ in 0..5 {
+                params_vec.push(norm_pattern.clone().into());
+            }
+            for _ in 0..5 {
+                params_vec.push(raw_pattern.clone().into());
+            }
+        } else {
+            conditions.push(
+                "(\
+                    pos_norm(p.name) LIKE ? OR pos_norm(p.sku) LIKE ? OR pos_norm(p.barcode) LIKE ? OR pos_norm(p.tags) LIKE ? \
+                    OR p.name LIKE ? COLLATE NOCASE OR p.sku LIKE ? COLLATE NOCASE OR p.barcode LIKE ? COLLATE NOCASE OR p.tags LIKE ? COLLATE NOCASE\
+                )".to_string(),
+            );
+            for _ in 0..4 {
+                params_vec.push(norm_pattern.clone().into());
+            }
+            for _ in 0..4 {
+                params_vec.push(raw_pattern.clone().into());
+            }
+        }
+    }
+}
+
 /// Lista productos activos. `search` filtra por nombre, SKU, código de barras o tags (#frio, etc.).
-/// Soporta búsqueda insensible a mayúsculas, minúsculas y tildes (ej: "doña", "dOÑA", "dona" o "DOÑA").
+/// Soporta búsqueda insensible a mayúsculas, minúsculas y tildes y varias palabras con `%`.
 #[tauri::command]
 pub fn list_products(db: State<'_, Db>, search: Option<String>) -> AppResult<Vec<Product>> {
     let conn = db.read_conn()?;
     let query_raw = search.unwrap_or_default().trim().to_string();
-    let norm_pattern = format!("%{}%", crate::db::normalize_search_text(&query_raw));
-    let raw_pattern = format!("%{}%", query_raw);
+    let mut conditions = vec!["p.active = 1".to_string()];
+    let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+    if !query_raw.is_empty() {
+        append_product_text_search_filter(&query_raw, true, &mut conditions, &mut params_vec);
+    }
     let sql = format!(
         "SELECT {PRODUCT_COLUMNS} FROM {PRODUCT_FROM} \
-         WHERE p.active = 1 AND (\
-             pos_norm(p.name) LIKE ?1 OR pos_norm(p.sku) LIKE ?1 OR pos_norm(p.barcode) LIKE ?1 OR pos_norm(p.tags) LIKE ?1 \
-             OR p.name LIKE ?2 COLLATE NOCASE OR p.sku LIKE ?2 COLLATE NOCASE OR p.barcode LIKE ?2 COLLATE NOCASE OR p.tags LIKE ?2 COLLATE NOCASE\
-         ) \
-         ORDER BY p.name LIMIT 20000"
+         WHERE {} \
+         ORDER BY p.name LIMIT 20000",
+        conditions.join(" AND ")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut products = stmt.query_map(params![norm_pattern, raw_pattern], map_product)?.collect::<Result<Vec<_>, _>>()?;
+    let mut products = stmt
+        .query_map(rusqlite::params_from_iter(params_vec.iter()), map_product)?
+        .collect::<Result<Vec<_>, _>>()?;
 
     for p in &mut products {
         enrich_bundle_product(&conn, p);
@@ -519,28 +577,11 @@ pub(crate) fn search_products_paged_in_conn(
     let mut base_conditions = vec!["p.active = 1".to_string()];
     let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
 
-    // Filtro por texto (query insensible a mayúsculas, minúsculas y tildes)
+    // Filtro por texto (soporta varias palabras separadas por `%`, insensible a mayúsculas y tildes)
     if let Some(ref q) = input.query {
         let q_trimmed = q.trim();
         if !q_trimmed.is_empty() {
-            let norm_pattern = format!("%{}%", crate::db::normalize_search_text(q_trimmed));
-            let raw_pattern = format!("%{}%", q_trimmed);
-            base_conditions.push(
-                "(\
-                    pos_norm(p.name) LIKE ? OR pos_norm(p.sku) LIKE ? OR pos_norm(p.barcode) LIKE ? OR pos_norm(p.tags) LIKE ? OR pos_norm(c.name) LIKE ? \
-                    OR p.name LIKE ? COLLATE NOCASE OR p.sku LIKE ? COLLATE NOCASE OR p.barcode LIKE ? COLLATE NOCASE OR p.tags LIKE ? COLLATE NOCASE OR c.name LIKE ? COLLATE NOCASE\
-                )".to_string(),
-            );
-            base_params.push(norm_pattern.clone().into());
-            base_params.push(norm_pattern.clone().into());
-            base_params.push(norm_pattern.clone().into());
-            base_params.push(norm_pattern.clone().into());
-            base_params.push(norm_pattern.into());
-            base_params.push(raw_pattern.clone().into());
-            base_params.push(raw_pattern.clone().into());
-            base_params.push(raw_pattern.clone().into());
-            base_params.push(raw_pattern.clone().into());
-            base_params.push(raw_pattern.into());
+            append_product_text_search_filter(q_trimmed, true, &mut base_conditions, &mut base_params);
         }
     }
 
@@ -746,6 +787,10 @@ pub fn create_product(db: State<'_, Db>, input: NewProduct) -> AppResult<Product
     let tags_val = input.tags.as_deref().unwrap_or("").trim().to_string();
     let tax_fixed_cents = input.tax_fixed_cents.unwrap_or(0);
     let impoconsumo_rate_bp = input.impoconsumo_rate_bp.unwrap_or(0).max(0);
+    let price_mode = match input.price_mode.as_deref() {
+        Some("base") => "base",
+        _ => "included",
+    };
 
     let mut conn = db.conn()?;
     let tx = conn.transaction()?;
@@ -764,8 +809,8 @@ pub fn create_product(db: State<'_, Db>, input: NewProduct) -> AppResult<Product
         "INSERT INTO products (sku, barcode, name, category_id, unit, price_cents, cost_cents, \
          tax_rate_bp, stock, min_stock, is_service, active, needs_erp_upload, \
          controls_stock, allow_negative_stock, is_bundle, tags, tax_fixed_cents, \
-         image_url, image_local_path, image_hash, image_sync_status, wholesale_price_cents, max_stock, impoconsumo_rate_bp) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+         image_url, image_local_path, image_hash, image_sync_status, wholesale_price_cents, max_stock, impoconsumo_rate_bp, price_mode) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             input.sku.trim(),
             barcode_clean,
@@ -790,6 +835,7 @@ pub fn create_product(db: State<'_, Db>, input: NewProduct) -> AppResult<Product
             wholesale_price_cents,
             max_stock,
             impoconsumo_rate_bp,
+            price_mode,
         ],
     )?;
 
@@ -870,6 +916,11 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
     // P1 / P2: Preservar tax_fixed_cents e impoconsumo_rate_bp existentes cuando el frontend envía None
     let tax_fixed_cents_opt = input.tax_fixed_cents.map(|v| v.max(0));
     let impoconsumo_rate_bp_opt = input.impoconsumo_rate_bp.map(|v| v.max(0));
+    let price_mode_opt: Option<&str> = match input.price_mode.as_deref() {
+        Some("base") => Some("base"),
+        Some("included") => Some("included"),
+        _ => None,
+    };
 
     let stock = if !controls_stock || is_bundle { 0.0 } else { input.stock.unwrap_or(0.0).max(0.0) };
     validate_stock_quantity(stock, "Existencia")?;
@@ -922,8 +973,9 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
          tax_fixed_cents = COALESCE(?17, tax_fixed_cents), \
          wholesale_price_cents = ?18, max_stock = ?19, \
          impoconsumo_rate_bp = COALESCE(?20, impoconsumo_rate_bp), \
+         price_mode = COALESCE(?21, price_mode), \
          updated_at = datetime('now') \
-         WHERE id = ?21",
+         WHERE id = ?22",
         params![
             input.sku.trim(),
             barcode_clean,
@@ -945,6 +997,7 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
             wholesale_price_cents,
             max_stock,
             impoconsumo_rate_bp_opt,
+            price_mode_opt,
             input.id,
         ],
     )?;
@@ -1484,24 +1537,7 @@ pub(crate) fn list_contextual_tags_in_conn(
     if let Some(ref q) = input.query {
         let q_trimmed = q.trim();
         if !q_trimmed.is_empty() {
-            let norm_pattern = format!("%{}%", crate::db::normalize_search_text(q_trimmed));
-            let raw_pattern = format!("%{}%", q_trimmed);
-            conditions.push(
-                "(\
-                    pos_norm(p.name) LIKE ? OR pos_norm(p.sku) LIKE ? OR pos_norm(p.barcode) LIKE ? OR pos_norm(p.tags) LIKE ? OR pos_norm(c.name) LIKE ? \
-                    OR p.name LIKE ? COLLATE NOCASE OR p.sku LIKE ? COLLATE NOCASE OR p.barcode LIKE ? COLLATE NOCASE OR p.tags LIKE ? COLLATE NOCASE OR c.name LIKE ? COLLATE NOCASE\
-                )".to_string(),
-            );
-            params_vec.push(norm_pattern.clone().into());
-            params_vec.push(norm_pattern.clone().into());
-            params_vec.push(norm_pattern.clone().into());
-            params_vec.push(norm_pattern.clone().into());
-            params_vec.push(norm_pattern.into());
-            params_vec.push(raw_pattern.clone().into());
-            params_vec.push(raw_pattern.clone().into());
-            params_vec.push(raw_pattern.clone().into());
-            params_vec.push(raw_pattern.clone().into());
-            params_vec.push(raw_pattern.into());
+            append_product_text_search_filter(q_trimmed, true, &mut conditions, &mut params_vec);
         }
     }
 
@@ -2054,6 +2090,46 @@ mod tests {
         assert!(ids.contains(&104));
         assert!(!ids.contains(&105));
         assert!(ids.contains(&106));
+    }
+
+    #[test]
+    fn test_search_products_multiword_percent_wildcard() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let conn = db.conn().unwrap();
+
+        conn.execute(
+            "INSERT INTO products (id, sku, name, unit, price_cents, cost_cents, stock, is_service, is_bundle, controls_stock, active)
+             VALUES
+             (201, 'JAB-1', '3D EUCALIPTO/LIMÓN 125g', 'pza', 150000, 100000, 5.0, 0, 0, 1, 1),
+             (202, 'JAB-2', '3D BICARBONATO ALOE 125g', 'pza', 150000, 100000, 5.0, 0, 0, 1, 1),
+             (203, 'BEB-9', 'COCA COLA 600ML RETORNABLE', 'pza', 300000, 200000, 10.0, 0, 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Varias palabras con `%` en cualquier orden y sin tildes
+        let res1 = search_products_paged_in_conn(
+            &conn,
+            ProductSearchPagedInput {
+                query: Some("limon%3d".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res1.total_count, 1);
+        assert_eq!(res1.items[0].id, 201);
+
+        // Tres tokens separados por `%`
+        let res2 = search_products_paged_in_conn(
+            &conn,
+            ProductSearchPagedInput {
+                query: Some("coca%600%ret".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res2.total_count, 1);
+        assert_eq!(res2.items[0].id, 203);
     }
 }
 

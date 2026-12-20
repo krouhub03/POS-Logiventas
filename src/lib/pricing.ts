@@ -88,16 +88,20 @@ export function calcPvpFromBaseWithTax(
 
 /**
  * Calcula el Precio de Venta al Público (PVP) unitario final en centavos,
- * sumando IVA porcentual (basis points) e impuesto nominal fijo si existen.
+ * sumando IVA porcentual (basis points), Impoconsumo porcentual (basis points)
+ * e impuesto nominal fijo si existen.
  */
 export function calcProductPvpCents(
   basePriceCents: number,
   taxRateBp: number,
-  taxFixedCents = 0
+  taxFixedCents = 0,
+  impoconsumoRateBp = 0
 ): number {
-  const { pvpCents } = calcPvpFromBaseWithTax(basePriceCents, taxRateBp);
+  const { pvpCents, baseCents } = calcPvpFromBaseWithTax(basePriceCents, taxRateBp);
+  const safeIncBp = Number.isFinite(impoconsumoRateBp) && impoconsumoRateBp > 0 ? Math.round(impoconsumoRateBp) : 0;
+  const incCents = safeIncBp > 0 ? Math.floor((baseCents * safeIncBp + 5000) / 10000) : 0;
   const safeFixed = Number.isFinite(taxFixedCents) && taxFixedCents > 0 ? Math.round(taxFixedCents) : 0;
-  return pvpCents + safeFixed;
+  return pvpCents + incCents + safeFixed;
 }
 
 /**
