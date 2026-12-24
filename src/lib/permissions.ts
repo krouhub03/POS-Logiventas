@@ -21,6 +21,7 @@ export type PosPermission =
   | "caja:cerrar_turno"
   | "caja:cuadre"
   | "caja:movimientos"
+  | "caja:abrir_cajon"
   | "inventario:ver"
   | "inventario:costos"
   | "inventario:ajustar"

@@ -12,6 +12,8 @@ import type {
 } from "../types";
 import type {
   AppInfo,
+  DrawerOpenEvent,
+  OpenDrawerAuthorizedInput,
   CashierUser,
   CashMovement,
   CashShift,
@@ -243,6 +245,13 @@ export const api = {
       invoke<void>("update_settings", { settings }),
     testPrintTicket: () => invoke<string>("test_print_ticket"),
     testOpenDrawer: () => invoke<string>("test_open_drawer"),
+    openDrawerAuthorized: (input: OpenDrawerAuthorizedInput) =>
+      invoke<DrawerOpenEvent>("open_cash_drawer_authorized", { input }),
+    listDrawerOpenEvents: (sessionId?: number | null, limit?: number) =>
+      invoke<DrawerOpenEvent[]>("list_drawer_open_events", {
+        sessionId: sessionId ?? null,
+        limit: limit ?? 50,
+      }),
   },
 
   licensing: {

@@ -17,6 +17,7 @@ import { ReceiptModal } from "../components/ReceiptModal";
 import { RecentSalesModal } from "../components/RecentSalesModal";
 import { UserProfileSettingsModal } from "../components/UserProfileSettingsModal";
 import { CashMovementModal } from "../components/CashMovementModal";
+import { OpenDrawerModal } from "../components/OpenDrawerModal";
 import { SaleSuccessOverlay, type SaleSuccessData } from "../components/SaleSuccessOverlay";
 import { toAssetUrl, resolveProductImageSrc, getDefaultProductImage } from "../lib/images";
 
@@ -411,6 +412,7 @@ export function SalesStationPage({
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
   const [isUserProfileModalOpen, setIsUserProfileModalOpen] = useState(false);
   const [isCashMovementModalOpen, setIsCashMovementModalOpen] = useState(false);
+  const [isOpenDrawerModalOpen, setIsOpenDrawerModalOpen] = useState(false);
 
   const handleReprintLastSale = async () => {
     try {
@@ -449,14 +451,8 @@ export function SalesStationPage({
     };
   }, []);
 
-  const handleManualOpenDrawer = async () => {
-    try {
-      await api.settings.testOpenDrawer();
-      showFeedback("💵 Pulso enviado al cajón monedero", "success");
-    } catch (err) {
-      console.error("Error abriendo cajón monedero:", err);
-      showFeedback("Error abriendo cajón monedero: " + String(err), "error");
-    }
+  const handleManualOpenDrawer = () => {
+    setIsOpenDrawerModalOpen(true);
   };
 
   // Estado de feedback / notificación rápida
@@ -547,6 +543,7 @@ export function SalesStationPage({
       !isReceiptModalOpen &&
       !isUserProfileModalOpen &&
       !isCashMovementModalOpen &&
+      !isOpenDrawerModalOpen &&
       editingTicketId === null &&
       editingQtyLineId === null
     ) {
@@ -558,7 +555,7 @@ export function SalesStationPage({
         }
       }
     }
-  }, [isActive, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, editingTicketId, editingQtyLineId]);
+  }, [isActive, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, isOpenDrawerModalOpen, editingTicketId, editingQtyLineId]);
 
   useEffect(() => {
     if (isActive && editingTicketId === null && editingQtyLineId === null) {
@@ -1608,7 +1605,7 @@ export function SalesStationPage({
   // Manejador global de atajos de teclado estilo Eleventa
   useEffect(() => {
     if (!isActive) return;
-    if (isAnyModalOpen || isSearchOpen || isCobroOpen || isVariosOpen || isCustomerModalOpen || isRecentSalesOpen || isReceiptModalOpen || isUserProfileModalOpen || isCashMovementModalOpen || editingQtyLineId !== null) return;
+    if (isAnyModalOpen || isSearchOpen || isCobroOpen || isVariosOpen || isCustomerModalOpen || isRecentSalesOpen || isReceiptModalOpen || isUserProfileModalOpen || isCashMovementModalOpen || isOpenDrawerModalOpen || editingQtyLineId !== null) return;
     if (editingTicketId !== null) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1771,12 +1768,12 @@ export function SalesStationPage({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isActive, isAnyModalOpen, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, editingTicketId, editingQtyLineId, cartLines, selectedLineIndex, onLockTerminal, onNavigateToSettings, onNavigateToReports, barcodeInput, tickets, activeTicketId, activeShift, cashier]);
+  }, [isActive, isAnyModalOpen, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, isOpenDrawerModalOpen, editingTicketId, editingQtyLineId, cartLines, selectedLineIndex, onLockTerminal, onNavigateToSettings, onNavigateToReports, barcodeInput, tickets, activeTicketId, activeShift, cashier]);
 
   // Re-enfocar automáticamente el input si se hace clic en cualquier zona libre de la estación
   useEffect(() => {
     if (!isActive) return;
-    if (isAnyModalOpen || isSearchOpen || isCobroOpen || isVariosOpen || isCustomerModalOpen || isRecentSalesOpen || isReceiptModalOpen || isUserProfileModalOpen || isCashMovementModalOpen || editingTicketId !== null || editingQtyLineId !== null) return;
+    if (isAnyModalOpen || isSearchOpen || isCobroOpen || isVariosOpen || isCustomerModalOpen || isRecentSalesOpen || isReceiptModalOpen || isUserProfileModalOpen || isCashMovementModalOpen || isOpenDrawerModalOpen || editingTicketId !== null || editingQtyLineId !== null) return;
 
     const handleGlobalClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1792,7 +1789,7 @@ export function SalesStationPage({
     };
     window.addEventListener("click", handleGlobalClick);
     return () => window.removeEventListener("click", handleGlobalClick);
-  }, [isActive, isAnyModalOpen, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, editingTicketId, editingQtyLineId]);
+  }, [isActive, isAnyModalOpen, isSearchOpen, isCobroOpen, isVariosOpen, isCustomerModalOpen, isRecentSalesOpen, isReceiptModalOpen, isUserProfileModalOpen, isCashMovementModalOpen, isOpenDrawerModalOpen, editingTicketId, editingQtyLineId]);
 
   // Temporizador de auto-bloqueo de terminal por inactividad
   useEffect(() => {
@@ -3072,57 +3069,18 @@ export function SalesStationPage({
         currentCustomer={currentTicket?.customer || null}
         currentUserId={cashier.id}
         cashier={cashier}
-        canDirectCharge={cartLines.length > 0}
         onClose={() => {
           setIsCustomerModalOpen(false);
           focusInput();
         }}
         onSelect={(selected) => {
           updateCurrentTicketCustomer(selected);
-          if (selected && cartLines.length === 0) {
-            showFeedback(`👤 Cliente asignado: ${selected.name}`, "success");
-          } else if (!selected) {
+          if (selected) {
+            showFeedback(`👤 Cliente asignado al ticket: ${selected.name}`, "success");
+          } else {
             showFeedback("👤 Ticket asignado a Consumidor Final", "info");
           }
           focusInput();
-        }}
-        onConfirmCharge={async (selected) => {
-          if (cartLines.length === 0) return;
-          const availableCredit = Math.max(
-            0,
-            (selected.creditLimitCents || 0) - (selected.currentBalanceCents || 0)
-          );
-          const canChargeCredit =
-            !selected.isCreditBlocked &&
-            (selected.creditLimitCents || 0) > 0 &&
-            availableCredit >= totalCents;
-
-          if (!canChargeCredit) {
-            // Si no tiene cupo suficiente o está bloqueado, abrir CobroModal para elegir otro medio o ver el aviso
-            setIsCobroOpen(true);
-            return;
-          }
-
-          try {
-            const methods = await api.sync.getPaymentMethods().catch(() => []);
-            const creditMethod = methods.find(
-              (m) =>
-                m.active === 1 &&
-                m.terminalEnabled === 1 &&
-                (m.type === "CREDITO" ||
-                  m.code.toLowerCase().includes("credito") ||
-                  m.code.toLowerCase().includes("credit") ||
-                  m.code.toLowerCase().includes("fiar"))
-            );
-            const methodCode = creditMethod?.code || "credito_cliente";
-            await handleProcessSale(
-              [{ method: methodCode, amountCents: totalCents }],
-              selected.id,
-              false
-            );
-          } catch {
-            setIsCobroOpen(true);
-          }
         }}
       />
 
@@ -3183,6 +3141,24 @@ export function SalesStationPage({
           refreshCatalogMap();
           showFeedback(
             `✅ Devolución #${ret.folio} emitida exitosamente. Reembolso: ${formatCents(ret.totalCents)}`,
+            "success"
+          );
+        }}
+      />
+
+      {/* Modal de Apertura Segura de Cajón Monedero (Shift+F8) */}
+      <OpenDrawerModal
+        isOpen={isOpenDrawerModalOpen}
+        cashierUserId={cashier.id}
+        cashierName={cashier.fullName || cashier.username}
+        sessionId={activeShift?.id ?? null}
+        onClose={() => {
+          setIsOpenDrawerModalOpen(false);
+          focusInput();
+        }}
+        onOpened={(ev) => {
+          showFeedback(
+            `💵 Cajón abierto · Motivo: ${ev.reason} (Autorizó: ${ev.authorizedByName})`,
             "success"
           );
         }}

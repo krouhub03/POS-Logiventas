@@ -770,6 +770,30 @@ export function SettingsPage({
                     </div>
                   </div>
 
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                      🔒 Seguridad para Apertura Manual de Cajón (Shift+F8)
+                    </label>
+                    <select
+                      value={settings.drawer_security_mode || "active_cashier_pin"}
+                      onChange={(e) => updateField("drawer_security_mode", e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    >
+                      <option value="active_cashier_pin">
+                        Re-confirmación con PIN del Cajero Activo (Recomendado)
+                      </option>
+                      <option value="supervisor_pin">
+                        PIN de Administrador / Supervisor (o permiso caja:abrir_cajon)
+                      </option>
+                      <option value="reason_only">
+                        Solo motivo obligatorio + auditoría (sin PIN)
+                      </option>
+                    </select>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Aplica únicamente al botón manual Cajón (Shift+F8). Las aperturas por venta en efectivo, retiros o cierre de turno siguen siendo automáticas.
+                    </p>
+                  </div>
+
                   <div className="pt-2 flex items-center gap-3">
                     <button
                       type="button"

@@ -2058,7 +2058,337 @@ pub fn print_customer_payment_ticket(
     Ok(format!("Comprobante de abono ({}) enviado a '{}'", folio, cfg.target))
 }
 
-/// Envía el pulso directo de apertura de gaveta (RJ11 ESC/POS) a la impresora configurada
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenDrawerAuthorizedInput {
+    pub cashier_user_id: i64,
+    pub cashier_name: String,
+    pub session_id: Option<i64>,
+    pub pin: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrawerOpenEventDto {
+    pub id: i64,
+    pub session_id: Option<i64>,
+    pub cashier_user_id: Option<i64>,
+    pub cashier_name: String,
+    pub authorized_by_user_id: Option<i64>,
+    pub authorized_by_name: String,
+    pub auth_mode: String,
+    pub reason: String,
+    pub created_at: String,
+}
+
+static DRAWER_PIN_GUARD: std::sync::OnceLock<std::sync::Mutex<(u32, Option<std::time::Instant>)>> =
+    std::sync::OnceLock::new();
+
+fn drawer_pin_guard() -> &'static std::sync::Mutex<(u32, Option<std::time::Instant>)> {
+    DRAWER_PIN_GUARD.get_or_init(|| std::sync::Mutex::new((0, None)))
+}
+
+fn check_drawer_rate_limit() -> AppResult<()> {
+    let mut guard = drawer_pin_guard()
+        .lock()
+        .map_err(|_| AppError::Lock)?;
+    if let Some(until) = guard.1 {
+        let now = std::time::Instant::now();
+        if now < until {
+            let secs = (until - now).as_secs().max(1);
+            return Err(AppError::Auth(format!(
+                "Demasiados intentos fallidos de PIN. Espera {} segundos antes de intentar de nuevo.",
+                secs
+            )));
+        }
+        guard.0 = 0;
+        guard.1 = None;
+    }
+    Ok(())
+}
+
+fn record_drawer_pin_failure() -> AppResult<()> {
+    let mut guard = drawer_pin_guard()
+        .lock()
+        .map_err(|_| AppError::Lock)?;
+    guard.0 = guard.0.saturating_add(1);
+    if guard.0 >= 3 {
+        guard.1 = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    }
+    Ok(())
+}
+
+fn reset_drawer_pin_failures() {
+    if let Ok(mut guard) = drawer_pin_guard().lock() {
+        guard.0 = 0;
+        guard.1 = None;
+    }
+}
+
+fn user_can_authorize_drawer(role: &str, erp_role_code: &str, permissions_json: &str) -> bool {
+    let r = role.trim().to_uppercase();
+    let erp = erp_role_code.trim().to_uppercase();
+    if matches!(
+        r.as_str(),
+        "ADMIN" | "ADMIN_EMPRESA" | "SUPERADMIN" | "SUPERADMINSAAS" | "MANAGER"
+    ) || matches!(
+        erp.as_str(),
+        "ADMIN" | "ADMIN_EMPRESA" | "SUPERADMIN" | "SUPERADMINSAAS"
+    ) {
+        return true;
+    }
+    if let Ok(perms) = serde_json::from_str::<Vec<String>>(permissions_json) {
+        return perms
+            .iter()
+            .any(|p| p == "*" || p == "caja:abrir_cajon" || p == "pos:configuracion");
+    }
+    false
+}
+
+fn verify_user_pin(pin_input: &str, stored_hash: &str) -> bool {
+    if stored_hash.starts_with("$2") {
+        bcrypt::verify(pin_input, stored_hash).unwrap_or(false)
+    } else {
+        stored_hash == pin_input
+    }
+}
+
+fn resolve_drawer_authorization(
+    conn: &rusqlite::Connection,
+    input: &OpenDrawerAuthorizedInput,
+    auth_mode: &str,
+) -> AppResult<(Option<i64>, String)> {
+    if auth_mode == "reason_only" {
+        return Ok((Some(input.cashier_user_id), input.cashier_name.trim().to_string()));
+    }
+
+    check_drawer_rate_limit()?;
+
+    let pin_clean = input.pin.as_deref().unwrap_or("").trim();
+    if pin_clean.len() < 4 {
+        return Err(AppError::Validation("Ingresa un PIN válido de 4 dígitos.".into()));
+    }
+
+    if auth_mode == "supervisor_pin" {
+        let mut stmt = conn.prepare(
+            "SELECT id, full_name, pin_hash, COALESCE(role, ''), COALESCE(erp_role_code, ''), COALESCE(permissions, '[]') \
+             FROM users WHERE active = 1 AND pin_hash IS NOT NULL AND TRIM(pin_hash) != ''",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+
+        for row in rows.flatten() {
+            let (uid, full_name, pin_hash, role, erp_role, perms) = row;
+            if user_can_authorize_drawer(&role, &erp_role, &perms)
+                && verify_user_pin(pin_clean, &pin_hash)
+            {
+                reset_drawer_pin_failures();
+                return Ok((Some(uid), full_name));
+            }
+        }
+
+        record_drawer_pin_failure()?;
+        return Err(AppError::Auth(
+            "PIN incorrecto o el usuario no tiene permiso de Supervisor/Admin para abrir el cajón."
+                .into(),
+        ));
+    }
+
+    // Modo B por defecto: "active_cashier_pin" (Re-confirmación con PIN del Cajero Activo)
+    let row: Option<(i64, String, Option<String>)> = conn
+        .query_row(
+            "SELECT id, full_name, pin_hash FROM users WHERE id = ?1 AND active = 1",
+            params![input.cashier_user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+
+    let (uid, full_name, pin_hash_opt) = match row {
+        Some(r) => r,
+        None => {
+            record_drawer_pin_failure()?;
+            return Err(AppError::Auth("El cajero activo no existe o está inactivo.".into()));
+        }
+    };
+
+    let pin_hash = match pin_hash_opt {
+        Some(h) if !h.trim().is_empty() => h,
+        _ => {
+            return Err(AppError::Auth(
+                "El cajero activo no tiene un PIN configurado para autorizar la apertura.".into(),
+            ));
+        }
+    };
+
+    if !verify_user_pin(pin_clean, &pin_hash) {
+        record_drawer_pin_failure()?;
+        return Err(AppError::Auth(
+            "PIN incorrecto. Ingresa el PIN del cajero activo para abrir el cajón.".into(),
+        ));
+    }
+
+    reset_drawer_pin_failures();
+    Ok((Some(uid), full_name))
+}
+
+/// Abre el cajón monedero de forma segura validando PIN según política configurada y registrando auditoría.
+#[tauri::command]
+pub fn open_cash_drawer_authorized(
+    db: State<'_, Db>,
+    input: OpenDrawerAuthorizedInput,
+) -> AppResult<DrawerOpenEventDto> {
+    let reason_clean = input.reason.trim();
+    if reason_clean.is_empty() {
+        return Err(AppError::Validation(
+            "Selecciona o escribe un motivo para abrir el cajón.".into(),
+        ));
+    }
+    let reason_final: String = reason_clean.chars().take(180).collect();
+
+    let conn = db.conn()?;
+    let auth_mode: String = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'drawer_security_mode'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| matches!(s.as_str(), "active_cashier_pin" | "supervisor_pin" | "reason_only"))
+        .unwrap_or_else(|| "active_cashier_pin".to_string());
+
+    let (authorized_by_user_id, authorized_by_name) =
+        resolve_drawer_authorization(&conn, &input, &auth_mode)?;
+
+    let cfg = load_printer_config(&conn);
+    ensure_printer_ready(&cfg, false)?;
+
+    let mut pulse_bytes = Vec::with_capacity(12);
+    append_drawer_pulse(&mut pulse_bytes);
+
+    dispatch_escpos_payload(&cfg, &pulse_bytes, "Apertura Autorizada Cajon Metahabi POS")
+        .map_err(|e| AppError::Validation(format!("Error abriendo cajón vía '{}': {}", cfg.target, e)))?;
+
+    let effective_session_id = input.session_id.or_else(|| {
+        conn.query_row(
+            "SELECT id FROM cash_sessions WHERE status = 'open' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    });
+
+    let cashier_name_clean = if input.cashier_name.trim().is_empty() {
+        authorized_by_name.clone()
+    } else {
+        input.cashier_name.trim().to_string()
+    };
+
+    conn.execute(
+        "INSERT INTO drawer_open_events \
+         (session_id, cashier_user_id, cashier_name, authorized_by_user_id, authorized_by_name, auth_mode, reason) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            effective_session_id,
+            input.cashier_user_id,
+            cashier_name_clean,
+            authorized_by_user_id,
+            authorized_by_name,
+            auth_mode,
+            reason_final,
+        ],
+    )?;
+
+    let event_id = conn.last_insert_rowid();
+    let created_at: String = conn
+        .query_row(
+            "SELECT created_at FROM drawer_open_events WHERE id = ?1",
+            params![event_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| chrono_or_fallback_time());
+
+    Ok(DrawerOpenEventDto {
+        id: event_id,
+        session_id: effective_session_id,
+        cashier_user_id: Some(input.cashier_user_id),
+        cashier_name: cashier_name_clean,
+        authorized_by_user_id,
+        authorized_by_name,
+        auth_mode,
+        reason: reason_final,
+        created_at,
+    })
+}
+
+/// Lista el historial de aperturas manuales de cajón (por turno o las más recientes).
+#[tauri::command]
+pub fn list_drawer_open_events(
+    db: State<'_, Db>,
+    session_id: Option<i64>,
+    limit: Option<i64>,
+) -> AppResult<Vec<DrawerOpenEventDto>> {
+    let conn = db.read_conn()?;
+    let lim = limit.unwrap_or(50).clamp(1, 200);
+    let mut events = Vec::new();
+
+    if let Some(sid) = session_id {
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, cashier_user_id, cashier_name, authorized_by_user_id, authorized_by_name, auth_mode, reason, created_at \
+             FROM drawer_open_events WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![sid, lim], |r| {
+            Ok(DrawerOpenEventDto {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                cashier_user_id: r.get(2)?,
+                cashier_name: r.get(3)?,
+                authorized_by_user_id: r.get(4)?,
+                authorized_by_name: r.get(5)?,
+                auth_mode: r.get(6)?,
+                reason: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        for row in rows.flatten() {
+            events.push(row);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, cashier_user_id, cashier_name, authorized_by_user_id, authorized_by_name, auth_mode, reason, created_at \
+             FROM drawer_open_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |r| {
+            Ok(DrawerOpenEventDto {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                cashier_user_id: r.get(2)?,
+                cashier_name: r.get(3)?,
+                authorized_by_user_id: r.get(4)?,
+                authorized_by_name: r.get(5)?,
+                auth_mode: r.get(6)?,
+                reason: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        for row in rows.flatten() {
+            events.push(row);
+        }
+    }
+
+    Ok(events)
+}
+
+/// Envía el pulso directo de apertura de gaveta (RJ11 ESC/POS) a la impresora configurada (uso técnico en F7)
 #[tauri::command]
 pub fn test_open_drawer(db: State<'_, Db>) -> AppResult<String> {
     let conn = db.conn()?;

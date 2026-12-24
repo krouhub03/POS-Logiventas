@@ -507,6 +507,14 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
         iter.filter_map(|r| r.ok()).collect()
     };
 
+    let manual_drawer_opens: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM drawer_open_events WHERE session_id = ?1",
+            params![shift.id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
     Ok(ShiftSummary {
         shift_id: shift.id,
         folio: shift.folio.clone(),
@@ -529,6 +537,7 @@ pub fn get_shift_summary_for_shift(conn: &Connection, shift: &CashShift) -> AppR
         cash_in_count,
         cash_out_count,
         voided_movements_count,
+        manual_drawer_opens,
         total_tax_cents,
         expected_cash_cents,
         payment_breakdown,

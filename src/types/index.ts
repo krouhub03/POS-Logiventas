@@ -671,10 +671,36 @@ export interface ShiftSummary {
   cashInCount?: number;
   cashOutCount?: number;
   voidedMovementsCount?: number;
+  manualDrawerOpens?: number;
   totalTaxCents: number;
   expectedCashCents: number;
   paymentBreakdown?: ShiftPaymentBreakdown[];
   cashierSales?: ShiftCashierSummary[];
+}
+
+export type DrawerSecurityMode =
+  | "active_cashier_pin"
+  | "supervisor_pin"
+  | "reason_only";
+
+export interface OpenDrawerAuthorizedInput {
+  cashierUserId: number;
+  cashierName: string;
+  sessionId?: number | null;
+  pin?: string | null;
+  reason: string;
+}
+
+export interface DrawerOpenEvent {
+  id: number;
+  sessionId?: number | null;
+  cashierUserId?: number | null;
+  cashierName: string;
+  authorizedByUserId?: number | null;
+  authorizedByName: string;
+  authMode: DrawerSecurityMode | string;
+  reason: string;
+  createdAt: string;
 }
 
 export interface Customer {

@@ -136,6 +136,8 @@ pub fn run() {
             commands::printers::list_system_printers,
             commands::printers::test_print_ticket,
             commands::printers::test_open_drawer,
+            commands::printers::open_cash_drawer_authorized,
+            commands::printers::list_drawer_open_events,
             commands::printers::print_sale_ticket,
             commands::printers::print_sale_receipt_snapshot,
             commands::printers::print_sale_return_ticket,

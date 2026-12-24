@@ -736,6 +736,21 @@ export function CloseShiftModal({ onShiftClosed, onCancel }: CloseShiftModalProp
                     </span>
                   </div>
 
+                  {(summary.manualDrawerOpens ?? 0) > 0 && (
+                    <div
+                      className={`flex items-center justify-between rounded-xl border px-3 py-2 text-xs font-bold ${
+                        (summary.manualDrawerOpens ?? 0) >= 5
+                          ? "bg-amber-50 border-amber-300 text-amber-800 dark:bg-amber-950/40 dark:border-amber-700 dark:text-amber-300"
+                          : "bg-slate-50 border-slate-200 text-slate-700 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-300"
+                      }`}
+                    >
+                      <span>💵 Aperturas manuales de cajón (Shift+F8)</span>
+                      <span className="font-mono font-black tabular-nums">
+                        {summary.manualDrawerOpens}
+                      </span>
+                    </div>
+                  )}
+
                   {/* OTROS MEDIOS Y FIADO */}
                   <LedgerGroup title="Otros pagos y fiado">
                     <LedgerLine label="Tarjetas y transferencias" cents={totalNonCashCents} />

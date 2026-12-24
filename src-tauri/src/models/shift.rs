@@ -154,6 +154,8 @@ pub struct ShiftSummary {
     pub cash_out_count: i64,
     #[serde(default)]
     pub voided_movements_count: i64,
+    #[serde(default)]
+    pub manual_drawer_opens: i64,
     pub total_tax_cents: i64,
     pub expected_cash_cents: i64,
     #[serde(default)]
