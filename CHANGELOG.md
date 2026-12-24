@@ -5,6 +5,18 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.6.1] - 2026-12-24
+
+### Seguridad
+- **Apertura Segura de Cajón con Re-confirmación de PIN (`Shift+F8`)**: al abrir el cajón de dinero sin venta en curso, el sistema solicita por defecto el PIN de 4 dígitos del cajero activo y un motivo obligatorio, con bloqueo temporal de 30 segundos tras 3 intentos fallidos y verificación criptográfica en el backend Rust.
+- **Bitácora Local de Aperturas Manuales (`drawer_open_events`)**: cada apertura manual del cajón (autorizada o denegada) queda registrada en SQLite (migración `0059`) con fecha, turno, cajero, motivo y autorizador.
+
+### Agregado
+- **Política de Apertura Configurable en Ajustes (`F7`)**: permite elegir entre tres modos según el control de la tienda: *Re-confirmar PIN del cajero activo* (por defecto), *PIN de supervisor/administrador* o *Solo motivo obligatorio*.
+- **Indicador de Aperturas Manuales en Cierre de Caja**: el resumen de cierre de turno muestra cuántas veces se abrió el cajón sin venta durante la jornada para facilitar el arqueo.
+
+---
+
 ## [0.6.0] - 2026-12-20
 
 ### Agregado
