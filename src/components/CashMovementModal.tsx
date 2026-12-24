@@ -19,18 +19,18 @@ interface CashMovementModalProps {
 
 const CATEGORIES_BY_KIND: Record<
   CashMovementKind,
-  Array<{ id: CashMovementCategory; label: string; hint: string }>
+  Array<{ id: CashMovementCategory; label: string; hint: string; badge?: string }>
 > = {
   IN: [
     {
       id: "REFUERZO_BASE",
       label: "Refuerzo de base / Sencillo",
-      hint: "Cambio o monedas ingresadas desde caja fuerte/principal",
+      hint: "Cambio o monedas ingresadas desde caja fuerte o principal",
     },
     {
       id: "DEPOSITO_ENVASE",
       label: "Depósito / Fianza de envase",
-      hint: "Fianza o depósito dejado por cliente por envase o canasta retornable",
+      hint: "Fianza dejada por cliente por envase o canasta retornable",
     },
     {
       id: "OTRO_INGRESO",
@@ -40,27 +40,33 @@ const CATEGORIES_BY_KIND: Record<
   ],
   OUT: [
     {
-      id: "SANGRIA",
-      label: "Retiro / Sangría a caja fuerte",
-      hint: "Retiro parcial de billetes por seguridad",
+      id: "PAGO_PROVEEDOR",
+      label: "Pago a Proveedor",
+      hint: "Pedidos y facturas de mercancía en efectivo",
+      badge: "Para pedidos",
     },
     {
       id: "GASTO_MENOR",
-      label: "Gasto menor operativo",
-      hint: "Aseo, cafetería, bolsas, domicilios, papelería",
+      label: "Gasto Menor",
+      hint: "Bolsas, aseo, cafetería, domicilios, papelería",
     },
     {
-      id: "PAGO_PROVEEDOR",
-      label: "Pago rápido a proveedor",
-      hint: "Pago directo en efectivo contra entrega",
+      id: "SANGRIA",
+      label: "Sangría / Retiro",
+      hint: "Traslado de efectivo a caja fuerte o banco",
     },
     {
       id: "DEVOLUCION_ENVASE",
-      label: "Devolución depósito / envase",
-      hint: "Reintegro de fianza o depósito al cliente al entregar envase o canasta",
+      label: "Devolución de Envase",
+      hint: "Fianza de envase al cliente ($500–$5.000)",
     },
   ],
 };
+
+// Umbral en centavos enteros ($20.000 COP) para alertar posible error en devolución de envase
+const ENVASE_WARNING_THRESHOLD_CENTS = 2_000_000;
+const SUPPLIER_KEYWORD_REGEX =
+  /\b(pedido|proveedor|provedor|factura|compra|leche|huevos|queso|licor|galleta|gaseosa|postobon|bavaria|alqueria|colanta|quala|kikes|altipal)\b/i;
 
 function getCategoryLabel(category: string): string {
   for (const list of Object.values(CATEGORIES_BY_KIND)) {
@@ -78,7 +84,7 @@ export function CashMovementModal({
   onMovementRecorded,
 }: CashMovementModalProps) {
   const [kind, setKind] = useState<CashMovementKind>("OUT");
-  const [category, setCategory] = useState<CashMovementCategory>("SANGRIA");
+  const [category, setCategory] = useState<CashMovementCategory>("PAGO_PROVEEDOR");
   const [amountInput, setAmountInput] = useState<string>("");
   const [reason, setReason] = useState<string>("");
   const [thirdParty, setThirdParty] = useState<string>("");
@@ -134,6 +140,15 @@ export function CashMovementModal({
   const amountCents = useMemo(() => toCents(amountInput), [amountInput]);
   const expectedCashCents = summary?.expectedCashCents ?? 0;
   const isOverdrawn = kind === "OUT" && amountCents > expectedCashCents;
+
+  const combinedText = `${reason} ${thirdParty}`;
+  const looksLikeSupplierPayment = SUPPLIER_KEYWORD_REGEX.test(combinedText);
+  const showEnvaseWarning =
+    kind === "OUT" &&
+    category === "DEVOLUCION_ENVASE" &&
+    (amountCents > ENVASE_WARNING_THRESHOLD_CENTS || looksLikeSupplierPayment);
+  const showSangriaSupplierWarning =
+    kind === "OUT" && category === "SANGRIA" && looksLikeSupplierPayment;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -305,28 +320,52 @@ export function CashMovementModal({
           </div>
 
           {/* 2. Categoría Amigable (Contabilidad Invisible) */}
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             <label className="text-xs font-bold text-slate-600 dark:text-slate-300 block">
               Motivo / Categoría operativa:
             </label>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {CATEGORIES_BY_KIND[kind].map((cat) => {
                 const active = category === cat.id;
+                const isEnvaseWarnActive = active && showEnvaseWarning;
                 return (
                   <button
                     key={cat.id}
                     type="button"
-                    title={cat.hint}
                     onClick={() => setCategory(cat.id)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
-                      active
+                    className={`p-2.5 rounded-xl border text-left transition cursor-pointer flex flex-col gap-0.5 ${
+                      isEnvaseWarnActive
+                        ? "bg-amber-50 dark:bg-amber-950/50 border-amber-500 ring-2 ring-amber-400/30"
+                        : active
                         ? kind === "IN"
-                          ? "bg-emerald-600 border-emerald-600 text-white"
-                          : "bg-rose-600 border-rose-600 text-white"
-                        : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-slate-400"
+                          ? "bg-emerald-50 dark:bg-emerald-950/50 border-emerald-600 ring-2 ring-emerald-500/20"
+                          : "bg-rose-50 dark:bg-rose-950/40 border-rose-600 ring-2 ring-rose-500/20"
+                        : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-slate-400"
                     }`}
                   >
-                    {cat.label}
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`text-xs font-extrabold ${
+                          isEnvaseWarnActive
+                            ? "text-amber-900 dark:text-amber-200"
+                            : active
+                            ? kind === "IN"
+                              ? "text-emerald-800 dark:text-emerald-300"
+                              : "text-rose-800 dark:text-rose-200"
+                            : "text-slate-800 dark:text-slate-100"
+                        }`}
+                      >
+                        {cat.label}
+                      </span>
+                      {cat.badge && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 shrink-0">
+                          {cat.badge}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                      {cat.hint}
+                    </span>
                   </button>
                 );
               })}
@@ -401,6 +440,32 @@ export function CashMovementModal({
               />
             </div>
           </div>
+
+          {/* Alerta preventiva: evitar registrar pagos a proveedores como devolución de envase o sangría */}
+          {(showEnvaseWarning || showSangriaSupplierWarning) && (
+            <div className="rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-400 dark:border-amber-700 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                  ⚠️{" "}
+                  {showEnvaseWarning
+                    ? "¿Es realmente una Devolución de Envase?"
+                    : "¿Este retiro es un Pago a Proveedor?"}
+                </div>
+                <div className="text-[11px] text-amber-800 dark:text-amber-300 leading-snug">
+                  {showEnvaseWarning
+                    ? `El monto (${amountCents > 0 ? formatCents(amountCents) : "ingresado"}) o descripción parece un pago de pedido o mercancía. Si estás pagando a un proveedor, cámbialo para evitar descuadres.`
+                    : "El concepto o tercero parece corresponder a un pedido o pago a proveedor en lugar de un traslado a caja fuerte."}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCategory("PAGO_PROVEEDOR")}
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition cursor-pointer shrink-0"
+              >
+                Cambiar a Pago a Proveedor
+              </button>
+            </div>
+          )}
 
           {/* Escudo anti-error de dedo cuando supera efectivo disponible */}
           {isOverdrawn && (

@@ -203,6 +203,9 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
   const [formCostStr, setFormCostStr] = useState("");
   const [formMarkupStr, setFormMarkupStr] = useState("");
   const [formTaxRateBp, setFormTaxRateBp] = useState<number>(0);
+  const [formImpoconsumoRateBp, setFormImpoconsumoRateBp] = useState<number>(0);
+  const [formTaxFixedStr, setFormTaxFixedStr] = useState<string>("");
+  const [isExtraTaxesOpen, setIsExtraTaxesOpen] = useState<boolean>(false);
   const [formTaxMode, setFormTaxMode] = useState<"base" | "included">("included");
   const [isPackCalcOpen, setIsPackCalcOpen] = useState(false);
   const [packCostStr, setPackCostStr] = useState("");
@@ -342,25 +345,35 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     [formIsBundle, bundleTotalCostCents, formCostStr]
   );
 
+  const formTaxFixedCents = useMemo(() => toCents(formTaxFixedStr || "0"), [formTaxFixedStr]);
+  const formHasExtraTax = formImpoconsumoRateBp > 0 || formTaxFixedCents > 0;
+  const formHasAnyTax = formTaxRateBp > 0 || formHasExtraTax;
+
   const formEffectiveBasePriceCents = useMemo(() => {
     const rawCents = toCents(formPriceStr || "0");
-    if (formTaxRateBp > 0 && formTaxMode === "included") {
-      return calcBaseFromPvpWithTax(rawCents, formTaxRateBp);
+    if (formHasAnyTax && formTaxMode === "included") {
+      return calcBaseFromPvpWithTax(rawCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp);
     }
     return rawCents;
-  }, [formPriceStr, formTaxRateBp, formTaxMode]);
+  }, [formPriceStr, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp, formHasAnyTax, formTaxMode]);
 
   const formTaxBreakdown = useMemo(() => {
     const ivaBreakdown = calcPvpFromBaseWithTax(formEffectiveBasePriceCents, formTaxRateBp);
-    const incBp = editingProduct?.impoconsumoRateBp ?? 0;
-    const fixedCents = editingProduct?.taxFixedCents ?? 0;
-    const extraPvp = calcProductPvpCents(formEffectiveBasePriceCents, formTaxRateBp, fixedCents, incBp);
+    const extraPvp = calcProductPvpCents(
+      formEffectiveBasePriceCents,
+      formTaxRateBp,
+      formTaxFixedCents,
+      formImpoconsumoRateBp
+    );
+    const otherTaxCents = Math.max(0, extraPvp - ivaBreakdown.pvpCents);
     return {
       baseCents: ivaBreakdown.baseCents,
+      ivaCents: ivaBreakdown.taxCents,
+      otherTaxCents,
       taxCents: extraPvp - ivaBreakdown.baseCents,
       pvpCents: extraPvp,
     };
-  }, [formEffectiveBasePriceCents, formTaxRateBp, editingProduct]);
+  }, [formEffectiveBasePriceCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp]);
 
   const formProfitability = useMemo(
     () => calcProfitability(formEffectiveCostCents, formEffectiveBasePriceCents),
@@ -389,12 +402,12 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       if (costCents <= 0) return;
       const baseCents = calcPriceFromMarkup(costCents, markupPct);
       const displayCents =
-        formTaxRateBp > 0 && formTaxMode === "included"
-          ? calcPvpFromBaseWithTax(baseCents, formTaxRateBp).pvpCents
+        formHasAnyTax && formTaxMode === "included"
+          ? calcProductPvpCents(baseCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
           : baseCents;
       setFormPriceStr(centsToInputStr(displayCents));
     },
-    [formEffectiveCostCents, formTaxRateBp, formTaxMode]
+    [formEffectiveCostCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp, formHasAnyTax, formTaxMode]
   );
 
   const handleFormCostChange = (nextVal: string) => {
@@ -405,8 +418,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     if (nextCostCents > 0 && formMarkupStr.trim() !== "" && Number.isFinite(parsedMarkup)) {
       const baseCents = calcPriceFromMarkup(nextCostCents, parsedMarkup);
       const displayCents =
-        formTaxRateBp > 0 && formTaxMode === "included"
-          ? calcPvpFromBaseWithTax(baseCents, formTaxRateBp).pvpCents
+        formHasAnyTax && formTaxMode === "included"
+          ? calcProductPvpCents(baseCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
           : baseCents;
       setFormPriceStr(centsToInputStr(displayCents));
     } else if (nextCostCents > 0 && formEffectiveBasePriceCents > 0) {
@@ -421,8 +434,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     if (Number.isFinite(parsed) && formEffectiveCostCents > 0) {
       const baseCents = calcPriceFromMarkup(formEffectiveCostCents, parsed);
       const displayCents =
-        formTaxRateBp > 0 && formTaxMode === "included"
-          ? calcPvpFromBaseWithTax(baseCents, formTaxRateBp).pvpCents
+        formHasAnyTax && formTaxMode === "included"
+          ? calcProductPvpCents(baseCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
           : baseCents;
       setFormPriceStr(centsToInputStr(displayCents));
     }
@@ -433,8 +446,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     if (formEffectiveCostCents > 0) {
       const rawCents = toCents(nextVal || "0");
       const baseCents =
-        formTaxRateBp > 0 && formTaxMode === "included"
-          ? calcBaseFromPvpWithTax(rawCents, formTaxRateBp)
+        formHasAnyTax && formTaxMode === "included"
+          ? calcBaseFromPvpWithTax(rawCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
           : rawCents;
       const nextProf = calcProfitability(formEffectiveCostCents, baseCents);
       setFormMarkupStr(nextProf.markupPct.toFixed(1));
@@ -443,12 +456,12 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
 
   const handleFormTaxModeChange = (nextMode: "base" | "included") => {
     if (nextMode === formTaxMode) return;
-    if (formTaxRateBp > 0) {
+    if (formHasAnyTax) {
       const currentBaseCents = formEffectiveBasePriceCents;
       if (currentBaseCents > 0) {
         const nextDisplayPrice =
           nextMode === "included"
-            ? calcPvpFromBaseWithTax(currentBaseCents, formTaxRateBp).pvpCents
+            ? calcProductPvpCents(currentBaseCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
             : currentBaseCents;
         setFormPriceStr(centsToInputStr(nextDisplayPrice));
       }
@@ -457,11 +470,11 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       if (rawWholesaleCents > 0) {
         const currentWholesaleBase =
           formTaxMode === "included"
-            ? calcBaseFromPvpWithTax(rawWholesaleCents, formTaxRateBp)
+            ? calcBaseFromPvpWithTax(rawWholesaleCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
             : rawWholesaleCents;
         const nextDisplayWholesale =
           nextMode === "included"
-            ? calcPvpFromBaseWithTax(currentWholesaleBase, formTaxRateBp).pvpCents
+            ? calcProductPvpCents(currentWholesaleBase, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
             : currentWholesaleBase;
         setFormWholesalePriceStr(centsToInputStr(nextDisplayWholesale));
       }
@@ -473,10 +486,50 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormTaxRateBp(nextBp);
     if (formEffectiveCostCents > 0 && formPriceStr.trim() !== "") {
       const rawCents = toCents(formPriceStr || "0");
+      const nextHasTax = nextBp > 0 || formImpoconsumoRateBp > 0 || formTaxFixedCents > 0;
       const nextBaseCents =
-        nextBp > 0 && formTaxMode === "included"
-          ? calcBaseFromPvpWithTax(rawCents, nextBp)
+        nextHasTax && formTaxMode === "included"
+          ? calcBaseFromPvpWithTax(rawCents, nextBp, formTaxFixedCents, formImpoconsumoRateBp)
           : rawCents;
+      const nextProf = calcProfitability(formEffectiveCostCents, nextBaseCents);
+      setFormMarkupStr(nextProf.markupPct.toFixed(1));
+    }
+  };
+
+  const handleFormImpoconsumoChange = (nextIncBp: number) => {
+    setFormImpoconsumoRateBp(nextIncBp);
+    if (formEffectiveCostCents > 0 && formPriceStr.trim() !== "" && formTaxMode === "included") {
+      const rawCents = toCents(formPriceStr || "0");
+      const nextHasTax = formTaxRateBp > 0 || nextIncBp > 0 || formTaxFixedCents > 0;
+      const nextBaseCents = nextHasTax
+        ? calcBaseFromPvpWithTax(rawCents, formTaxRateBp, formTaxFixedCents, nextIncBp)
+        : rawCents;
+      const nextProf = calcProfitability(formEffectiveCostCents, nextBaseCents);
+      setFormMarkupStr(nextProf.markupPct.toFixed(1));
+    }
+  };
+
+  const handleFormTaxFixedChange = (nextVal: string) => {
+    setFormTaxFixedStr(nextVal);
+    if (formEffectiveCostCents > 0 && formPriceStr.trim() !== "" && formTaxMode === "included") {
+      const nextFixedCents = toCents(nextVal || "0");
+      const rawCents = toCents(formPriceStr || "0");
+      const nextHasTax = formTaxRateBp > 0 || formImpoconsumoRateBp > 0 || nextFixedCents > 0;
+      const nextBaseCents = nextHasTax
+        ? calcBaseFromPvpWithTax(rawCents, formTaxRateBp, nextFixedCents, formImpoconsumoRateBp)
+        : rawCents;
+      const nextProf = calcProfitability(formEffectiveCostCents, nextBaseCents);
+      setFormMarkupStr(nextProf.markupPct.toFixed(1));
+    }
+  };
+
+  const handleClearExtraTaxes = () => {
+    setFormImpoconsumoRateBp(0);
+    setFormTaxFixedStr("");
+    if (formEffectiveCostCents > 0 && formPriceStr.trim() !== "" && formTaxMode === "included") {
+      const rawCents = toCents(formPriceStr || "0");
+      const nextBaseCents =
+        formTaxRateBp > 0 ? calcBaseFromPvpWithTax(rawCents, formTaxRateBp, 0, 0) : rawCents;
       const nextProf = calcProfitability(formEffectiveCostCents, nextBaseCents);
       setFormMarkupStr(nextProf.markupPct.toFixed(1));
     }
@@ -1109,6 +1162,9 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setFormCostStr("");
     setFormMarkupStr("");
     setFormTaxRateBp(0);
+    setFormImpoconsumoRateBp(0);
+    setFormTaxFixedStr("");
+    setIsExtraTaxesOpen(false);
     setFormTaxMode("included");
     setIsPackCalcOpen(false);
     setPackCostStr("");
@@ -1147,14 +1203,15 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         : null);
     setFormCategoryId(resolvedCatId);
     const savedPriceMode: "base" | "included" = p.priceMode === "base" ? "base" : "included";
+    const prodHasAnyTax = p.taxRateBp > 0 || (p.impoconsumoRateBp ?? 0) > 0 || (p.taxFixedCents ?? 0) > 0;
     const displayPriceCents =
-      p.taxRateBp > 0 && savedPriceMode === "included"
-        ? calcPvpFromBaseWithTax(p.priceCents, p.taxRateBp).pvpCents
+      prodHasAnyTax && savedPriceMode === "included"
+        ? calcProductPvpCents(p.priceCents, p.taxRateBp, p.taxFixedCents ?? 0, p.impoconsumoRateBp ?? 0)
         : p.priceCents;
     const rawWholesale = p.wholesalePriceCents ?? 0;
     const displayWholesaleCents =
-      rawWholesale > 0 && p.taxRateBp > 0 && savedPriceMode === "included"
-        ? calcPvpFromBaseWithTax(rawWholesale, p.taxRateBp).pvpCents
+      rawWholesale > 0 && prodHasAnyTax && savedPriceMode === "included"
+        ? calcProductPvpCents(rawWholesale, p.taxRateBp, p.taxFixedCents ?? 0, p.impoconsumoRateBp ?? 0)
         : rawWholesale;
     setFormPriceStr((displayPriceCents / 100).toFixed(2));
     setFormWholesalePriceStr((displayWholesaleCents / 100).toFixed(2));
@@ -1166,6 +1223,11 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
       setFormMarkupStr("");
     }
     setFormTaxRateBp(p.taxRateBp);
+    const editIncBp = p.impoconsumoRateBp ?? 0;
+    const editFixedCents = p.taxFixedCents ?? 0;
+    setFormImpoconsumoRateBp(editIncBp);
+    setFormTaxFixedStr(editFixedCents > 0 ? centsToInputStr(editFixedCents) : "");
+    setIsExtraTaxesOpen(editIncBp > 0 || editFixedCents > 0);
     setFormTaxMode(savedPriceMode);
     setIsPackCalcOpen(false);
     setPackCostStr("");
@@ -1250,8 +1312,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     const priceCents = formEffectiveBasePriceCents;
     const rawWholesaleCents = toCents(formWholesalePriceStr || "0");
     const wholesalePriceCents =
-      rawWholesaleCents > 0 && formTaxRateBp > 0 && formTaxMode === "included"
-        ? calcBaseFromPvpWithTax(rawWholesaleCents, formTaxRateBp)
+      rawWholesaleCents > 0 && formHasAnyTax && formTaxMode === "included"
+        ? calcBaseFromPvpWithTax(rawWholesaleCents, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
         : rawWholesaleCents;
     const costCents = formIsBundle ? bundleTotalCostCents : toCents(formCostStr);
 
@@ -1319,8 +1381,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           wholesalePriceCents,
           costCents,
           taxRateBp: formTaxRateBp,
-          impoconsumoRateBp: editingProduct.impoconsumoRateBp ?? 0,
-          taxFixedCents: editingProduct.taxFixedCents ?? 0,
+          impoconsumoRateBp: formImpoconsumoRateBp,
+          taxFixedCents: formTaxFixedCents,
           unit: formUnit.trim() || (formIsService ? "serv" : "pza"),
           stock: formIsService || formIsBundle ? 0 : formStock,
           minStock: formIsService || formIsBundle ? 0 : formMinStock,
@@ -1364,8 +1426,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           wholesalePriceCents,
           costCents,
           taxRateBp: formTaxRateBp,
-          impoconsumoRateBp: 0,
-          taxFixedCents: 0,
+          impoconsumoRateBp: formImpoconsumoRateBp,
+          taxFixedCents: formTaxFixedCents,
           unit: formUnit.trim() || (formIsService ? "serv" : "pza"),
           stock: formIsService || formIsBundle ? 0 : formStock,
           minStock: formIsService || formIsBundle ? 0 : formMinStock,
@@ -4683,18 +4745,22 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         </label>
                         <span
                           className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                            formTaxRateBp > 0
+                            formHasAnyTax
                               ? formTaxMode === "included"
                                 ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300"
                                 : "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300"
                               : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
                           }`}
                         >
-                          {formTaxRateBp > 0
+                          {formHasAnyTax
                             ? formTaxMode === "included"
-                              ? "Con IVA incluido"
+                              ? formHasExtraTax
+                                ? "Con impuestos"
+                                : "Con IVA incluido"
+                              : formHasExtraTax
+                              ? "Base sin imp."
                               : "Sin IVA (Base)"
-                            : "Sin IVA (0%)"}
+                            : "Sin impuestos (0%)"}
                         </span>
                       </div>
                       <input
@@ -4718,18 +4784,22 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       />
                       <p
                         className={`mt-1 text-[11px] font-medium leading-tight ${
-                          formTaxRateBp > 0 && formTaxMode === "included"
+                          formHasAnyTax && formTaxMode === "included"
                             ? "text-emerald-700 dark:text-emerald-400"
-                            : formTaxRateBp > 0
+                            : formHasAnyTax
                             ? "text-amber-700 dark:text-amber-400"
                             : "text-slate-500 dark:text-slate-400"
                         }`}
                       >
-                        {formTaxRateBp > 0
+                        {formHasAnyTax
                           ? formTaxMode === "included"
-                            ? "Precio final que paga el cliente en caja (IVA incluido)"
+                            ? formHasExtraTax
+                              ? "Precio final que paga el cliente (impuestos incluidos)"
+                              : "Precio final que paga el cliente en caja (IVA incluido)"
+                            : formHasExtraTax
+                            ? "Precio base SIN impuestos (en caja se sumarán)"
                             : "Precio base SIN IVA (en caja se sumará el IVA)"
-                          : "Precio final que paga el cliente (producto sin IVA)"}
+                          : "Precio final que paga el cliente (producto sin impuestos)"}
                       </p>
                     </div>
 
@@ -4747,8 +4817,8 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                               formEffectiveBasePriceCents
                             );
                             const autoDisplay =
-                              autoBase > 0 && formTaxRateBp > 0 && formTaxMode === "included"
-                                ? calcPvpFromBaseWithTax(autoBase, formTaxRateBp).pvpCents
+                              autoBase > 0 && formHasAnyTax && formTaxMode === "included"
+                                ? calcProductPvpCents(autoBase, formTaxRateBp, formTaxFixedCents, formImpoconsumoRateBp)
                                 : autoBase;
                             if (autoDisplay > 0) setFormWholesalePriceStr(centsToInputStr(autoDisplay));
                           }}
@@ -4769,19 +4839,39 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                         className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                       <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
-                        {formTaxRateBp > 0
+                        {formHasAnyTax
                           ? formTaxMode === "included"
-                            ? "Precio mayoreo con IVA incluido"
-                            : "Precio mayoreo SIN IVA (Base)"
+                            ? formHasExtraTax
+                              ? "Precio mayoreo con impuestos"
+                              : "Precio mayoreo con IVA incluido"
+                            : "Precio mayoreo SIN impuestos (Base)"
                           : "Precio mayoreo por unidad"}
                       </p>
                     </div>
 
-                    {/* 5. IVA (Impuesto) */}
+                    {/* 5. IVA (Impuesto) + Toggle Otros Impuestos */}
                     <div className="col-span-1 sm:col-span-2">
-                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                        IVA (Impuesto)
-                      </label>
+                      <div className="flex items-center justify-between gap-1 mb-1">
+                        <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                          IVA
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setIsExtraTaxesOpen((prev) => !prev)}
+                          title="Configurar Impoconsumo (INC/ICUI %) o Impuesto Saludable / Nominal fijo ($)"
+                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border transition cursor-pointer ${
+                            isExtraTaxesOpen || formHasExtraTax
+                              ? "bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300"
+                              : "bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-indigo-400 hover:text-indigo-600"
+                          }`}
+                        >
+                          {isExtraTaxesOpen
+                            ? "− Otros imp."
+                            : formHasExtraTax
+                            ? "+ Otros imp. ●"
+                            : "+ Otros imp."}
+                        </button>
+                      </div>
                       <select
                         value={formTaxRateBp}
                         onChange={(e) => handleFormTaxRateChange(Number(e.target.value))}
@@ -4798,8 +4888,95 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     </div>
                   </div>
 
-                  {/* Sub-barra de IVA (solo visible cuando IVA > 0%) */}
-                  {formTaxRateBp > 0 && (
+                  {/* Panel desplegable de Otros Impuestos Adicionales (Colombia) */}
+                  {isExtraTaxesOpen && (
+                    <div className="px-3 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/80 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-extrabold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
+                            🧾 Otros Impuestos Adicionales (Colombia)
+                          </span>
+                          <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                            Solo actívalo si <strong>tu negocio</strong> declara este impuesto a la DIAN (ej. restaurante 8%, bolsa plástica o fabricante/importador). Si solo revendes, el impuesto saludable del proveedor súmalo al <strong>Costo ($)</strong>.
+                          </span>
+                        </div>
+                        {formHasExtraTax && (
+                          <button
+                            type="button"
+                            onClick={handleClearExtraTaxes}
+                            className="text-[11px] font-semibold text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 underline cursor-pointer"
+                          >
+                            Quitar otros impuestos
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
+                        <div className="sm:col-span-5">
+                          <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                            Impoconsumo / Saludable Porcentual (%)
+                          </label>
+                          <select
+                            value={formImpoconsumoRateBp}
+                            onChange={(e) => handleFormImpoconsumoChange(Number(e.target.value))}
+                            className="w-full px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          >
+                            <option value={0}>0% (No aplica)</option>
+                            <option value={400}>4% (INC Telefonía / otros)</option>
+                            <option value={800}>8% (INC Restaurantes / Bares)</option>
+                            <option value={1000}>10% (ICUI Ultraprocesados)</option>
+                            <option value={1500}>15% (ICUI Ultraprocesados)</option>
+                            <option value={2000}>20% (ICUI Ultraprocesados 2025+)</option>
+                            {![0, 400, 800, 1000, 1500, 2000].includes(formImpoconsumoRateBp) && (
+                              <option value={formImpoconsumoRateBp}>
+                                {Number((formImpoconsumoRateBp / 100).toFixed(2))}% (Personalizado)
+                              </option>
+                            )}
+                          </select>
+                          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                            Tarifa porcentual adicional sobre la base (ej. INC 8% o ICUI 20%)
+                          </p>
+                        </div>
+
+                        <div className="sm:col-span-5">
+                          <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                            Impuesto Saludable / Nominal Fijo ($)
+                          </label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1.5 text-xs font-bold text-slate-400">
+                              $
+                            </span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              placeholder="0.00"
+                              value={formTaxFixedStr}
+                              onChange={(e) => handleFormTaxFixedChange(e.target.value)}
+                              className="w-full pl-7 pr-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                            Valor fijo en pesos por unidad (ej. IBUA bebidas azucaradas, bolsa plástica)
+                          </p>
+                        </div>
+
+                        <div className="sm:col-span-2 flex flex-col justify-center sm:pt-5">
+                          <div className="px-2.5 py-1.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/50 border border-indigo-200/80 dark:border-indigo-800/70 text-center">
+                            <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                              Otros / und
+                            </div>
+                            <div className="text-xs font-mono font-extrabold text-indigo-700 dark:text-indigo-300">
+                              {formatCents(formTaxBreakdown.otherTaxCents)}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Sub-barra de impuestos (visible cuando tiene IVA, Impoconsumo o Nominal) */}
+                  {formHasAnyTax && (
                     <div className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="flex flex-wrap items-center gap-3">
                         <span className="font-bold text-slate-700 dark:text-slate-300">
@@ -4813,7 +4990,11 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             onChange={() => handleFormTaxModeChange("included")}
                             className="accent-indigo-600"
                           />
-                          <span>Precio final con IVA incluido (Recomendado)</span>
+                          <span>
+                            {formHasExtraTax
+                              ? "Precio final con impuestos incluidos (Recomendado)"
+                              : "Precio final con IVA incluido (Recomendado)"}
+                          </span>
                         </label>
                         <label className="flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300 font-medium">
                           <input
@@ -4823,12 +5004,26 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                             onChange={() => handleFormTaxModeChange("base")}
                             className="accent-indigo-600"
                           />
-                          <span>Precio base sin IVA</span>
+                          <span>
+                            {formHasExtraTax ? "Precio base sin impuestos" : "Precio base sin IVA"}
+                          </span>
                         </label>
                       </div>
                       <div className="font-mono text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-200/80 dark:border-slate-800">
-                        Base sin IVA: <strong>{formatCents(formTaxBreakdown.baseCents)}</strong> + IVA ({Number((formTaxRateBp / 100).toFixed(0))}%):{" "}
-                        <strong>{formatCents(formTaxBreakdown.taxCents)}</strong> = PVP Caja:{" "}
+                        Base: <strong>{formatCents(formTaxBreakdown.baseCents)}</strong>
+                        {formTaxRateBp > 0 && (
+                          <>
+                            {" "}+ IVA ({Number((formTaxRateBp / 100).toFixed(0))}%):{" "}
+                            <strong>{formatCents(formTaxBreakdown.ivaCents)}</strong>
+                          </>
+                        )}
+                        {formTaxBreakdown.otherTaxCents > 0 && (
+                          <>
+                            {" "}+ Otros:{" "}
+                            <strong>{formatCents(formTaxBreakdown.otherTaxCents)}</strong>
+                          </>
+                        )}
+                        {" "}= PVP Caja:{" "}
                         <strong className="text-indigo-600 dark:text-indigo-400">
                           {formatCents(formTaxBreakdown.pvpCents)}
                         </strong>

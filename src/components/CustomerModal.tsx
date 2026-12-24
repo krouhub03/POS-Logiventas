@@ -20,10 +20,8 @@ interface CustomerModalProps {
   currentCustomer?: Customer | null;
   currentUserId?: number;
   cashier?: CashierUser | null;
-  canDirectCharge?: boolean;
   onClose: () => void;
   onSelect: (customer: Customer | null) => void;
-  onConfirmCharge?: (customer: Customer) => void;
   onCustomerUpdated?: (customer: Customer) => void;
 }
 
@@ -56,10 +54,8 @@ export function CustomerModal({
   currentCustomer,
   currentUserId,
   cashier,
-  canDirectCharge = false,
   onClose,
   onSelect,
-  onConfirmCharge,
   onCustomerUpdated,
 }: CustomerModalProps) {
   const canManageCredit = cashier
@@ -559,9 +555,6 @@ export function CustomerModal({
         e.preventDefault();
         onSelect(detailCustomer);
         onClose();
-        if (canDirectCharge) {
-          onConfirmCharge?.(detailCustomer);
-        }
       }
     };
     window.addEventListener("keydown", onKey);
@@ -572,14 +565,12 @@ export function CustomerModal({
     customers,
     selectedIndex,
     detailCustomer,
-    canDirectCharge,
     abonoSuccessData,
     availableMethods,
     selectedMethodId,
     paymentAmountStr,
     onClose,
     onSelect,
-    onConfirmCharge,
   ]);
 
   // Manejador de teclado en modo búsqueda (atajos locales adicionales)
@@ -1711,13 +1702,14 @@ export function CustomerModal({
                   onClick={() => {
                     onSelect(detailCustomer);
                     onClose();
-                    if (canDirectCharge) {
-                      onConfirmCharge?.(detailCustomer);
-                    }
                   }}
                   className="flex-1 py-2.5 px-5 rounded-xl font-bold text-xs uppercase tracking-wide shadow-sm transition-colors cursor-pointer flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white"
                 >
-                  <span>{canDirectCharge ? "✓ Cobrar" : "✓ Seleccionar Cliente"}</span>
+                  <span>
+                    {currentCustomer?.id === detailCustomer.id
+                      ? "✓ Cliente Seleccionado"
+                      : "✓ Seleccionar Cliente"}
+                  </span>
                   <kbd className="px-1.5 py-0.5 rounded text-[0.7rem] font-mono bg-emerald-800/60 text-emerald-100">
                     Enter
                   </kbd>

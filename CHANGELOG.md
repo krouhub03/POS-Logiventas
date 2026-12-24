@@ -5,6 +5,19 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.6.3] - 2026-12-24
+
+### Agregado
+- **Otros Impuestos Adicionales en Crear / Modificar Producto**: nuevo botón desplegable `+ Otros imp.` junto al selector de IVA para configurar **Impoconsumo / ICUI (%)** (`4%`, `8%`, `10%`, `15%`, `20%`) e **Impuesto Saludable / Nominal Fijo ($)** por unidad, con cálculo en vivo `Base + IVA + Otros = PVP Caja` y nota aclaratoria DIAN para evitar doble tributación en productos de reventa.
+
+### Cambiado
+- **Selección Explícita de Cliente (`F2`)**: ver los detalles de un cliente ya no lo selecciona automáticamente ni permite cobrar directamente desde la ficha; el cajero debe pulsar explícitamente `✓ Seleccionar Cliente` y cobrar desde la pantalla de Ventas (`F12`), reduciendo errores humanos.
+
+### Corregido
+- **Cálculo Inverso Multi-Impuesto (`PVP → Base`)**: al editar productos con IVA combinado con impuesto nominal fijo o impoconsumo en modo *"Con impuestos incluidos"*, ahora se descuenta primero el impuesto fijo y se divide por `(1 + IVA + INC)` para mantener exactitud al centavo entre POS y ERP.
+
+---
+
 ## [0.6.2] - 2026-12-24
 
 ### Cambiado

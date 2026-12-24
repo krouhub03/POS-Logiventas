@@ -1248,7 +1248,6 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
         currentCustomer={customer}
         currentUserId={currentUserId}
         cashier={cashier}
-        canDirectCharge={true}
         onClose={() => {
           setIsCustomerModalOpen(false);
           setTimeout(() => inputRef.current?.focus(), 50);
@@ -1262,11 +1261,6 @@ export function CobroModal({ totalCents, isOpen, initialCustomer, currentUserId,
             setCustomer(updated);
             setError(null);
           }
-        }}
-        onConfirmCharge={(selected) => {
-          setCustomer(selected);
-          setError(null);
-          void handleSubmit(undefined, selected);
         }}
       />
     </div>

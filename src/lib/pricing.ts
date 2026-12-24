@@ -55,15 +55,24 @@ export function calcPriceFromMarkup(
 }
 
 /**
- * Extrae el precio base (antes de IVA) a partir de un PVP que ya incluye IVA.
+ * Extrae el precio base (antes de impuestos) a partir de un PVP final que ya incluye
+ * IVA (taxRateBp), impuesto porcentual adicional (impoconsumoRateBp) e impuesto fijo (taxFixedCents).
+ * Fórmula: Base = max(0, PVP - ImpuestoFijo) / (1 + IVA + OtroImpuesto%)
  */
 export function calcBaseFromPvpWithTax(
   pvpCents: number,
-  taxRateBp: number
+  taxRateBp: number,
+  taxFixedCents = 0,
+  impoconsumoRateBp = 0
 ): number {
   if (!Number.isFinite(pvpCents) || pvpCents <= 0) return 0;
-  if (!Number.isFinite(taxRateBp) || taxRateBp <= 0) return Math.round(pvpCents);
-  return Math.round((pvpCents * 10000) / (10000 + taxRateBp));
+  const safeFixed = Number.isFinite(taxFixedCents) && taxFixedCents > 0 ? Math.round(taxFixedCents) : 0;
+  const afterFixed = Math.max(0, Math.round(pvpCents) - safeFixed);
+  const safeIvaBp = Number.isFinite(taxRateBp) && taxRateBp > 0 ? Math.round(taxRateBp) : 0;
+  const safeIncBp = Number.isFinite(impoconsumoRateBp) && impoconsumoRateBp > 0 ? Math.round(impoconsumoRateBp) : 0;
+  const totalBp = safeIvaBp + safeIncBp;
+  if (totalBp <= 0) return afterFixed;
+  return Math.round((afterFixed * 10000) / (10000 + totalBp));
 }
 
 /**
