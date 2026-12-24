@@ -1026,11 +1026,13 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
             .ok()
             .filter(|s: &String| !s.trim().is_empty());
 
+        let (operator_uid, erp_user_id) = resolve_inventory_operator(&tx, None);
+
         let reason = "Ajuste desde edición de producto";
         tx.execute(
-            "INSERT INTO inventory_movements (product_id, kind, quantity, reference, warehouse_id, balance_before, balance_after, unit_cost_cents, caja_id, caja_code, caja_name) \
-             VALUES (?1, 'adjustment', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![input.id, stock_diff, reason, default_wh, prev_stock, stock, cost_cents, caja_id, caja_code, caja_name],
+            "INSERT INTO inventory_movements (product_id, kind, quantity, reference, user_id, warehouse_id, balance_before, balance_after, unit_cost_cents, caja_id, caja_code, caja_name) \
+             VALUES (?1, 'adjustment', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![input.id, stock_diff, reason, operator_uid, default_wh, prev_stock, stock, cost_cents, caja_id, caja_code, caja_name],
         )?;
         let movement_id = tx.last_insert_rowid();
 
@@ -1048,6 +1050,7 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
             "motivo": reason,
             "costoCents": cost_cents,
             "cajaId": caja_id,
+            "erpUserId": erp_user_id,
         });
 
         tx.execute(
@@ -1069,6 +1072,46 @@ pub fn update_product(db: State<'_, Db>, input: UpdateProductInput) -> AppResult
     tx.commit()?;
 
     Ok(product)
+}
+
+/// Resuelve el `(user_id_local, erp_user_id)` del operador que ejecuta un movimiento de inventario.
+/// Prioridad: 1) `explicit_user_id` enviado desde la UI, 2) cajero del turno abierto actual,
+/// 3) último usuario autenticado en la terminal.
+fn resolve_inventory_operator(
+    tx: &rusqlite::Transaction<'_>,
+    explicit_user_id: Option<i64>,
+) -> (Option<i64>, Option<String>) {
+    let resolved_uid: Option<i64> = explicit_user_id
+        .filter(|&id| id > 0)
+        .or_else(|| {
+            tx.query_row(
+                "SELECT user_id FROM cash_sessions WHERE status = 'open' AND user_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .or_else(|| {
+            tx.query_row(
+                "SELECT id FROM users WHERE active = 1 AND last_login_at IS NOT NULL ORDER BY last_login_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        });
+
+    let erp_user_id: Option<String> = resolved_uid.and_then(|uid| {
+        tx.query_row(
+            "SELECT erp_user_id FROM users WHERE id = ?1",
+            params![uid],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|s: &String| !s.trim().is_empty())
+    });
+
+    (resolved_uid, erp_user_id)
 }
 
 /// Eliminación segura (Soft Delete) para preservar integridad con ventas históricas.
@@ -1174,10 +1217,12 @@ pub fn adjust_stock_in_conn(
             .ok()
             .filter(|s: &String| !s.trim().is_empty());
 
+        let (operator_uid, erp_user_id) = resolve_inventory_operator(&tx, input.user_id);
+
         tx.execute(
             "INSERT INTO inventory_movements (product_id, kind, quantity, reference, user_id, warehouse_id, balance_before, balance_after, unit_cost_cents, caja_id, caja_code, caja_name) \
              VALUES (?1, 'adjustment', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![input.product_id, diff, reason, input.user_id, wh_id, current_stock, input.new_stock, cost_cents, caja_id, caja_code, caja_name],
+            params![input.product_id, diff, reason, operator_uid, wh_id, current_stock, input.new_stock, cost_cents, caja_id, caja_code, caja_name],
         )?;
 
         let movement_id = tx.last_insert_rowid();
@@ -1185,10 +1230,6 @@ pub fn adjust_stock_in_conn(
         // 🛡️ ENCOLADO RELATIVO MULTI-CAJA: Encolar delta exacto en sync_queue para no pisar ventas entre cajas
         let sku: String = tx
             .query_row("SELECT sku FROM products WHERE id = ?1", params![input.product_id], |r| r.get(0))?;
-
-        let erp_user_id: Option<String> = input.user_id.and_then(|uid| {
-            tx.query_row("SELECT erp_user_id FROM users WHERE id = ?1", params![uid], |r| r.get(0)).ok().flatten()
-        });
 
         let now_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -5,6 +5,17 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.6.2] - 2026-12-24
+
+### Cambiado
+- **Modal Ajustar Existencias Rediseñado para Cajero**: se eliminó el desplegable redundante de motivos y se reemplazó por chips contextuales válidos según la acción (`+ Sumar`, `= Corregir`, `- Restar`), con botones rápidos de cantidad (`+1/+6/+12/+24`, `-1/-2/-5/Todo`), vista limpia de stock (`1 → 0 UNIDAD` sin decimales innecesarios) y nota opcional compacta.
+- **Selector `Tipo de Producto` en Crear / Modificar Producto**: se movió la elección entre `Físico`, `Servicio` y `Producto Compuesto` a un desplegable claro junto a Categoría y Subcategoría, dejando el encabezado más limpio.
+
+### Corregido
+- **Operador Real en Kardex de Inventario (POS → ERP)**: los ajustes de existencias y ediciones de stock ahora envían siempre el usuario activo de la caja (`erpUserId`), con respaldo automático al cajero del turno abierto, mostrando el nombre real del operador en lugar de *"Cajero POS"*.
+
+---
+
 ## [0.6.1] - 2026-12-24
 
 ### Seguridad

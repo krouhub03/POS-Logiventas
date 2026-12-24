@@ -1495,6 +1495,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         productId: currentAdjusting.id,
         newStock: finalStock,
         reason: fullReason,
+        userId: cashier?.id,
         warehouseId: selectedWarehouseId !== "all" ? selectedWarehouseId : undefined,
       };
       await api.products.adjustStock(input);
@@ -3567,61 +3568,6 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
               </div>
 
               <div className="flex items-center gap-2.5 ml-auto">
-                {/* Selector compacto de Tipo de Registro */}
-                <div className="inline-flex items-center p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFormIsService(false);
-                      setFormIsBundle(false);
-                      if (["serv", "hr", "día", "mes", "sesión", "cons", "dom", "ev"].includes(formUnit)) {
-                        setFormUnit("pza");
-                      }
-                    }}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                      !formIsService && !formIsBundle
-                        ? "bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs ring-1 ring-indigo-500/20"
-                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                    }`}
-                  >
-                    <span>Físico</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFormIsService(true);
-                      setFormIsBundle(false);
-                      if (["pza", "kg", "g", "lt", "ml", "caja", "paq", "m"].includes(formUnit)) {
-                        setFormUnit("serv");
-                      }
-                      setFormStock(0);
-                      setFormMinStock(0);
-                    }}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                      formIsService
-                        ? "bg-white dark:bg-slate-900 text-cyan-700 dark:text-cyan-300 shadow-xs ring-1 ring-cyan-500/20"
-                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                    }`}
-                  >
-                    <span>Servicio</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFormIsService(false);
-                      setFormIsBundle(true);
-                      setFormUnit("pza");
-                    }}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                      formIsBundle
-                        ? "bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 shadow-xs ring-1 ring-purple-500/20"
-                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                    }`}
-                  >
-                    <span>Producto Compuesto</span>
-                  </button>
-                </div>
-
                 <button
                   type="button"
                   onClick={() => setIsFormOpen(false)}
@@ -3834,7 +3780,43 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
 
                       return (
                         <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800">
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            <div>
+                              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                                Tipo de Producto
+                              </label>
+                              <select
+                                value={formIsBundle ? "bundle" : formIsService ? "service" : "physical"}
+                                onChange={(e) => {
+                                  const next = e.target.value;
+                                  if (next === "physical") {
+                                    setFormIsService(false);
+                                    setFormIsBundle(false);
+                                    if (["serv", "hr", "día", "mes", "sesión", "cons", "dom", "ev"].includes(formUnit)) {
+                                      setFormUnit("pza");
+                                    }
+                                  } else if (next === "service") {
+                                    setFormIsService(true);
+                                    setFormIsBundle(false);
+                                    if (["pza", "kg", "g", "lt", "ml", "caja", "paq", "m"].includes(formUnit)) {
+                                      setFormUnit("serv");
+                                    }
+                                    setFormStock(0);
+                                    setFormMinStock(0);
+                                  } else if (next === "bundle") {
+                                    setFormIsService(false);
+                                    setFormIsBundle(true);
+                                    setFormUnit("pza");
+                                  }
+                                }}
+                                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                              >
+                                <option value="physical">Físico</option>
+                                <option value="service">Servicio</option>
+                                <option value="bundle">Producto Compuesto</option>
+                              </select>
+                            </div>
+
                             <div>
                               <div className="flex items-center justify-between mb-1">
                                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
@@ -4985,103 +4967,133 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
         }
         const diff = finalResultStock - currentStock;
 
+        const formatStockQty = (n: number): string => {
+          const safe = Number.isFinite(n) ? n : 0;
+          if (Math.abs(safe - Math.round(safe)) < 0.0001) return String(Math.round(safe));
+          return Number(safe.toFixed(2)).toString();
+        };
+
+        const reasonPresets: Record<
+          "add" | "set" | "sub",
+          Array<{ label: string; value: string }>
+        > = {
+          add: [
+            { label: "Llegó mercancía", value: "Entrada de mercancía / Compra directa" },
+            { label: "Devolución cliente", value: "Devolución de cliente" },
+            { label: "Sobrante conteo", value: "Sobrante en conteo físico" },
+          ],
+          set: [
+            { label: "Conteo físico", value: "Conteo físico / Cuadre de stock" },
+            { label: "Error de registro", value: "Ajuste por error de registro" },
+          ],
+          sub: [
+            { label: "Vencido / Dañado", value: "Merma por caducidad o daño" },
+            { label: "Consumo interno", value: "Consumo interno" },
+            { label: "Faltante / Robo", value: "Faltante en inventario" },
+          ],
+        };
+
+        const activePresets = reasonPresets[adjustMode];
+        const qtyExceedsStock = adjustMode === "sub" && (Number(adjustQuantity) || 0) > currentStock;
+
         return (
           <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl w-full max-w-lg shadow-2xl overflow-hidden animate-in zoom-in-95">
-              <header className="px-6 py-4 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-xl text-amber-500 shadow-inner">
+              <header className="px-6 py-4 bg-slate-50/80 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-center text-xl text-amber-500 shrink-0">
                     📦
                   </div>
-                  <div>
-                    <h2 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-                      <span>Ajuste / Entrada de Inventario</span>
+                  <div className="min-w-0">
+                    <h2 className="text-base font-black text-slate-900 dark:text-white leading-tight">
+                      Ajustar Existencias
                     </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 font-mono font-medium truncate max-w-xs">
-                      {adjustingProduct.name} • SKU: {adjustingProduct.sku}
+                    <p className="text-xs text-slate-500 dark:text-slate-400 font-medium truncate">
+                      {adjustingProduct.name} • <span className="font-mono">{adjustingProduct.sku}</span>
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setAdjustingProduct(null)}
-                  className="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-sm font-bold transition-colors cursor-pointer"
+                  aria-label="Cerrar"
+                  className="w-8 h-8 rounded-full hover:bg-slate-200/70 dark:hover:bg-slate-800 flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-sm font-bold transition-colors cursor-pointer shrink-0"
                 >
                   ✕
                 </button>
               </header>
 
               <form onSubmit={handleSaveAdjust} className="p-6 space-y-4">
-                {/* SELECTOR DE MODOS (3 PESTAÑAS RÁPIDAS) */}
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-2">
-                    Tipo de Movimiento:
-                  </label>
-                  <div className="grid grid-cols-3 gap-2 p-1 bg-slate-100 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAdjustMode("add");
-                        setAdjustReason("Entrada de mercancía / Compra directa");
-                        if (adjustQuantity <= 0) setAdjustQuantity(1);
-                      }}
-                      className={`flex flex-col items-center justify-center py-2 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer ${
-                        adjustMode === "add"
-                          ? "bg-emerald-600 text-white shadow-sm"
-                          : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                      }`}
-                    >
-                      <span className="text-sm">📥 Entrada (+)</span>
-                      <span className="text-[10px] font-normal opacity-90">Llegó mercancía</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAdjustMode("set");
-                        setAdjustReason("Conteo físico / Cuadre de stock");
-                        setAdjustQuantity(currentStock);
-                      }}
-                      className={`flex flex-col items-center justify-center py-2 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer ${
-                        adjustMode === "set"
-                          ? "bg-indigo-600 text-white shadow-sm"
-                          : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                      }`}
-                    >
-                      <span className="text-sm">📦 Conteo (=)</span>
-                      <span className="text-[10px] font-normal opacity-90">Existencia exacta</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAdjustMode("sub");
-                        setAdjustReason("Merma por caducidad o daño");
-                        if (adjustQuantity <= 0) setAdjustQuantity(1);
-                      }}
-                      className={`flex flex-col items-center justify-center py-2 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer ${
-                        adjustMode === "sub"
-                          ? "bg-rose-600 text-white shadow-sm"
-                          : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                      }`}
-                    >
-                      <span className="text-sm">📤 Salida (-)</span>
-                      <span className="text-[10px] font-normal opacity-90">Merma o daño</span>
-                    </button>
-                  </div>
+                {/* 1. UNA SOLA DECISIÓN: ¿QUÉ VAS A HACER? */}
+                <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdjustMode("add");
+                      setAdjustReason(reasonPresets.add[0].value);
+                      if (adjustQuantity <= 0) setAdjustQuantity(1);
+                    }}
+                    className={`flex flex-col items-center justify-center py-2.5 px-2 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                      adjustMode === "add"
+                        ? "bg-emerald-600 text-white shadow-sm"
+                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                    }`}
+                  >
+                    <span className="text-sm font-black">+ Sumar</span>
+                    <span className="text-[10px] font-medium opacity-90">Llegó mercancía</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdjustMode("set");
+                      setAdjustReason(reasonPresets.set[0].value);
+                      setAdjustQuantity(currentStock);
+                    }}
+                    className={`flex flex-col items-center justify-center py-2.5 px-2 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                      adjustMode === "set"
+                        ? "bg-indigo-600 text-white shadow-sm"
+                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                    }`}
+                  >
+                    <span className="text-sm font-black">= Corregir</span>
+                    <span className="text-[10px] font-medium opacity-90">Conteo exacto</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdjustMode("sub");
+                      setAdjustReason(reasonPresets.sub[0].value);
+                      if (adjustQuantity <= 0 || adjustQuantity > currentStock) {
+                        setAdjustQuantity(currentStock > 0 ? 1 : 0);
+                      }
+                    }}
+                    className={`flex flex-col items-center justify-center py-2.5 px-2 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                      adjustMode === "sub"
+                        ? "bg-rose-600 text-white shadow-sm"
+                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                    }`}
+                  >
+                    <span className="text-sm font-black">- Restar</span>
+                    <span className="text-[10px] font-medium opacity-90">Merma o consumo</span>
+                  </button>
                 </div>
 
-                {/* TARJETA RESUMEN DE STOCK EN BODEGA */}
-                <div className="bg-slate-50 dark:bg-slate-950 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                {/* 2. TIRA COMPACTA DE STOCK ACTUAL → QUEDARÁ EN */}
+                <div className="bg-slate-50 dark:bg-slate-950 px-4 py-3 rounded-2xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-xs text-slate-400 uppercase font-bold tracking-wide">Stock Actual en Bodega</div>
-                    <div className="text-xl font-black text-slate-800 dark:text-slate-200 font-mono">
-                      {currentStock} <span className="text-xs font-semibold text-slate-400">{adjustingProduct.unit}</span>
+                    <div className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Stock actual</div>
+                    <div className="text-lg font-black text-slate-800 dark:text-slate-200 font-mono">
+                      {formatStockQty(currentStock)}{" "}
+                      <span className="text-xs font-semibold text-slate-400 uppercase">{adjustingProduct.unit}</span>
                     </div>
                   </div>
 
+                  <span className="text-slate-300 dark:text-slate-600 text-xl font-bold select-none">→</span>
+
                   <div className="text-right">
-                    <div className="text-xs text-slate-400 uppercase font-bold tracking-wide">Nuevo Stock Resultante</div>
+                    <div className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Quedará en</div>
                     <div
-                      className={`text-xl font-black font-mono ${
+                      className={`text-lg font-black font-mono ${
                         adjustMode === "add"
                           ? "text-emerald-600 dark:text-emerald-400"
                           : adjustMode === "sub"
@@ -5091,19 +5103,20 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                           : "text-amber-600 dark:text-amber-400"
                       }`}
                     >
-                      {finalResultStock.toFixed(2)} <span className="text-xs font-semibold">{adjustingProduct.unit}</span>
+                      {formatStockQty(finalResultStock)}{" "}
+                      <span className="text-xs font-semibold uppercase">{adjustingProduct.unit}</span>
                     </div>
                   </div>
                 </div>
 
-                {/* INPUT PRINCIPAL REACTIVO */}
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                {/* 3. INPUT DE CANTIDAD + BOTONES RÁPIDOS */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
                     {adjustMode === "add"
-                      ? "Cantidad a Agregar al Almacén (+) *"
+                      ? "¿Cuántas unidades vas a sumar?"
                       : adjustMode === "set"
-                      ? "Existencia Exacta Contada en Estante (=) *"
-                      : "Cantidad a Retirar / Merma (-) *"}
+                      ? "¿Cuántas unidades contaste en total?"
+                      : "¿Cuántas unidades vas a restar?"}
                   </label>
                   <div className="relative">
                     <input
@@ -5114,105 +5127,167 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       autoFocus
                       value={adjustQuantity}
                       onChange={(e) => setAdjustQuantity(Number(e.target.value))}
-                      placeholder="Ingresa la cantidad..."
-                      className={`w-full pl-4 pr-16 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border-2 text-base font-mono font-black text-slate-900 dark:text-white focus:outline-none transition-all ${
+                      placeholder="0"
+                      className={`w-full pl-4 pr-20 py-2.5 rounded-xl bg-white dark:bg-slate-950 border-2 text-lg font-mono font-black text-slate-900 dark:text-white focus:outline-none transition-all ${
                         adjustMode === "add"
-                          ? "border-emerald-500/60 focus:ring-2 focus:ring-emerald-500"
+                          ? "border-emerald-500/70 focus:ring-2 focus:ring-emerald-500/30"
                           : adjustMode === "set"
-                          ? "border-indigo-500/60 focus:ring-2 focus:ring-indigo-500"
-                          : "border-rose-500/60 focus:ring-2 focus:ring-rose-500"
+                          ? "border-indigo-500/70 focus:ring-2 focus:ring-indigo-500/30"
+                          : "border-rose-500/70 focus:ring-2 focus:ring-rose-500/30"
                       }`}
                     />
                     <span className="absolute inset-y-0 right-0 pr-4 flex items-center text-xs font-bold text-slate-400 uppercase">
                       {adjustingProduct.unit}
                     </span>
                   </div>
-                  <p
-                    className={`text-xs mt-1 font-medium flex items-center gap-1 ${
-                      adjustMode === "add"
-                        ? "text-emerald-600 dark:text-emerald-400"
-                        : adjustMode === "set"
-                        ? diff >= 0
-                          ? "text-indigo-600 dark:text-indigo-400"
-                          : "text-amber-600 dark:text-amber-400"
-                        : "text-rose-600 dark:text-rose-400"
-                    }`}
-                  >
-                    {adjustMode === "add" && (
-                      <span>⚡ {currentStock} {adjustingProduct.unit} actuales + {adjustQuantity} agregadas = {finalResultStock.toFixed(2)} {adjustingProduct.unit} finales en sistema</span>
+
+                  {/* Presets rápidos de cantidad */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {adjustMode === "add" &&
+                      [1, 6, 12, 24].map((qty) => (
+                        <button
+                          key={qty}
+                          type="button"
+                          onClick={() => setAdjustQuantity(qty)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                            adjustQuantity === qty
+                              ? "bg-emerald-50 dark:bg-emerald-950/50 border-emerald-400 text-emerald-700 dark:text-emerald-300"
+                              : "bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                          }`}
+                        >
+                          +{qty}
+                        </button>
+                      ))}
+                    {adjustMode === "sub" && (
+                      <>
+                        {[1, 2, 5]
+                          .filter((q) => q <= currentStock || currentStock === 0)
+                          .map((qty) => (
+                            <button
+                              key={qty}
+                              type="button"
+                              disabled={qty > currentStock}
+                              onClick={() => setAdjustQuantity(qty)}
+                              className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-colors cursor-pointer disabled:opacity-40 ${
+                                adjustQuantity === qty
+                                  ? "bg-rose-50 dark:bg-rose-950/50 border-rose-400 text-rose-700 dark:text-rose-300"
+                                  : "bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                              }`}
+                            >
+                              -{qty}
+                            </button>
+                          ))}
+                        {currentStock > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setAdjustQuantity(currentStock)}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                              adjustQuantity === currentStock
+                                ? "bg-rose-50 dark:bg-rose-950/50 border-rose-400 text-rose-700 dark:text-rose-300"
+                                : "bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                            }`}
+                          >
+                            Todo ({formatStockQty(currentStock)})
+                          </button>
+                        )}
+                      </>
                     )}
                     {adjustMode === "set" && (
-                      <span>📋 Stock fijado en {finalResultStock.toFixed(2)} {adjustingProduct.unit} (Diferencia: {diff >= 0 ? "+" : ""}{diff.toFixed(2)} {adjustingProduct.unit})</span>
+                      <button
+                        type="button"
+                        onClick={() => setAdjustQuantity(0)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                          adjustQuantity === 0
+                            ? "bg-indigo-50 dark:bg-indigo-950/50 border-indigo-400 text-indigo-700 dark:text-indigo-300"
+                            : "bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        }`}
+                      >
+                        Dejar en 0
+                      </button>
                     )}
-                    {adjustMode === "sub" && (
-                      adjustQuantity > currentStock ? (
-                        <span>⚠️ La merma ({adjustQuantity}) supera el stock actual ({currentStock}). No se permite existencia negativa.</span>
-                      ) : (
-                        <span>📉 {currentStock} {adjustingProduct.unit} actuales - {adjustQuantity} retiradas = {finalResultStock.toFixed(2)} {adjustingProduct.unit} finales en sistema</span>
-                      )
+                    {qtyExceedsStock && (
+                      <span className="text-xs font-semibold text-rose-600 dark:text-rose-400 ml-1">
+                        Supera el stock actual ({formatStockQty(currentStock)})
+                      </span>
                     )}
-                  </p>
+                  </div>
                 </div>
 
-                {/* MOTIVO & NOTAS INTERNAS */}
+                {/* 4. CHIPS CONTEXTUALES DE MOTIVO (SIN SELECT DUPLICADO) */}
                 <div className="space-y-2">
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                    Motivo o Justificación del Movimiento *
+                    Motivo
                   </label>
-                  <select
-                    value={adjustReason}
-                    onChange={(e) => setAdjustReason(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
-                  >
-                    <option value="Entrada de mercancía / Compra directa">📥 Entrada de mercancía / Compra directa</option>
-                    <option value="Conteo físico / Cuadre de stock">📦 Conteo físico / Cuadre de stock</option>
-                    <option value="Merma por caducidad o daño">📤 Merma por caducidad o rotura</option>
-                    <option value="Devolución de cliente">↩️ Devolución de cliente</option>
-                    <option value="Ajuste manual de inventario">✏️ Ajuste manual de inventario</option>
-                  </select>
+                  <div className="flex flex-wrap gap-2">
+                    {activePresets.map((preset) => {
+                      const selected = adjustReason === preset.value;
+                      const activeClasses =
+                        adjustMode === "add"
+                          ? "bg-emerald-50 dark:bg-emerald-950/50 border-emerald-500 text-emerald-700 dark:text-emerald-300"
+                          : adjustMode === "set"
+                          ? "bg-indigo-50 dark:bg-indigo-950/50 border-indigo-500 text-indigo-700 dark:text-indigo-300"
+                          : "bg-rose-50 dark:bg-rose-950/50 border-rose-500 text-rose-700 dark:text-rose-300";
+                      return (
+                        <button
+                          key={preset.value}
+                          type="button"
+                          onClick={() => setAdjustReason(preset.value)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                            selected
+                              ? activeClasses
+                              : "bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                          }`}
+                        >
+                          {selected && <span>✓</span>}
+                          <span>{preset.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
 
                   <input
                     type="text"
-                    placeholder="Factura proveedor, remisión o nota interna (opcional)..."
+                    placeholder={
+                      adjustMode === "add"
+                        ? "Nota opcional (ej. # factura, proveedor, remisión)..."
+                        : adjustMode === "set"
+                        ? "Nota opcional (ej. conteo de estantería)..."
+                        : "Nota opcional (ej. empaque roto, lote vencido)..."
+                    }
                     value={adjustNotes}
                     onChange={(e) => setAdjustNotes(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-slate-300 dark:focus:ring-slate-700"
                   />
                 </div>
 
-                {/* FOOTER CON BOTONES DE ACCIÓN */}
-                <div className="pt-3 flex items-center justify-between border-t border-slate-200 dark:border-slate-800">
-                  <span className="text-[11px] text-slate-400">
-                    Atajo: <kbd className="px-1.5 py-0.5 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded text-[10px] font-mono font-bold">Enter</kbd> guardar
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setAdjustingProduct(null)}
-                      className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                    >
-                      Cancelar (Esc)
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={adjustSubmitting || (adjustMode === "sub" && adjustQuantity > currentStock)}
-                      className={`px-5 py-2 rounded-xl text-white text-xs font-black shadow-md transition-all disabled:opacity-50 cursor-pointer ${
-                        adjustMode === "add"
-                          ? "bg-emerald-600 hover:bg-emerald-700"
-                          : adjustMode === "set"
-                          ? "bg-indigo-600 hover:bg-indigo-700"
-                          : "bg-rose-600 hover:bg-rose-700"
-                      }`}
-                    >
-                      {adjustSubmitting
-                        ? "Guardando…"
-                        : adjustMode === "add"
-                        ? "Confirmar Entrada (+)"
+                {/* 5. FOOTER COMPACTO */}
+                <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setAdjustingProduct(null)}
+                    className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    Cancelar (Esc)
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={adjustSubmitting || qtyExceedsStock}
+                    className={`px-5 py-2.5 rounded-xl text-white text-xs font-black shadow-md transition-all disabled:opacity-50 cursor-pointer ${
+                      adjustMode === "add"
+                        ? "bg-emerald-600 hover:bg-emerald-700"
                         : adjustMode === "set"
-                        ? "Fijar Conteo Real (=)"
-                        : "Registrar Salida (-)"}
-                    </button>
-                  </div>
+                        ? "bg-indigo-600 hover:bg-indigo-700"
+                        : "bg-rose-600 hover:bg-rose-700"
+                    }`}
+                  >
+                    {adjustSubmitting
+                      ? "Guardando…"
+                      : adjustMode === "add"
+                      ? "Confirmar Entrada (Enter)"
+                      : adjustMode === "set"
+                      ? "Confirmar Conteo (Enter)"
+                      : "Confirmar Salida (Enter)"}
+                  </button>
                 </div>
               </form>
             </div>
