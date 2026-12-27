@@ -556,7 +556,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
   // Estado del formulario de ajuste de stock (Multimodo: Entrada +, Conteo =, Salida -)
   const [adjustMode, setAdjustMode] = useState<"add" | "set" | "sub">("add");
   const [adjustQuantity, setAdjustQuantity] = useState<number>(1);
-  const [adjustReason, setAdjustReason] = useState("Entrada de mercancía / Compra directa");
+  const [adjustReason, setAdjustReason] = useState("Sobrante en conteo físico");
   const [adjustNotes, setAdjustNotes] = useState("");
   const [adjustSubmitting, setAdjustSubmitting] = useState(false);
 
@@ -1509,7 +1509,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setAdjustMode(defaultMode);
     if (defaultMode === "add") {
       setAdjustQuantity(1);
-      setAdjustReason("Entrada de mercancía / Compra directa");
+      setAdjustReason("Sobrante en conteo físico");
     } else if (defaultMode === "set") {
       setAdjustQuantity(p.stock);
       setAdjustReason("Conteo físico / Cuadre de stock");
@@ -5173,9 +5173,9 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           Array<{ label: string; value: string }>
         > = {
           add: [
-            { label: "Llegó mercancía", value: "Entrada de mercancía / Compra directa" },
-            { label: "Devolución cliente", value: "Devolución de cliente" },
             { label: "Sobrante conteo", value: "Sobrante en conteo físico" },
+            { label: "Devolución cliente", value: "Devolución de cliente" },
+            { label: "Bonificación / Obsequio", value: "Bonificación o muestra sin costo" },
           ],
           set: [
             { label: "Conteo físico", value: "Conteo físico / Cuadre de stock" },
@@ -5235,7 +5235,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     }`}
                   >
                     <span className="text-sm font-black">+ Sumar</span>
-                    <span className="text-[10px] font-medium opacity-90">Llegó mercancía</span>
+                    <span className="text-[10px] font-medium opacity-90">Sobrante o bono</span>
                   </button>
                   <button
                     type="button"
@@ -5272,6 +5272,12 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     <span className="text-[10px] font-medium opacity-90">Merma o consumo</span>
                   </button>
                 </div>
+
+                {adjustMode === "add" && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-[11px] text-amber-800 dark:text-amber-300 leading-snug">
+                    <strong>⚠️ ¿Es una compra a proveedor?</strong> No la ingreses aquí (se contabiliza como sobrante/ganancia y no descuenta caja). Regístrala en el ERP por <strong>Facturas de Compra</strong>.
+                  </div>
+                )}
 
                 {/* 2. TIRA COMPACTA DE STOCK ACTUAL → QUEDARÁ EN */}
                 <div className="bg-slate-50 dark:bg-slate-950 px-4 py-3 rounded-2xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">

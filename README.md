@@ -27,19 +27,19 @@ Diseñado para operar en entornos comerciales exigentes (cigarrerías, minimarke
 - **Arquitectura 100% Offline-First**: Nunca bloquea una venta, cobro, apertura o cierre de turno si se cae la conexión a internet. Todas las operaciones se confirman localmente en SQLite bajo transacciones atómicas ACID.
 - **Demonio de Sincronización Continua en Rust**: Tarea concurrente en segundo plano ejecutándose cada 15s que despacha la cola local (`sync_queue`), sube productos creados en caja, descarga catálogo y medios de pago, sincroniza deltas de inventario y gestiona reservas temporales de stock crítico.
 - **Control de Turnos de Caja y Arqueo (Z-Report)**: Apertura obligatoria de turno con base inicial en efectivo, seguimiento en tiempo real de recaudos por medio de pago y cierre de turno con declaración de efectivo contado y cálculo de diferencias (sobrante/faltante).
-- **Estación de Ventas de Alta Velocidad**:
-  - Visor de total a cobrar con soporte de múltiples tickets en espera simultáneos (`Shift+F6`, `Ctrl+E` o pestañas dinámicas).
+- **Estación de Ventas de Alta Velocidad (`v0.6.x`)**:
+  - Precios finales con impuestos incluidos (**PVP**) en ventas y buscador `F10`, búsqueda multipalabra con `%` (ej. `coca%600`), múltiples tickets en espera (`Shift+F6` / `Ctrl+E`) y medios de pago básicos precargados por defecto.
   - Captura inteligente del escáner de código de barras (*Keyboard Wedge Interceptor* global), incluso si el cursor no está enfocado en la barra de búsqueda.
   - Persistencia total: la vista de ventas permanece viva en memoria y los tickets se respaldan en `localStorage`, evitando pérdidas al cambiar de módulo o reiniciar la aplicación.
   - Feedback acústico mediante Web Audio API sintetizado (tonos de éxito, advertencia de existencias y error).
 - **Gestión de Productos, Servicios, Combos y Etiquetas (`#tags`)**:
-  - **Productos Físicos y Combos**: Control de existencias, stock mínimo, políticas de stock negativo, impuestos porcentuales (BP) e impuestos nominales fijos por unidad (`tax_fixed_cents`).
+  - **Productos Físicos y Productos Compuestos**: Control de existencias, stock mínimo, modo de precio persistente (`base` / `included`), cálculo inverso multi-impuesto (`PVP → Base`), impuestos porcentuales (IVA / Impoconsumo en BP), impuesto nominal fijo (`tax_fixed_cents`) y metadatos fiscales DIAN.
   - **Servicios**: Exentos de inventario físico (`is_service = 1`, `controls_stock = 0`).
-  - **Etiquetas Maestras (`product_tags`)**: Clasificación visual con colores hexadecimales para filtrado instantáneo en catálogo y buscador rápido (`F10`).
-- **Directorio de Clientes en Caja (`F2`)**: Búsqueda rápida por nombre, documento fiscal (NIT/CC) o teléfono, creación inmediata de clientes en mostrador y vinculación/desvinculación al ticket actual.
-- **Seguridad RBAC Granular y Bloqueo por PIN**:
-  - Desbloqueo rápido por cajero con PIN de 4 dígitos y ordenamiento inteligente por frecuencia de uso (`login_count`).
-  - Permisos granulares por operador (`inventario:ver`, `inventario:ajustar`, `pos:configuracion`) y validación periódica de sesión activa.
+  - **Categorías, Subcategorías y Etiquetas Maestras (`product_tags`)**: Sincronización bidireccional `POS ↔ ERP` y filtrado instantáneo en catálogo (`F3`) y buscador rápido (`F10`).
+- **Directorio de Clientes en Caja (`F2`)**: Búsqueda rápida por nombre, documento fiscal (NIT/CC) o teléfono, creación inmediata en mostrador, abonos a cartera y selección explícita (`✓ Seleccionar Cliente`) para evitar asignaciones accidentales.
+- **Seguridad RBAC Granular, Bloqueo por PIN y Apertura Auditada de Cajón**:
+  - Desbloqueo rápido por cajero con PIN de 4 dígitos, ordenamiento inteligente por frecuencia de uso (`login_count`) y apertura manual de cajón (`Shift+F8`) con re-confirmación de PIN, motivo obligatorio y bitácora local (`drawer_open_events`).
+  - Permisos granulares por operador (`inventario:ver`, `inventario:ajustar`, `pos:configuracion`), trazabilidad real del operador en Kardex y validación periódica de sesión activa.
 - **Modales UI Estándar y Modo Kiosco (`F11`)**: Cero uso de `window.alert()` / `window.confirm()`, soporte de Modo Claro/Oscuro y controles de ventana integrados.
 
 ---
@@ -138,7 +138,7 @@ La interfaz está diseñada para operarse el 100% del tiempo sin necesidad de ut
 | **`F10`** | Ventas | Abrir buscador rápido de productos por nombre o etiqueta |
 | **`F11`** | Global | Alternar Pantalla Completa (Modo Kiosco sin barra de tareas) |
 | **`F12`** o `Ctrl+Espacio` | Ventas | Verificar stock y abrir modal de cobro del ticket actual |
-| **`Shift` + `F8`** | Ventas | Abrir manualmente el cajón monedero (solo Administrador) |
+| **`Shift` + `F8`** | Ventas | Abrir manualmente el cajón monedero con re-confirmación de PIN, motivo y bitácora (`drawer_open_events`) |
 | **`Alt` + `R`** | Ventas | Reimprimir inmediatamente el ticket de la última venta cobrada (`🖨️ Ticket Alt+R`) |
 | **`Alt` + `U`** | Ventas | Abrir el perfil del operador activo (cambio de PIN, tema y sonido) |
 | **`Insert`** | Ventas | Agregar artículo común o varios sin código |

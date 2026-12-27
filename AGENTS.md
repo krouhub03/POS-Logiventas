@@ -117,7 +117,7 @@ El POS está diseñado para operar en sucursales con conectividad inestable o si
    - En pruebas unitarias (`cargo test`), se utilizan bases de datos en memoria (`:memory:`).
 
 2. **Inmutabilidad y Endurecimiento de Migraciones**:
-   - Los scripts SQL residen en `src-tauri/migrations/000N_nombre.sql` (actualmente de `0001_initial.sql` a `0042_sync_queue_orders_and_license.sql`, con bloque histórico congelado `0001..0041` y salto histórico documentado `0023 -> 0025`).
+   - Los scripts SQL residen en `src-tauri/migrations/000N_nombre.sql` (actualmente de `0001_initial.sql` a `0059_drawer_open_events.sql`, con bloque histórico congelado `0001..0041` y salto histórico documentado `0023 -> 0025`).
    - **PROHIBIDO MODIFICAR** un archivo de migración existente que ya haya sido commiteado o ejecutado, y prohibido rellenar el hueco histórico `0024`.
    - Cualquier cambio de esquema requiere crear un nuevo archivo `00(N+1)_descripcion.sql` y registrarlo al final del arreglo `MIGRATIONS` en `src-tauri/src/db/migrations.rs`.
    - La tolerancia heredada de `"duplicate column name"` está restringida estrictamente a `version <= 40` (`0001..0041`). A partir de `0042+` la ejecución es estricta y cualquier error SQL aborta la transacción. Los errores en `ensure_critical_schema` se registran por `eprintln!` en lugar de silenciarse.

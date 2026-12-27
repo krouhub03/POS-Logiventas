@@ -97,7 +97,7 @@ Todas las ventanas y diálogos del sistema (Cobro `F12`, Clientes `F2`, Búsqued
 | `F8` | Abrir Pedidos a Proveedores desde la Estación de Ventas |
 | `F8` o `Alt+N` | Abrir el formulario de producto o servicio desde el Catálogo (requiere `inventario:ajustar`) |
 | `F9` o `Alt+M` | Alternar precio de mayoreo en la línea seleccionada |
-| `Shift` + `F8` | Abrir manualmente el cajón monedero (solo Administrador) |
+| `Shift` + `F8` | Abrir manualmente el cajón monedero con re-confirmación de PIN y motivo obligatorio (`v0.6.1`, política configurable en `F7`) |
 | `Alt+R` | Reimprimir el ticket de la última venta |
 
 ---
@@ -118,7 +118,7 @@ Si un cliente está buscando más productos o su medio de pago mientras hay fila
 Para registrar la venta a nombre de un cliente específico:
 
 1. Presiona la tecla **`F2`** (o haz clic en el botón de cliente en la estación de ventas).
-2. **Buscar cliente**: Escribe el nombre, NIT/Cédula o teléfono del cliente y selecciónalo con `Enter`.
+2. **Buscar cliente**: Escribe el nombre, NIT/Cédula o teléfono del cliente. Ver la ficha/detalles de un cliente **no** lo selecciona automáticamente; pulsa explícitamente **`✓ Seleccionar Cliente`** (`v0.6.3`) para asignarlo al ticket y regresar a Ventas (`F12`).
 3. **Estado de Cuenta, Crédito y Saldo Deudor**:
    - Para cada cliente con crédito, el sistema muestra en tiempo real su **Cupo Autorizado**, su **Saldo Deudor Actual** y su saldo disponible.
    - Si el cliente tiene un saldo pendiente, verás el botón destacado **"💵 Abonar"**.
@@ -204,8 +204,10 @@ Al terminar tu turno o al cierre del local:
 
 Presiona **`F3`** para administrar los productos (requiere permiso `inventario:ver`):
 
-- **Búsqueda y Filtros**: Busca por nombre, SKU o código de barras, filtra por *📦 Físicos*, *🛠️ Servicios* o *🍱 Combos*, o despliega el selector de **Etiquetas (`#tags`)** para filtrar por múltiples etiquetas a la vez.
+- **Búsqueda y Filtros**: Busca por nombre, SKU, código de barras o **búsqueda multipalabra con `%`** (ej. `coca%600`, `limon%3d`), filtra por *📦 Físicos*, *🛠️ Servicios* o *🍱 Combos*, o despliega el selector de **Categorías / Subcategorías** y **Etiquetas (`#tags`)**.
 - **Crear o Editar Producto (`F8` o `Alt+N`, desde el Catálogo)**:
+  - Selecciona el **Tipo de Producto** desde el desplegable (*Físico*, *Servicio* o *Producto Compuesto*), su Categoría y Subcategoría.
+  - **Modo de Precio y Otros Impuestos (`v0.6.0` – `v0.6.3`)**: Define si el precio se captura **Con impuestos incluidos (PVP)** o como **Precio Base** (`modoPrecio`), y usa el botón **`+ Otros imp.`** junto al selector de IVA para configurar **Impoconsumo / ICUI (%)** o **Impuesto Nominal Fijo ($)** cuando aplique (con cálculo en vivo `Base + IVA + Otros = PVP Caja`).
   - Selecciona la tipología adecuada:
     - **📦 Producto Físico**: Artículo simple con control de existencias en almacén.
     - **🛠️ Servicio**: Facturable sin descontar inventario.
@@ -231,7 +233,7 @@ Presiona **`F3`** para administrar los productos (requiere permiso `inventario:v
 Presiona **`F4`** para auditar y ajustar el almacén local:
 
 - **Semáforo de Existencias**: Filtra rápidamente entre todos los productos, *Óptimos*, *⚠️ Stock Bajo* o *🔴 Agotados*.
-- **Ajustar Stock Manualmente**: Haz clic en **"📊 Ajustar"** sobre cualquier artículo físico, ingresa la nueva cantidad real contada e indica el motivo (*Conteo físico*, *Merma / Daño*, *Entrada directa*, *Devolución*).
+- **Ajustar Stock Manualmente**: Haz clic en **"📊 Ajustar"** sobre cualquier artículo físico, elige la acción con chips rápidos (`+ Sumar`, `= Corregir`, `- Restar`), selecciona el motivo contextual y registra la cantidad; el ajuste guarda automáticamente el **operador real activo** (`erpUserId`) en el Kardex del ERP (`v0.6.2`).
 - **Kardex de Movimientos**: Cambia a la pestaña **"📜 Kardex / Movimientos"** para consultar la bitácora completa de entradas, salidas por venta y ajustes manuales con fecha, hora y referencia.
 
 ---
@@ -241,7 +243,7 @@ Presiona **`F4`** para auditar y ajustar el almacén local:
 Presiona **`F7`** para abrir el panel de configuración de la terminal (requiere permiso `pos:configuracion`):
 
 - **🖨️ Impresora Térmica**: Configura el ancho de papel (58 mm u 80 mm), puerto o nombre de impresora, número de copias, datos del encabezado/pie de ticket y ejecuta **"Imprimir Ticket de Prueba"**.
-- **🗄️ Cajón Portamonedas**: Activa o desactiva el disparo automático al cobrar en efectivo y prueba la apertura con **"Abrir Cajón de Prueba"**.
+- **🗄️ Cajón Portamonedas**: Activa o desactiva el disparo automático al cobrar en efectivo, prueba la apertura con **"Abrir Cajón de Prueba"** y configura la **política de apertura manual (`Shift+F8`)**: *Re-confirmar PIN del cajero activo* (por defecto), *PIN de supervisor* o *Solo motivo obligatorio* (con bitácora local `drawer_open_events` y contador en el cierre de turno).
 - **💳 Medios de Pago**: Sincroniza el catálogo de formas de pago desde el servidor central y usa los interruptores individuales para **habilitar o deshabilitar** qué medios aparecen disponibles en el modal de cobro (`F12`) de esta caja específica.
 - **🔗 Terminal**: Consulta los datos de la caja y bodega vinculada, sincroniza manualmente la lista de cajeros/PINs o desvincula la terminal de forma segura.
 - **⚙️ General y Actualizaciones**: Alterna entre **Modo Claro y Modo Oscuro**, consulta la versión instalada y verifica o instala nuevas actualizaciones del sistema con un clic.

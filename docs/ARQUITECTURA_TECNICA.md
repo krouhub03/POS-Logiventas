@@ -115,7 +115,7 @@ Para erradicar por completo la duplicación accidental de ventas por rebotes de 
 
 ---
 
-## 🗄️ 4. Esquema de Base de Datos Local y Migraciones (`0001` a `0032`)
+## 🗄️ 4. Esquema de Base de Datos Local y Migraciones (`0001` a `0059`)
 
 La base de datos SQLite se almacena en `%APPDATA%\com.briankrou.pos-logiventa\logiventa.db`.
 
@@ -317,6 +317,13 @@ El runner aplica secuencialmente las 22 migraciones dentro de transacciones indi
 30. `0030_optimize_sync_and_inventory_indexes.sql`: Índices compuestos de alto rendimiento para acelerar deltas de inventario y despacho de la cola Outbox.
 31. `0031_enqueue_unlinked_products_for_erp_upload.sql`: Encolado y reconciliación de productos creados localmente sin enlace previo en el ERP.
 32. `0032_sales_client_tx_id.sql`: Columna `client_tx_id` e índice único condicional `idx_sales_client_tx_id` sobre la tabla `sales` para garantizar idempotencia anti-duplicados y reintentos seguros.
+33. `0033` a `0051`: Pedidos a proveedores, lotes/vencimientos, cuentas por pagar/cobrar, multi-bodega, log de movimientos de caja, sincronización incremental de clientes y endurecimiento de `sync_queue` (`0042+` en modo estricto).
+34. `0052_categories_subcategories.sql` – `0054_categories_needs_erp_upload.sql`: Jerarquía de categorías y subcategorías, etiquetas sugeridas por categoría y sincronización bidireccional inmediata `POS ↔ ERP`.
+35. `0055_impoconsumo_and_sale_item_tax_rates.sql`: Soporte de `impoconsumo_rate_bp` en productos y preservación de tasas fiscales por línea vendida en `sale_items` (`tax_rate_bp`, `impoconsumo_rate_bp`, `tax_fixed_cents`).
+36. `0056_dian_fiscal_metadata.sql`: Metadatos fiscales DIAN (`tratamiento_iva`, `codigo_tributo_dian`, `unidad_medida_dian`, `codigo_estandar_dian`) y soporte de contingencia Tipo 03 con QR nativo ESC/POS.
+37. `0057_shift_payment_reconciliation.sql`: Conciliación explícita de medios de pago en cierre de turno (`cash_sessions`).
+38. `0058_product_price_mode.sql`: Columna `price_mode` (`'base'` / `'included'`) sincronizada con `Producto.modoPrecio` del ERP, junto con cálculo inverso multi-impuesto `PVP → Base` exacto al centavo (`v0.6.0` / `v0.6.3`).
+39. `0059_drawer_open_events.sql`: Bitácora local `drawer_open_events` para auditoría de aperturas manuales del cajón monedero (`Shift+F8`), política configurable en `F7` (PIN cajero activo / PIN supervisor / solo motivo) y contador en cierre de turno (`v0.6.1`).
 
 ---
 
