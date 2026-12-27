@@ -1509,7 +1509,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
     setAdjustMode(defaultMode);
     if (defaultMode === "add") {
       setAdjustQuantity(1);
-      setAdjustReason("Sobrante en conteo físico");
+      setAdjustReason("Compra de mercancía");
     } else if (defaultMode === "set") {
       setAdjustQuantity(p.stock);
       setAdjustReason("Conteo físico / Cuadre de stock");
@@ -5173,6 +5173,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
           Array<{ label: string; value: string }>
         > = {
           add: [
+            { label: "Compra de mercancía", value: "Compra de mercancía" },
             { label: "Sobrante conteo", value: "Sobrante en conteo físico" },
             { label: "Devolución cliente", value: "Devolución de cliente" },
             { label: "Bonificación / Obsequio", value: "Bonificación o muestra sin costo" },
@@ -5445,6 +5446,12 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       );
                     })}
                   </div>
+
+                  {adjustMode === "add" && adjustReason === "Compra de mercancía" && (
+                    <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 rounded-xl px-3 py-2">
+                      Suma existencias al stock sin generar asiento contable. Registra luego la Factura de Compra en el ERP (sin duplicar ingreso de inventario).
+                    </p>
+                  )}
 
                   <input
                     type="text"

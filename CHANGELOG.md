@@ -5,6 +5,13 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.6.4] - 2026-12-27
+
+### Agregado
+- **Motivo `Compra de mercancía` en Ajustar Existencias (`+ Sumar`)**: permite sumar unidades al stock desde el POS indicando que provienen de una compra, con aviso claro de que no genera asiento contable automático en el ERP para evitar inflar la cuenta de sobrantes (`429553`) y permitir registrar luego la Factura de Compra sin duplicar contabilidad.
+
+---
+
 ## [0.6.3] - 2026-12-24
 
 ### Agregado
