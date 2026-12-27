@@ -5236,7 +5236,7 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     }`}
                   >
                     <span className="text-sm font-black">+ Sumar</span>
-                    <span className="text-[10px] font-medium opacity-90">Sobrante o bono</span>
+                    <span className="text-[10px] font-medium opacity-90">Compra o entrada</span>
                   </button>
                   <button
                     type="button"
@@ -5273,12 +5273,6 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                     <span className="text-[10px] font-medium opacity-90">Merma o consumo</span>
                   </button>
                 </div>
-
-                {adjustMode === "add" && (
-                  <div className="px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-[11px] text-amber-800 dark:text-amber-300 leading-snug">
-                    <strong>⚠️ ¿Es una compra a proveedor?</strong> No la ingreses aquí (se contabiliza como sobrante/ganancia y no descuenta caja). Regístrala en el ERP por <strong>Facturas de Compra</strong>.
-                  </div>
-                )}
 
                 {/* 2. TIRA COMPACTA DE STOCK ACTUAL → QUEDARÁ EN */}
                 <div className="bg-slate-50 dark:bg-slate-950 px-4 py-3 rounded-2xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
@@ -5446,12 +5440,6 @@ export function ProductsPage({ cashier, initialTab = "catalog", onBackToSales }:
                       );
                     })}
                   </div>
-
-                  {adjustMode === "add" && adjustReason === "Compra de mercancía" && (
-                    <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 rounded-xl px-3 py-2">
-                      Suma existencias al stock sin generar asiento contable. Registra luego la Factura de Compra en el ERP (sin duplicar ingreso de inventario).
-                    </p>
-                  )}
 
                   <input
                     type="text"

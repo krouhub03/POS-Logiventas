@@ -5,6 +5,13 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.6.5] - 2026-12-27
+
+### Cambiado
+- **Modal Ajustar Existencias más limpio y claro**: se eliminaron los avisos técnicos y contradictorios al sumar inventario desde el POS, dejando el flujo directo con `+ Sumar (Compra o entrada)` y el motivo `Compra de mercancía` listo por defecto.
+
+---
+
 ## [0.6.4] - 2026-12-27
 
 ### Agregado
