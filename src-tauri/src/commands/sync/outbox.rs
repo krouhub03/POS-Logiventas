@@ -1260,9 +1260,10 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
     // ── 5. Despacho de Cierres de Turno ('cash_session') ────
     let pending_sessions = {
         let conn = db.conn()?;
-        // Auto-recuperar cierres de turno que hayan quedado en 'failed' con pocos intentos
+        // Auto-recuperar cierres de turno que hayan quedado en 'failed' por cortes de red o despliegues del ERP (sin abandono salvo JSON corrupto)
         let _ = conn.execute(
-            "UPDATE sync_queue SET status = 'pending' WHERE entity_type = 'cash_session' AND status = 'failed' AND attempts < 10",
+            "UPDATE sync_queue SET status = 'pending', attempts = CASE WHEN attempts >= 10 THEN 0 ELSE attempts END
+             WHERE entity_type = 'cash_session' AND status = 'failed' AND COALESCE(last_error, '') != 'Payload JSON inválido'",
             [],
         );
         let mut stmt = conn.prepare(
@@ -1320,7 +1321,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                     .send()
                     .await;
 
-                let (is_synced, is_permanent, error_msg) = match resp {
+                let (is_synced, is_transient_network, is_permanent, error_msg) = match resp {
                     Ok(res) => {
                         if res.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
                             pause_cloud_sync_on_402(db);
@@ -1332,18 +1333,20 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         }
                         let status_code = res.status().as_u16();
                         if res.status().is_success() || status_code == 409 {
-                            (true, false, None)
+                            (true, false, false, None)
                         } else {
                             let err_text = res.text().await.unwrap_or_default();
                             let perm = err_text.contains("ya se encuentra CERRADO") || err_text.contains("ya se encuentra CONTABILIZADO");
                             if perm {
-                                (true, false, None)
+                                (true, false, false, None)
+                            } else if (500..=599).contains(&status_code) || status_code == 429 || status_code == 408 {
+                                (false, true, false, Some(err_text))
                             } else {
-                                (false, false, Some(err_text))
+                                (false, false, false, Some(err_text))
                             }
                         }
                     }
-                    Err(e) => (false, false, Some(e.to_string())),
+                    Err(e) => (false, true, false, Some(e.to_string())),
                 };
 
                 let conn = db.conn()?;
@@ -1353,6 +1356,13 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
                         params![id],
                     );
                     total_synced += 1;
+                } else if is_transient_network {
+                    // No quemar contador de intentos ante caídas de internet o reinicios 5xx del servidor ERP
+                    let _ = conn.execute(
+                        "UPDATE sync_queue SET last_error = ?1 WHERE id = ?2",
+                        params![error_msg.unwrap_or_else(|| "Error temporal de red al sincronizar cierre de turno".to_string()), id],
+                    );
+                    total_failed += 1;
                 } else {
                     let _ = conn.execute(
                         "UPDATE sync_queue
@@ -1697,7 +1707,7 @@ pub async fn dispatch_outbox_internal(db: &Db) -> AppResult<OutboxBatchResult> {
     // ── 7. Saneamiento Dead-Letter para registros no críticos estancados (>= 15 intentos) ──
     if let Ok(conn) = db.conn() {
         let _ = conn.execute(
-            "UPDATE sync_queue SET status = 'failed' WHERE status = 'pending' AND attempts >= 15 AND entity_type NOT IN ('customer', 'sale', 'customer_payment', 'cash_movement')",
+            "UPDATE sync_queue SET status = 'failed' WHERE status = 'pending' AND attempts >= 15 AND entity_type NOT IN ('customer', 'sale', 'customer_payment', 'cash_movement', 'cash_session')",
             [],
         );
     }

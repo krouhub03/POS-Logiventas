@@ -182,11 +182,11 @@ fn ensure_critical_schema(conn: &Connection) -> AppResult<()> {
         );
     }
 
-    // Saneamiento automático de registros en sync_queue estancados (>= 10 intentos)
+    // Saneamiento automático de registros no financieros en sync_queue estancados (>= 10 intentos)
     exec_schema_guard(
         conn,
         "sync_queue.fail_stalled",
-        "UPDATE sync_queue SET status = 'failed' WHERE status = 'pending' AND attempts >= 10",
+        "UPDATE sync_queue SET status = 'failed' WHERE status = 'pending' AND attempts >= 10 AND entity_type NOT IN ('customer', 'sale', 'customer_payment', 'cash_movement', 'cash_session')",
     );
 
     // Saneamiento y coherencia de configuración de apertura automática de cajón monedero

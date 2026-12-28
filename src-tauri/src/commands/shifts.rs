@@ -835,20 +835,23 @@ pub fn close_shift_in_conn(
         |r| r.get(0),
     )?;
 
-    // P4: Separar IVA e Impoconsumo (porcentual + nominal fijo) en el Z-Report del turno
-    let total_impoconsumo_cents: i64 = tx
+    // P4: Separar IVA e Impoconsumo (porcentual + nominal fijo) y costo histórico en el Z-Report del turno
+    let (total_impoconsumo_cents, total_cost_cents): (i64, i64) = tx
         .query_row(
-            "SELECT COALESCE(SUM(CASE WHEN COALESCE(si.impoconsumo_cents, 0) > 0 THEN si.impoconsumo_cents ELSE COALESCE(si.tax_fixed_cents, 0) END), 0)
+            "SELECT
+                COALESCE(SUM(CASE WHEN COALESCE(si.impoconsumo_cents, 0) > 0 THEN si.impoconsumo_cents ELSE COALESCE(si.tax_fixed_cents, 0) END), 0),
+                COALESCE(SUM(CAST(ROUND(COALESCE(si.unit_cost_cents, 0) * si.quantity) AS INTEGER)), 0)
              FROM sale_items si
              JOIN sales s ON s.id = si.sale_id
              WHERE s.cash_session_id = ?1 AND s.status = 'completed'",
             params![shift_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .unwrap_or(0);
+        .unwrap_or((0, 0));
     let total_iva_cents = (summary.total_tax_cents - total_impoconsumo_cents).max(0);
 
-    // Encolar en sync_queue dentro de la misma transacción ACID con fechas UTC consistentes y totalCredito separado
+    // Encolar en sync_queue dentro de la misma transacción ACID con fechas UTC consistentes,
+    // canales de venta puros (sin abonos de cartera) y totalCredito separado
     let sync_payload = json!({
         "folioTurno": folio,
         "erpUserId": erp_user_id,
@@ -864,6 +867,11 @@ pub fn close_shift_in_conn(
         "totalTarjeta": ((summary.card_sales_cents + customer_payments_tarjeta_cents) as f64) / 100.0,
         "totalDigital": ((summary.other_sales_cents + customer_payments_digital_cents) as f64) / 100.0,
         "totalCredito": (summary.credit_sales_cents as f64) / 100.0,
+        "ventaEfectivo": (summary.cash_sales_cents as f64) / 100.0,
+        "ventaBanco": (summary.transfer_sales_cents as f64) / 100.0,
+        "ventaTarjeta": (summary.card_sales_cents as f64) / 100.0,
+        "ventaDigital": (summary.other_sales_cents as f64) / 100.0,
+        "totalCostoInventario": (total_cost_cents as f64) / 100.0,
         "totalDevolucionesEfectivo": (cash_returns_cents as f64) / 100.0,
         "totalEntradasEfectivo": (summary.cash_in_cents as f64) / 100.0,
         "totalSalidasEfectivo": (summary.cash_out_cents as f64) / 100.0,
