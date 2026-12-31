@@ -5,6 +5,16 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ---
 
+## [0.6.6] - 2026-12-31
+
+### Cambiado
+- **Desglose Exacto en Cierre de Turno (Z-Report)**: el cierre de caja ahora envía al ERP por separado las ventas reales por canal (`Efectivo`, `Transferencia`, `Tarjeta` y `Digital`) frente a los abonos de cartera de clientes, junto con el costo histórico de la mercancía vendida para cuadrar la contabilidad al centavo.
+
+### Corregido
+- **Sincronización Resiliente de Cierres de Turno**: los cierres de caja pendientes ya no agotan sus reintentos ni quedan detenidos cuando ocurre un corte temporal de internet o un reinicio del servidor ERP, sincronizándose automáticamente apenas regresa la conexión.
+
+---
+
 ## [0.6.5] - 2026-12-27
 
 ### Cambiado
